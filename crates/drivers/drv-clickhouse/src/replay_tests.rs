@@ -485,11 +485,7 @@ async fn sessions_from_system_processes() {
     assert_eq!(reqs[0].param("readonly").as_deref(), Some("2"));
 }
 
-/// Blocked outside this crate: `atelier_db_proto::DbDriverResponse` is internally tagged
-/// (`#[serde(tag = "kind")]`), so the newtype `Sessions(Vec<SessionProcessInfo>)` cannot be
-/// MessagePack-encoded and `drv_common::serve` ends the loop. Un-ignore once the proto is fixed.
 #[tokio::test]
-#[ignore = "blocked: DbDriverResponse::Sessions cannot be encoded (atelier-db-proto)"]
 async fn inspect_sessions_over_the_wire() {
     let server = fake_http::start(sessions_server()).await;
     run(&server, |mut c, config| async move {
@@ -498,7 +494,7 @@ async fn inspect_sessions_over_the_wire() {
             .await
             .unwrap();
         assert!(
-            matches!(r, DbDriverResponse::Sessions(ref s) if s.len() == 1),
+            matches!(r, DbDriverResponse::Sessions { ref sessions } if sessions.len() == 1),
             "{r:?}"
         );
     })

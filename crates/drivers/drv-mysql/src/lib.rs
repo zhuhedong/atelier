@@ -140,7 +140,9 @@ impl MySqlDriver {
             }
             DbDriverRequest::InspectSessions { config } => {
                 let s = self.pool.get(config).await?;
-                DbDriverResponse::Sessions(sessions::inspect(s).await?)
+                DbDriverResponse::Sessions {
+                    sessions: sessions::inspect(s).await?,
+                }
             }
             DbDriverRequest::KillSession { config, session_id } => {
                 sessions::parse_session_id(&session_id)?;

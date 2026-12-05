@@ -184,16 +184,14 @@ async fn live_postgres_end_to_end() {
 
         page(exec(&mut c, &cfg, &format!("DROP SCHEMA {schema} CASCADE"), 0, 0, false).await);
 
-        // Last: needs the atelier-db-proto fix for `DbDriverResponse::Sessions` encoding.
         let r = c.call(&DbDriverRequest::InspectSessions { config: cfg.clone() }).await.unwrap();
-        assert!(matches!(r, DbDriverResponse::Sessions(_)), "{r:?}");
+        assert!(matches!(r, DbDriverResponse::Sessions { .. }), "{r:?}");
     })
     .await;
     served.unwrap();
 }
 
-/// Module-level (bypasses the wire encoding blocked on `DbDriverResponse::Sessions`): a real lock
-/// wait shows up in `blocked_by`, and `cancel:<pid>` / `<pid>` reach the waiting backend.
+/// Module-level: a real lock wait shows up in `blocked_by`, and `cancel:<pid>` / `<pid>` reach the waiting backend.
 #[tokio::test]
 #[ignore = "needs ATELIER_TEST_PG_URL"]
 async fn live_postgres_sessions_and_kill() {

@@ -140,9 +140,9 @@ impl ClickHouseDriver {
                 staged::validate(&edits)?;
                 staged::apply(self.pool.get(config)?, &edits, dry_run).await?
             }
-            DbDriverRequest::InspectSessions { config } => {
-                DbDriverResponse::Sessions(sessions::inspect(self.pool.get(config)?).await?)
-            }
+            DbDriverRequest::InspectSessions { config } => DbDriverResponse::Sessions {
+                sessions: sessions::inspect(self.pool.get(config)?).await?,
+            },
             DbDriverRequest::KillSession { config, session_id } => drv_common::ok(
                 sessions::kill(self.pool.get(config)?, &session_id).await?,
                 started,

@@ -162,16 +162,14 @@ async fn live_clickhouse_end_to_end() {
 
         page(exec(&mut c, &cfg, &format!("DROP DATABASE {db}"), 0, 0, false).await);
 
-        // Last: needs the atelier-db-proto fix for `DbDriverResponse::Sessions` encoding.
         let r = c.call(&DbDriverRequest::InspectSessions { config: cfg.clone() }).await.unwrap();
-        assert!(matches!(r, DbDriverResponse::Sessions(_)), "{r:?}");
+        assert!(matches!(r, DbDriverResponse::Sessions { .. }), "{r:?}");
     })
     .await;
     served.unwrap();
 }
 
-/// Module-level (bypasses the wire encoding blocked on `DbDriverResponse::Sessions`): a running
-/// query appears in `system.processes` and `KillSession` cancels it.
+/// Module-level: a running query appears in `system.processes` and `KillSession` cancels it.
 #[tokio::test]
 #[ignore = "needs ATELIER_TEST_CLICKHOUSE_URL"]
 async fn live_clickhouse_sessions_and_kill() {

@@ -143,7 +143,9 @@ impl PostgresDriver {
             }
             DbDriverRequest::InspectSessions { config } => {
                 let client = self.pool.get(config).await?;
-                DbDriverResponse::Sessions(sessions::inspect(client).await?)
+                DbDriverResponse::Sessions {
+                    sessions: sessions::inspect(client).await?,
+                }
             }
             DbDriverRequest::KillSession { config, session_id } => {
                 sessions::parse_session_id(&session_id)?;

@@ -3,7 +3,7 @@
 //! caching) without a Redis installation.
 
 use atelier_db_proto::{DbDriverRequest, DbDriverResponse, DbValue};
-use drv_common::{DbDriver, codes, testkit};
+use drv_common::{codes, testkit};
 use drv_redis::{DRIVER_ID, RedisDriver};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -247,21 +247,22 @@ async fn driver_against_scripted_resp2_server() {
     // RESP3 attempt + RESP2 connection for the good password, then the same pair for the bad one.
     assert_eq!(conns.load(Ordering::SeqCst), 4);
 
-    // InspectSessions is checked through `handle` directly: `DbDriverResponse::Sessions(Vec<_>)`
-    // cannot be encoded by the frozen atelier-db-proto (internally tagged newtype holding a
-    // sequence), which is reported to the integration branch.
-    let mut d = RedisDriver::new();
-    match d
-        .handle(DbDriverRequest::InspectSessions {
-            config: sessions_cfg,
-        })
-        .await
-    {
-        DbDriverResponse::Sessions(s) => {
-            assert_eq!(s.len(), 1);
-            assert_eq!((s[0].id.as_str(), s[0].user.as_str()), ("3", "default"));
-            assert_eq!(s[0].duration_ms, 10_000);
+    let (served, ()) = testkit::with_driver(RedisDriver::new(), |mut c| async move {
+        match c
+            .call(&DbDriverRequest::InspectSessions {
+                config: sessions_cfg,
+            })
+            .await
+            .unwrap()
+        {
+            DbDriverResponse::Sessions { sessions: s } => {
+                assert_eq!(s.len(), 1);
+                assert_eq!((s[0].id.as_str(), s[0].user.as_str()), ("3", "default"));
+                assert_eq!(s[0].duration_ms, 10_000);
+            }
+            other => panic!("{other:?}"),
         }
-        other => panic!("{other:?}"),
-    }
+    })
+    .await;
+    served.unwrap();
 }

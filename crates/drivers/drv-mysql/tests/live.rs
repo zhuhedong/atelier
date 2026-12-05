@@ -185,16 +185,14 @@ async fn live_mysql_end_to_end() {
 
         page(exec(&mut c, &cfg, &format!("DROP DATABASE `{db}`"), 0, 0, false).await);
 
-        // Last: needs the atelier-db-proto fix for `DbDriverResponse::Sessions` encoding.
         let r = c.call(&DbDriverRequest::InspectSessions { config: cfg.clone() }).await.unwrap();
-        assert!(matches!(r, DbDriverResponse::Sessions(_)), "{r:?}");
+        assert!(matches!(r, DbDriverResponse::Sessions { .. }), "{r:?}");
     })
     .await;
     served.unwrap();
 }
 
-/// Module-level (bypasses the wire encoding blocked on `DbDriverResponse::Sessions`): a real
-/// InnoDB lock wait shows up in `blocked_by`; `cancel:<id>` kills the query, `<id>` the connection.
+/// Module-level: a real InnoDB lock wait shows up in `blocked_by`; `cancel:<id>` kills the query, `<id>` the connection.
 #[tokio::test]
 #[ignore = "needs ATELIER_TEST_MYSQL_URL"]
 async fn live_mysql_sessions_and_kill() {

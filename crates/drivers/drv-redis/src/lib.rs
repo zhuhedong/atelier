@@ -128,13 +128,14 @@ impl RedisDriver {
                     elapsed_ms(started),
                 ))
             }
-            DbDriverRequest::InspectSessions { config } => DbDriverResponse::Sessions(
-                self.with_conn(
-                    &config,
-                    |mut c| async move { sessions::inspect(&mut c).await },
-                )
-                .await?,
-            ),
+            DbDriverRequest::InspectSessions { config } => DbDriverResponse::Sessions {
+                sessions: self
+                    .with_conn(
+                        &config,
+                        |mut c| async move { sessions::inspect(&mut c).await },
+                    )
+                    .await?,
+            },
             DbDriverRequest::KillSession { config, session_id } => {
                 if config.read_only {
                     return Err(DriverError::new(

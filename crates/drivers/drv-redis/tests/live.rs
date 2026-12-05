@@ -282,17 +282,14 @@ async fn live_redis_roundtrip() {
                 .query_async(&mut victim)
                 .await
                 .unwrap();
-            // Over the wire `Sessions(Vec<_>)` cannot be encoded by the frozen proto (reported);
-            // exercise the driver logic through `handle` directly.
-            match drv_common::DbDriver::handle(
-                &mut RedisDriver::new(),
-                DbDriverRequest::InspectSessions {
+            match c
+                .call(&DbDriverRequest::InspectSessions {
                     config: cfg.clone(),
-                },
-            )
-            .await
+                })
+                .await
+                .unwrap()
             {
-                DbDriverResponse::Sessions(s) => {
+                DbDriverResponse::Sessions { sessions: s } => {
                     assert!(s.iter().any(|s| s.id == victim_id.to_string()))
                 }
                 other => panic!("{other:?}"),

@@ -196,10 +196,11 @@ impl MongoDbDriver {
                     elapsed_ms(started),
                 ))
             }
-            DbDriverRequest::InspectSessions { config } => DbDriverResponse::Sessions(
-                self.with_client(&config, |c| async move { sessions::inspect(&c).await })
+            DbDriverRequest::InspectSessions { config } => DbDriverResponse::Sessions {
+                sessions: self
+                    .with_client(&config, |c| async move { sessions::inspect(&c).await })
                     .await?,
-            ),
+            },
             DbDriverRequest::KillSession { config, session_id } => {
                 if config.read_only {
                     return Err(DriverError::new(

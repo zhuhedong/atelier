@@ -12,8 +12,8 @@
 use atelier_db_proto::{
     ConnectionConfig, DbDriverRequest, DbDriverResponse, DbValue, QueryResultPage,
 };
+use drv_common::codes;
 use drv_common::testkit::{self, DriverClient};
-use drv_common::{DbDriver, codes};
 use drv_mongodb::{DRIVER_ID, MongoDbDriver};
 use mongodb::bson::spec::BinarySubtype;
 use mongodb::bson::{Binary, Bson, DateTime, Document, doc, oid::ObjectId};
@@ -248,24 +248,17 @@ async fn live_mongodb_roundtrip() {
             page(exec(&mut c, &cfg, insert, 0, 0, false).await);
             assert_eq!(code(exec(&mut c, &cfg, r#"{"dropDatabase": 1}"#, 0, 0, false).await), codes::BLOCKED_BY_POLICY);
 
+            match c.call(&DbDriverRequest::InspectSessions { config: cfg.clone() }).await.unwrap() {
+                DbDriverResponse::Sessions { .. } => {}
+                other => panic!("{other:?}"),
+            }
+
             let kill = DbDriverRequest::KillSession { config: cfg.clone(), session_id: "2147483000".into() };
             assert!(matches!(c.call(&kill).await.unwrap(), DbDriverResponse::Ok { .. }));
         }
     })
     .await;
     served.unwrap();
-
-    // Over the wire `Sessions(Vec<_>)` cannot be encoded by the frozen proto (reported);
-    // exercise the driver logic through `handle` directly.
-    match MongoDbDriver::new()
-        .handle(DbDriverRequest::InspectSessions {
-            config: cfg.clone(),
-        })
-        .await
-    {
-        DbDriverResponse::Sessions(_) => {}
-        other => panic!("{other:?}"),
-    }
 
     database.drop().await.unwrap();
 }

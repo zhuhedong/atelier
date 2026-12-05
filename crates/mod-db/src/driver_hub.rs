@@ -368,7 +368,7 @@ fn response_kind(resp: &DbDriverResponse) -> &'static str {
         TableDetail(_) => "table_detail",
         QueryResult(_) => "query_result",
         StagedSqlPreview { .. } => "staged_sql_preview",
-        Sessions(_) => "sessions",
+        Sessions { .. } => "sessions",
         KeysPage { .. } => "keys_page",
         KeyDetail(_) => "key_detail",
         Error { .. } => "error",
@@ -961,7 +961,7 @@ impl DriverHub {
     ) -> Result<Vec<SessionProcessInfo>, HubError> {
         let req = DbDriverRequest::InspectSessions { config: c.clone() };
         self.call(req, RequestOptions::default(), |r| match r {
-            DbDriverResponse::Sessions(s) => Some(s),
+            DbDriverResponse::Sessions { sessions } => Some(sessions),
             _ => None,
         })
         .await
@@ -1185,6 +1185,21 @@ pub(crate) mod tests {
                     DbDriverRequest::ListSchemas { .. } => DbDriverResponse::Schemas {
                         databases: vec!["main".into()],
                         tables: vec![],
+                    },
+                    DbDriverRequest::InspectSessions { .. } => DbDriverResponse::Sessions {
+                        sessions: ["7", "9"]
+                            .iter()
+                            .map(|id| SessionProcessInfo {
+                                id: (*id).into(),
+                                user: "app".into(),
+                                host: "127.0.0.1".into(),
+                                database: "main".into(),
+                                state: "active".into(),
+                                duration_ms: 10,
+                                blocked_by: (*id == "9").then(|| "7".into()),
+                                query_preview: "UPDATE t SET a = 1".into(),
+                            })
+                            .collect(),
                     },
                     DbDriverRequest::ExecuteQuery { sql, limit, .. }
                         if sql.starts_with("SELECT email") =>
@@ -1515,6 +1530,24 @@ pub(crate) mod tests {
             hub.request(DbDriverRequest::Shutdown, ro).await,
             Err(HubError::Protocol(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn sessions_decode_over_frames() {
+        let (hub, _, rec) = fake_hub();
+        let pg = config("p", "drv-postgres", "dev");
+        let sessions = hub.sessions(&pg).await.unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].blocked_by, None);
+        assert_eq!(sessions[1].blocked_by.as_deref(), Some("7"));
+        assert_eq!(
+            count(&rec, |r| matches!(
+                r,
+                DbDriverRequest::InspectSessions { .. }
+            )),
+            1
+        );
+        assert_eq!(hub.test_connection(&pg).await.unwrap(), ("ok".into(), 3));
     }
 
     #[tokio::test]
