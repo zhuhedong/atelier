@@ -1,5 +1,8 @@
 //! `DbError`: the crate-wide error type. Messages never carry credential values (only key names).
 
+use crate::driver_hub::HubError;
+use crate::safety::guard::SafetyReason;
+
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
     #[error("I/O error: {0}")]
@@ -22,4 +25,10 @@ pub enum DbError {
     Invalid(String),
     #[error("operation cancelled")]
     Cancelled,
+    #[error(transparent)]
+    Hub(#[from] HubError),
+    #[error("blocked by safety policy: {0:?}")]
+    Blocked(Vec<SafetyReason>),
+    #[error("confirmation required: {0:?}")]
+    NeedsConfirmation(Vec<SafetyReason>),
 }
