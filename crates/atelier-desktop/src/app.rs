@@ -801,7 +801,7 @@ impl Render for AtelierApp {
             self.last_idle_check = Instant::now();
             self.sync_vault_state();
         }
-        self.rdp.refresh_gpu_frame(window);
+        self.rdp.prune_closed_sessions();
 
         let metrics = self.engine.metrics();
         self.refresh_search_if_needed(metrics.catalog_count);
