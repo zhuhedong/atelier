@@ -6,7 +6,8 @@
 //! storage class (`Int64`, `Float64`, `Text`, `Bytes`).
 
 use atelier_db_proto::DbValue;
-use rusqlite::types::ValueRef;
+use rusqlite::types::{Value, ValueRef};
+use std::fmt::Write as _;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeclKind {
@@ -60,9 +61,64 @@ pub fn to_db_value(v: ValueRef<'_>, kind: DeclKind) -> DbValue {
     }
 }
 
+/// Bind value for a `DbValue` (staged edits). Text-like variants bind as TEXT, `Bool` as 0/1,
+/// out-of-range `UInt64` as decimal text, `Array` as its JSON text.
+pub fn to_sql_value(v: &DbValue) -> Value {
+    match v {
+        DbValue::Null => Value::Null,
+        DbValue::Bool(b) => Value::Integer(i64::from(*b)),
+        DbValue::Int64(i) => Value::Integer(*i),
+        DbValue::UInt64(u) => i64::try_from(*u)
+            .map(Value::Integer)
+            .unwrap_or_else(|_| Value::Text(u.to_string())),
+        DbValue::Float64(f) => Value::Real(*f),
+        DbValue::Bytes(b) => Value::Blob(b.clone()),
+        DbValue::Array(_) => Value::Text(v.to_json_value().to_string()),
+        DbValue::Decimal(s)
+        | DbValue::Text(s)
+        | DbValue::Date(s)
+        | DbValue::Time(s)
+        | DbValue::Timestamp(s)
+        | DbValue::Uuid(s)
+        | DbValue::Json(s)
+        | DbValue::BsonObjectId(s) => Value::Text(s.clone()),
+    }
+}
+
+/// SQLite literal for display only (dry-run previews); execution always binds parameters.
+pub fn literal(v: &DbValue) -> String {
+    match to_sql_value(v) {
+        Value::Null => "NULL".into(),
+        Value::Integer(i) => i.to_string(),
+        Value::Real(f) if f.is_finite() => format!("{f:?}"),
+        Value::Real(_) => "NULL".into(),
+        Value::Text(s) => quote_text(&s),
+        Value::Blob(b) => {
+            let mut out = String::with_capacity(b.len() * 2 + 3);
+            out.push_str("X'");
+            for byte in b {
+                let _ = write!(out, "{byte:02X}");
+            }
+            out.push('\'');
+            out
+        }
+    }
+}
+
+pub fn quote_text(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
 /// `"ident"` with embedded quotes doubled.
 pub fn quote_ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+/// The other textual spelling SQLite users commonly store for a canonical timestamp
+/// (`YYYY-MM-DD HH:MM:SS…` for `YYYY-MM-DDTHH:MM:SS…`), used to match old values in staged edits.
+pub fn timestamp_space_form(canonical: &str) -> Option<String> {
+    (canonical.len() > 10 && canonical.as_bytes()[10] == b'T')
+        .then(|| format!("{} {}", &canonical[..10], &canonical[11..]))
 }
 
 fn all_digits(s: &str) -> bool {
@@ -221,7 +277,25 @@ mod tests {
     }
 
     #[test]
-    fn quoting() {
+    fn bind_values_and_literals() {
+        assert_eq!(to_sql_value(&DbValue::Bool(true)), Value::Integer(1));
+        assert_eq!(
+            to_sql_value(&DbValue::UInt64(u64::MAX)),
+            Value::Text(u64::MAX.to_string())
+        );
+        assert_eq!(to_sql_value(&DbValue::UInt64(3)), Value::Integer(3));
+        assert_eq!(
+            to_sql_value(&DbValue::Decimal("10.50".into())),
+            Value::Text("10.50".into())
+        );
+        assert_eq!(literal(&DbValue::Text("it's".into())), "'it''s'");
+        assert_eq!(literal(&DbValue::Bytes(vec![0xab, 1])), "X'AB01'");
+        assert_eq!(literal(&DbValue::Float64(2.0)), "2.0");
+        assert_eq!(literal(&DbValue::Null), "NULL");
         assert_eq!(quote_ident("a\"b"), "\"a\"\"b\"");
+        assert_eq!(
+            timestamp_space_form("2024-01-15T10:23:45").as_deref(),
+            Some("2024-01-15 10:23:45")
+        );
     }
 }

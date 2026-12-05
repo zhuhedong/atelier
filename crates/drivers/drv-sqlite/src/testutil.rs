@@ -2,7 +2,8 @@
 
 use crate::{DRIVER_ID, SqliteDriver};
 use atelier_db_proto::{
-    ConnectionConfig, DbDriverRequest, DbDriverResponse, QueryResultPage, TableSchema,
+    ConnectionConfig, DbDriverRequest, DbDriverResponse, QueryResultPage, StagedRowEdit,
+    TableSchema,
 };
 use drv_common::testkit::{self, DriverClient};
 use std::future::Future;
@@ -74,6 +75,18 @@ pub fn describe(config: &ConnectionConfig, table: &str) -> DbDriverRequest {
     DbDriverRequest::DescribeTable {
         config: config.clone(),
         table: table.into(),
+    }
+}
+
+pub fn staged(
+    config: &ConnectionConfig,
+    edits: Vec<StagedRowEdit>,
+    dry_run: bool,
+) -> DbDriverRequest {
+    DbDriverRequest::ApplyStagedEdits {
+        config: config.clone(),
+        edits,
+        dry_run,
     }
 }
 

@@ -8,6 +8,7 @@ mod connect;
 pub mod demo;
 mod introspect;
 mod query;
+mod staged;
 #[cfg(test)]
 mod testutil;
 mod value;
@@ -16,7 +17,7 @@ use atelier_db_proto::{
     ConnectionConfig, DbDriverRequest, DbDriverResponse, DriverCapabilities, EngineFamily,
 };
 use connect::ConnCache;
-use drv_common::{DbDriver, DriverResult, field};
+use drv_common::{DbDriver, DriverError, DriverResult, codes, field};
 use std::time::Instant;
 
 pub const DRIVER_ID: &str = "drv-sqlite";
@@ -114,6 +115,19 @@ impl SqliteDriver {
                     query::execute(conn, &sql, limit, offset, read_only || config.read_only)?;
                 Ok(DbDriverResponse::QueryResult(page))
             }
+            DbDriverRequest::ApplyStagedEdits {
+                config,
+                edits,
+                dry_run,
+            } => {
+                if config.read_only {
+                    return Err(DriverError::new(
+                        codes::READ_ONLY_VIOLATION,
+                        "connection is read-only; staged edits are disabled",
+                    ));
+                }
+                staged::apply(self.conns.get(&config)?, &edits, dry_run)
+            }
             other => Ok(drv_common::unsupported(DRIVER_ID, &other)),
         }
     }
@@ -150,7 +164,6 @@ impl DbDriver for SqliteDriver {
 mod tests {
     use super::*;
     use crate::testutil::*;
-    use drv_common::codes;
 
     #[test]
     fn capabilities_contract() {
