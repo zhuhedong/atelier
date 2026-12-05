@@ -1,9 +1,23 @@
-//! PostgreSQL driver Sidecar (tokio-postgres, NoTls in v1: only `sslmode=disable`). Plan §3.6.
+//! PostgreSQL driver Sidecar (tokio-postgres). Plan §3.6.
 //!
-//! Skeleton: capabilities are final (frozen in plan §3.3); every op still answers `unsupported`.
+//! Supported ops: `TestConnection`, `ListSchemas`, `DescribeTable`, `ExecuteQuery` (EXPLAIN is a
+//! plain query), `ApplyStagedEdits`, `InspectSessions`, `KillSession`.
+//!
+//! Limitation (plan D6): TLS is not supported in v1 — only `sslmode=disable` is accepted; any
+//! other value fails with `connection_failed`.
 
-use atelier_db_proto::{DbDriverRequest, DbDriverResponse, DriverCapabilities, EngineFamily};
-use drv_common::{DbDriver, field};
+pub mod connect;
+pub mod introspect;
+pub mod query;
+pub mod sessions;
+pub mod staged;
+pub mod value;
+
+use atelier_db_proto::{
+    ConnectionConfig, DbDriverRequest, DbDriverResponse, DriverCapabilities, EngineFamily,
+};
+use drv_common::{DbDriver, DriverError, DriverResult, codes, field};
+use std::time::Instant;
 
 pub const DRIVER_ID: &str = "drv-postgres";
 
@@ -73,12 +87,83 @@ pub fn capabilities() -> DriverCapabilities {
 }
 
 #[derive(Default)]
-pub struct PostgresDriver {}
+pub struct PostgresDriver {
+    pool: connect::Pool,
+}
 
 impl PostgresDriver {
     pub fn new() -> Self {
         Self::default()
     }
+
+    async fn dispatch(&mut self, req: DbDriverRequest) -> DriverResult<DbDriverResponse> {
+        let started = Instant::now();
+        Ok(match req {
+            DbDriverRequest::TestConnection { config } => {
+                let client = self.pool.get(config).await?;
+                let row = client
+                    .query_one("SELECT version()", &[])
+                    .await
+                    .map_err(|e| connect::pg_error(&e, codes::CONNECTION_FAILED))?;
+                let version: String = row.get(0);
+                drv_common::ok(version, started)
+            }
+            DbDriverRequest::ListSchemas { config } => {
+                let client = self.pool.get(config).await?;
+                let (databases, tables) = introspect::list_schemas(client).await?;
+                DbDriverResponse::Schemas { databases, tables }
+            }
+            DbDriverRequest::DescribeTable { config, table } => {
+                let client = self.pool.get(config).await?;
+                DbDriverResponse::TableDetail(introspect::describe_table(client, &table).await?)
+            }
+            DbDriverRequest::ExecuteQuery {
+                config,
+                sql,
+                limit,
+                offset,
+                read_only,
+            } => {
+                query::plan(&sql, limit, offset)?;
+                let read_only = read_only || config.read_only;
+                let client = self.pool.get(config).await?;
+                DbDriverResponse::QueryResult(
+                    query::execute(client, &sql, limit, offset, read_only).await?,
+                )
+            }
+            DbDriverRequest::ApplyStagedEdits {
+                config,
+                edits,
+                dry_run,
+            } => {
+                reject_read_only(&config)?;
+                staged::validate(&edits)?;
+                let client = self.pool.get(config).await?;
+                staged::apply(client, &edits, dry_run).await?
+            }
+            DbDriverRequest::InspectSessions { config } => {
+                let client = self.pool.get(config).await?;
+                DbDriverResponse::Sessions(sessions::inspect(client).await?)
+            }
+            DbDriverRequest::KillSession { config, session_id } => {
+                sessions::parse_session_id(&session_id)?;
+                let client = self.pool.get(config).await?;
+                drv_common::ok(sessions::kill(client, &session_id).await?, started)
+            }
+            other => drv_common::unsupported(DRIVER_ID, &other),
+        })
+    }
+}
+
+/// Staged edits on a `read_only` connection are refused before connecting (plan §2.4).
+fn reject_read_only(config: &ConnectionConfig) -> DriverResult<()> {
+    if config.read_only {
+        return Err(DriverError::new(
+            codes::READ_ONLY_VIOLATION,
+            "connection is read-only: staged edits are not allowed",
+        ));
+    }
+    Ok(())
 }
 
 impl DbDriver for PostgresDriver {
@@ -87,13 +172,108 @@ impl DbDriver for PostgresDriver {
     }
 
     async fn handle(&mut self, req: DbDriverRequest) -> DbDriverResponse {
-        drv_common::unsupported(DRIVER_ID, &req)
+        self.dispatch(req).await.unwrap_or_else(Into::into)
+    }
+
+    async fn shutdown(&mut self) {
+        self.pool.clear();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use atelier_db_proto::{DbValue, StagedRowEdit};
+    use drv_common::testkit;
+
+    fn cfg(extra: &[(&str, &str)]) -> ConnectionConfig {
+        let mut base = vec![
+            ("host", "127.0.0.1"),
+            ("port", "1"),
+            ("user", "u"),
+            ("password", "hunter2-secret"),
+            ("connect_timeout_s", "2"),
+        ];
+        base.extend_from_slice(extra);
+        testkit::config(DRIVER_ID, &base)
+    }
+
+    fn error_code(resp: DbDriverResponse) -> (String, String) {
+        match resp {
+            DbDriverResponse::Error { code, message } => (code, message),
+            other => panic!("expected error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_errors_are_mapped_without_leaking_credentials() {
+        let (served, ()) = testkit::with_driver(PostgresDriver::new(), |mut c| async move {
+            let multi = DbDriverRequest::ExecuteQuery {
+                config: cfg(&[]),
+                sql: "SELECT 1; SELECT 2".into(),
+                limit: 0,
+                offset: 0,
+                read_only: true,
+            };
+            assert_eq!(
+                error_code(c.call(&multi).await.unwrap()).0,
+                codes::INVALID_REQUEST
+            );
+
+            let tls = DbDriverRequest::TestConnection {
+                config: cfg(&[("sslmode", "require")]),
+            };
+            let (code, msg) = error_code(c.call(&tls).await.unwrap());
+            assert_eq!(code, codes::CONNECTION_FAILED);
+            assert!(msg.contains("TLS not supported in v1"));
+
+            let refused = DbDriverRequest::TestConnection { config: cfg(&[]) };
+            let (code, msg) = error_code(c.call(&refused).await.unwrap());
+            assert_eq!(code, codes::CONNECTION_FAILED);
+            assert!(!msg.contains("hunter2"), "{msg}");
+
+            let mut ro = cfg(&[]);
+            ro.read_only = true;
+            let staged = DbDriverRequest::ApplyStagedEdits {
+                config: ro,
+                edits: vec![StagedRowEdit {
+                    table: "t".into(),
+                    pk_column: "id".into(),
+                    pk_value: DbValue::Int64(1),
+                    column: "c".into(),
+                    old_value: DbValue::Null,
+                    new_value: DbValue::Int64(2),
+                }],
+                dry_run: false,
+            };
+            assert_eq!(
+                error_code(c.call(&staged).await.unwrap()).0,
+                codes::READ_ONLY_VIOLATION
+            );
+
+            let kill = DbDriverRequest::KillSession {
+                config: cfg(&[]),
+                session_id: "1 OR 1=1".into(),
+            };
+            assert_eq!(
+                error_code(c.call(&kill).await.unwrap()).0,
+                codes::INVALID_REQUEST
+            );
+
+            let scan = DbDriverRequest::ScanKeys {
+                config: cfg(&[]),
+                pattern: "*".into(),
+                cursor: 0,
+                count: 1,
+            };
+            assert_eq!(
+                error_code(c.call(&scan).await.unwrap()).0,
+                codes::UNSUPPORTED
+            );
+        })
+        .await;
+        served.unwrap();
+    }
 
     #[test]
     fn capabilities_contract() {
