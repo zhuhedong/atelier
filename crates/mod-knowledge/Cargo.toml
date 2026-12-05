@@ -1,0 +1,33 @@
+[package]
+name = "mod-knowledge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+atelier-protocol.workspace = true
+atelier-ipc.workspace = true
+atelier-ai.workspace = true
+atelier-vault.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml = "0.8"
+tokio.workspace = true
+reqwest.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+rusqlite = { version = "0.34", features = ["bundled"] }
+pulldown-cmark = "0.13"
+scraper = "0.23"
+html2md = "0.2"
+roxmltree = "0.21"
+blake3 = "1.8"
+regex = "1"
+url = "2"
+sha2.workspace = true
+hex.workspace = true
+zip = { version = "2", default-features = false, features = ["deflate"] }

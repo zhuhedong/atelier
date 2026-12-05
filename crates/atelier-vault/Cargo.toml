@@ -1,0 +1,21 @@
+[package]
+name = "atelier-vault"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+atelier-protocol.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+argon2.workspace = true
+chacha20poly1305.workspace = true
+keyring.workspace = true
+zeroize.workspace = true
+base64.workspace = true
+rand.workspace = true
+chrono.workspace = true
+uuid.workspace = true

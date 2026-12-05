@@ -1,0 +1,30 @@
+[package]
+name = "atelier-modman"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+atelier-protocol.workspace = true
+atelier-ai.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+futures-util.workspace = true
+tokio.workspace = true
+semver.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+ed25519-dalek.workspace = true
+tar.workspace = true
+zstd.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
+uuid.workspace = true

@@ -1,0 +1,34 @@
+[package]
+name = "mod-ssh"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+atelier-protocol.workspace = true
+atelier-ipc.workspace = true
+atelier-vault.workspace = true
+atelier-ai.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+regex.workspace = true
+url.workspace = true
+zeroize.workspace = true
+sha2.workspace = true
+sha1.workspace = true
+hmac.workspace = true
+base64.workspace = true
+hex.workspace = true
+portable-pty = "0.9"
+alacritty_terminal = "0.26"
+russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+russh-sftp = "4.0"

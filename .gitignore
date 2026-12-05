@@ -1,0 +1,17 @@
+/target
+**/*.rs.bk
+*.pdb
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.atelier-cache/
+*.tmp
+*.shm
+*.db
+*.db-wal
+*.db-shm
+*.log
+vault.enc
+.env
+.env.local
