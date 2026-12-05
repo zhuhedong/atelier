@@ -153,9 +153,7 @@ fn singular_word(w: &str) -> String {
 
 /// Singularises the last word: `order_items` → `order_item`, `categories` → `category`.
 pub fn singularize(s: &str) -> String {
-    let split = s
-        .rfind(|c: char| c == '_' || c == '-' || c == ' ')
-        .map_or(0, |i| i + 1);
+    let split = s.rfind(['_', '-', ' ']).map_or(0, |i| i + 1);
     let split = s[split..]
         .char_indices()
         .rev()

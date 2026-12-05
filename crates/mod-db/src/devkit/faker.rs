@@ -356,7 +356,7 @@ impl Ctx<'_> {
             }
             K::Url => {
                 let w = *self.rng.pick(&WORDS);
-                let id = unique.map_or_else(|| self.rng.below(10_000) as usize, |i| i);
+                let id = unique.unwrap_or_else(|| self.rng.below(10_000) as usize);
                 text(format!("https://example.com/{w}/{id}"))
             }
             K::Ip => text(format!(

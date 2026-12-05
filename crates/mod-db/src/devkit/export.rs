@@ -24,7 +24,7 @@ pub enum ExportFormat {
 }
 
 enum Sink<W: Write> {
-    Csv(csv::Writer<W>),
+    Csv(Box<csv::Writer<W>>),
     Plain(W),
 }
 
@@ -73,7 +73,7 @@ impl<W: Write> Exporter<W> {
                     .terminator(csv::Terminator::CRLF)
                     .from_writer(out);
                 w.write_record(&names)?;
-                Sink::Csv(w)
+                Sink::Csv(Box::new(w))
             }
             ExportFormat::Markdown => {
                 let mut out = out;

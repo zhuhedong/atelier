@@ -1186,6 +1186,34 @@ pub(crate) mod tests {
                         databases: vec!["main".into()],
                         tables: vec![],
                     },
+                    DbDriverRequest::ExecuteQuery { sql, limit, .. }
+                        if sql.starts_with("SELECT email") =>
+                    {
+                        // Over-delivers (`limit + 5` rows) so callers' truncation is observable.
+                        DbDriverResponse::QueryResult(QueryResultPage {
+                            columns: ["id", "email", "note"]
+                                .iter()
+                                .map(|n| QueryColumn {
+                                    name: (*n).into(),
+                                    type_name: "TEXT".into(),
+                                    comment: None,
+                                })
+                                .collect(),
+                            rows: (0..*limit as i64 + 5)
+                                .map(|i| {
+                                    vec![
+                                        DbValue::Int64(i),
+                                        DbValue::Text(format!("user{i}@corp.io")),
+                                        DbValue::Text("call 13800001111".into()),
+                                    ]
+                                })
+                                .collect(),
+                            affected_rows: 0,
+                            elapsed_ms: 1,
+                            has_more: true,
+                            executed_sql: sql.clone(),
+                        })
+                    }
                     DbDriverRequest::ExecuteQuery { sql, .. } => match sql.as_str() {
                         "SLEEP" => {
                             tokio::time::sleep(Duration::from_secs(3600)).await;
