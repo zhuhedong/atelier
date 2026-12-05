@@ -2,7 +2,7 @@
 //! handshake, strict serial request/response over stdio, timeouts and cancel-by-kill, credential
 //! and tunnel injection, capability pre-checks, `HubError` and `codes`. Plan §2.1–2.3 and §3.2.2.
 
-use crate::connections::url_has_userinfo;
+use crate::connections::validate_entry;
 use crate::dialect::supports_staged_edits;
 use crate::error::DbError;
 use crate::safety::audit::redact_sql_secrets;
@@ -820,12 +820,15 @@ impl DriverHub {
             ));
         };
         let driver_id = cfg.driver_id.clone();
-        if let Some((k, _)) = cfg.params.iter().find(|(_, v)| url_has_userinfo(v)) {
-            return Err(HubError::Secret(format!(
-                "connection parameter `{k}` must not embed credentials; use the password field"
-            )));
-        }
+        validate_entry(cfg, &[]).map_err(|e| HubError::Secret(e.to_string()))?;
         let caps = self.capabilities(&driver_id).await?;
+        let secret_keys: Vec<String> = caps
+            .connection_fields
+            .iter()
+            .filter(|f| f.secret)
+            .map(|f| f.key.clone())
+            .collect();
+        validate_entry(cfg, &secret_keys).map_err(|e| HubError::Secret(e.to_string()))?;
         Self::precheck(&caps, &req)?;
         let mut mat =
             MaterializedConfig::materialize(cfg, &*self.secrets).map_err(|e| match e {
@@ -1555,6 +1558,33 @@ pub(crate) mod tests {
             1
         );
         assert_eq!(hub.test_connection(&pg).await.unwrap(), ("ok".into(), 3));
+    }
+
+    #[tokio::test]
+    async fn request_refuses_plaintext_credentials_before_spawning() {
+        let (hub, spawner, rec) = fake_hub();
+        let mut c = config("p", "drv-postgres", "dev");
+        c.params.insert("password".into(), "hunter2-hub".into());
+        let req = DbDriverRequest::TestConnection { config: c.clone() };
+        let err = hub
+            .request(req, RequestOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, HubError::Secret(ref m) if !m.contains("hunter2")),
+            "{err:?}"
+        );
+        assert_eq!(spawner.spawn_count(), 0);
+        let mut m = config("m", "drv-mongodb", "dev");
+        m.params.insert(
+            "uri".into(),
+            "mongodb://h/?tlsCertificateKeyFilePassword=hunter2-uri".into(),
+        );
+        assert!(matches!(
+            hub.test_connection(&m).await,
+            Err(HubError::Secret(_))
+        ));
+        assert!(lock(&rec).is_empty(), "nothing reached a driver");
     }
 
     #[tokio::test]

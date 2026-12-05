@@ -18,18 +18,86 @@ pub const MODULE_ID: &str = "mod-db";
 
 /// Fallback credential key names rejected in plaintext even when the driver's capabilities are
 /// not known yet (matched against the lower-cased key).
-const FALLBACK_SECRET_MARKERS: [&str; 6] = [
+const FALLBACK_SECRET_MARKERS: [&str; 13] = [
     "password",
     "passwd",
     "pwd",
+    "passphrase",
     "secret",
     "token",
     "private_key",
+    "privatekey",
+    "credential",
+    "apikey",
+    "api_key",
+    "accesskey",
+    "access_key",
 ];
 
 static URL_USERINFO_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"(?i)^[a-z][a-z0-9+.\-]*://[^/?#\s]*@").expect("userinfo regex")
 });
+static URL_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"(?i)^[a-z][a-z0-9+.\-]*://").expect("url regex"));
+/// libpq / ODBC style `key=value` connection strings embedding a password.
+static DSN_PASSWORD_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i)(^|[\s;&?])(password|passwd|pwd|sslpassword)\s*=").expect("dsn regex")
+});
+
+fn credential_like(key_lower: &str) -> bool {
+    FALLBACK_SECRET_MARKERS
+        .iter()
+        .any(|m| key_lower.contains(m))
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        match (
+            b[i],
+            b.get(i + 1).copied().and_then(hex),
+            b.get(i + 2).copied().and_then(hex),
+        ) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (b'+', ..) => {
+                out.push(b' ');
+                i += 1;
+            }
+            (c, ..) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Credential-carrying query option of a connection URI (`?password=…`,
+/// `tlsCertificateKeyFilePassword=…`, `authMechanismProperties=AWS_SESSION_TOKEN:…`), by name.
+pub fn url_credential_option(value: &str) -> Option<String> {
+    let v = value.trim();
+    if !URL_RE.is_match(v) {
+        return None;
+    }
+    let query = v.split_once('?')?.1;
+    let query = query.split('#').next().unwrap_or("");
+    query.split(['&', ';']).find_map(|pair| {
+        let (k, val) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode(k).trim().to_ascii_lowercase();
+        let val = percent_decode(val).to_ascii_lowercase();
+        let props = key == "authmechanismproperties"
+            && ["token", "secret", "password", "key"]
+                .iter()
+                .any(|m| val.contains(m));
+        (credential_like(&key) || props).then_some(key)
+    })
+}
 
 /// `true` when `value` looks like a URL that embeds credentials (`scheme://user[:pw]@host`).
 pub fn url_has_userinfo(value: &str) -> bool {
@@ -85,9 +153,21 @@ struct StoreFile {
     connections: Vec<DbConnectionEntry>,
 }
 
+/// A stored entry that failed [`validate_entry`] on load (e.g. a plaintext password written by
+/// an older version or by hand). It is not loaded, so it is never sent to a driver nor written
+/// back by the next save; only its id, name and the reason (key names only) are kept.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantinedConnection {
+    pub id: String,
+    pub name: String,
+    pub reason: String,
+}
+
+#[derive(Clone)]
 pub struct ConnectionStore {
     path: PathBuf,
     entries: BTreeMap<String, DbConnectionEntry>,
+    quarantined: Vec<QuarantinedConnection>,
 }
 
 /// `<data_dir>/db`.
@@ -111,14 +191,27 @@ impl ConnectionStore {
         if path.exists() {
             let text = std::fs::read_to_string(path)?;
             let file: StoreFile = serde_json::from_str(&text)?;
-            let entries = file
-                .connections
-                .into_iter()
-                .map(|e| (e.config.id.clone(), e))
-                .collect();
+            let mut entries = BTreeMap::new();
+            let mut quarantined = Vec::new();
+            for e in file.connections {
+                match validate_entry(&e.config, &[]) {
+                    Ok(()) => {
+                        entries.insert(e.config.id.clone(), e);
+                    }
+                    Err(err) => {
+                        tracing::warn!(id = %e.config.id, "connection quarantined: {err}");
+                        quarantined.push(QuarantinedConnection {
+                            id: e.config.id.clone(),
+                            name: e.config.name.clone(),
+                            reason: err.to_string(),
+                        });
+                    }
+                }
+            }
             return Ok(Self {
                 path: path.to_path_buf(),
                 entries,
+                quarantined,
             });
         }
         let mut store = Self::starter(data_dir);
@@ -156,7 +249,13 @@ impl ConnectionStore {
         Self {
             path: connections_path(data_dir),
             entries: BTreeMap::from([(entry.config.id.clone(), entry)]),
+            quarantined: Vec::new(),
         }
+    }
+
+    /// Entries refused on load (see [`QuarantinedConnection`]).
+    pub fn quarantined(&self) -> &[QuarantinedConnection] {
+        &self.quarantined
     }
 
     pub fn path(&self) -> &Path {
@@ -186,8 +285,13 @@ impl ConnectionStore {
         self.entries.remove(id).is_some()
     }
 
-    /// Atomic write: `connections.json.tmp` then rename over the target.
+    /// Atomic write: a freshly created (`create_new`) uniquely named temp file next to the
+    /// target, synced, then renamed over it. Every entry is validated again first.
     pub fn save(&self) -> Result<(), DbError> {
+        use std::io::Write;
+        for e in self.entries.values() {
+            validate_entry(&e.config, &[])?;
+        }
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -196,9 +300,23 @@ impl ConnectionStore {
             connections: self.entries.values().cloned().collect(),
         };
         let json = serde_json::to_vec_pretty(&file)?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, &self.path)?;
+        let tmp = self
+            .path
+            .with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
+        let written = (|| {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            f.write_all(&json)?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, &self.path)
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written?;
         Ok(())
     }
 
@@ -240,12 +358,15 @@ fn is_credential_key(key: &str, secret_keys: &[String]) -> bool {
     if key.ends_with(SECRET_REF_SUFFIX) {
         return false;
     }
-    let lower = key.to_ascii_lowercase();
     secret_keys.iter().any(|k| k.eq_ignore_ascii_case(key))
-        || FALLBACK_SECRET_MARKERS.iter().any(|m| lower.contains(m))
+        || credential_like(&key.to_ascii_lowercase())
 }
 
-pub(crate) fn validate_entry(c: &ConnectionConfig, secret_keys: &[String]) -> Result<(), DbError> {
+/// The one Vault-boundary check shared by loading, saving and the Hub: no plaintext
+/// credential parameter (driver `secret` fields and credential-like names), no URL with
+/// userinfo, no credential query option in a connection URI and no `password=` connection
+/// string. Errors name the offending key, never its value.
+pub fn validate_entry(c: &ConnectionConfig, secret_keys: &[String]) -> Result<(), DbError> {
     if c.id.trim().is_empty() {
         return Err(DbError::InvalidConnection("id must not be empty".into()));
     }
@@ -262,6 +383,16 @@ pub(crate) fn validate_entry(c: &ConnectionConfig, secret_keys: &[String]) -> Re
         if url_has_userinfo(v) {
             return Err(DbError::InvalidConnection(format!(
                 "`{k}` must not embed credentials; use the password field"
+            )));
+        }
+        if let Some(opt) = url_credential_option(v) {
+            return Err(DbError::InvalidConnection(format!(
+                "`{k}` must not carry the credential option `{opt}`; store it in the vault"
+            )));
+        }
+        if DSN_PASSWORD_RE.is_match(v) {
+            return Err(DbError::InvalidConnection(format!(
+                "`{k}` must not embed a password; use the password field"
             )));
         }
     }
@@ -382,6 +513,90 @@ pub(crate) mod tests {
         assert!(my.config.ai_exclude);
         assert_eq!(my.ai_samples, AiSampleMode::DdlOnly);
         assert_eq!(my.tags, vec!["orders".to_string()]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn with_param(k: &str, v: &str) -> ConnectionConfig {
+        let mut c = config("c", "drv-mongodb", "dev");
+        c.params.insert(k.into(), v.into());
+        c
+    }
+
+    #[test]
+    fn connection_uris_and_dsns_must_not_carry_credentials() {
+        for v in [
+            "mongodb://db.example/?tls=true&tlsCertificateKeyFilePassword=s3cret",
+            "mongodb://db.example/?tlsCertificateKeyFile%50assword=s3cret",
+            "mongodb://h/?authMechanism=MONGODB-AWS&authMechanismProperties=AWS_SESSION_TOKEN:abc",
+            "postgres://h:5432/app?sslmode=require&sslpassword=s3cret",
+            "mysql://h/app?password=s3cret",
+            "http://ch.example:8123/?user=a&password=s3cret#frag",
+            "redis://h:6379/0?token=s3cret",
+            "host=db.internal port=5432 password=s3cret",
+            "Server=h;Uid=a;Pwd=s3cret;",
+        ] {
+            let err = validate_entry(&with_param("uri", v), &[]).unwrap_err();
+            assert!(!err.to_string().contains("s3cret"), "{err}");
+            assert!(!err.to_string().contains("abc"), "{err}");
+        }
+        for v in [
+            "mongodb://db.example/?tls=true&authSource=admin&tlsCAFile=/etc/ca.pem",
+            "http://ch.example:8123/?database=web",
+            "/var/data/app.sqlite",
+            "mongodb+srv://cluster0.example.net/?retryWrites=true",
+        ] {
+            assert!(validate_entry(&with_param("uri", v), &[]).is_ok(), "{v}");
+        }
+        assert!(validate_entry(&with_param("tls_key_passphrase", "x"), &[]).is_err());
+        assert!(validate_entry(&with_param("password_secret_id", "vault-1"), &[]).is_ok());
+    }
+
+    #[test]
+    fn plaintext_credentials_on_disk_are_quarantined_not_rewritten() {
+        let dir = temp_dir();
+        let path = connections_path(&dir);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let entry = |c: ConnectionConfig| serde_json::to_value(DbConnectionEntry::new(c)).unwrap();
+        let mut pw = config("pw", "drv-postgres", "prod");
+        pw.params.insert("password".into(), "hunter2-disk".into());
+        let uri = with_param(
+            "uri",
+            "mongodb://h/?tlsCertificateKeyFilePassword=hunter2-uri",
+        );
+        let mut uri = uri;
+        uri.id = "uri".into();
+        let ok = config("ok", "drv-sqlite", "dev");
+        let file =
+            serde_json::json!({ "version": 1, "connections": [entry(pw), entry(uri), entry(ok)] });
+        std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+
+        let mut store = ConnectionStore::load_or_starter(&path, &dir).unwrap();
+        assert!(store.get("pw").is_none() && store.get("uri").is_none());
+        assert!(store.get("ok").is_some());
+        let q = store.quarantined();
+        assert_eq!(
+            q.iter().map(|q| q.id.as_str()).collect::<Vec<_>>(),
+            ["pw", "uri"]
+        );
+        assert!(q.iter().all(|q| !q.reason.contains("hunter2")));
+        assert!(q[0].reason.contains("password"));
+
+        store
+            .upsert(
+                DbConnectionEntry::new(config("new", "drv-sqlite", "dev")),
+                &[],
+            )
+            .unwrap();
+        store.save().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("hunter2"), "plaintext written back: {text}");
+        assert!(text.contains("\"new\"") && text.contains("\"ok\""));
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
         std::fs::remove_dir_all(dir).ok();
     }
 }

@@ -3,7 +3,9 @@
 //! cached per connection; demo masking and the read-only lock are per-connection toggles.
 
 use crate::ai_sql::{AiSqlContext, AiSqlError, AiSqlOptions, build_context, ensure_ai_allowed};
-use crate::connections::{ConnectionStore, DbConnectionEntry, connections_path, db_dir};
+use crate::connections::{
+    ConnectionStore, DbConnectionEntry, QuarantinedConnection, connections_path, db_dir,
+};
 use crate::dialect::Dialect;
 use crate::driver_hub::{DriverHub, HubError, Page, RequestOptions, SchemaSnapshot};
 use crate::error::DbError;
@@ -218,19 +220,28 @@ impl DbWorkbench {
         let id = e.config.id.clone();
         {
             let mut store = wlock(&self.store);
-            store.upsert(e, &secret_keys)?;
-            store.save()?;
+            let mut next = store.clone();
+            next.upsert(e, &secret_keys)?;
+            next.save()?;
+            *store = next;
         }
         wlock(&self.schema_cache).remove(&id);
         Ok(())
     }
 
+    /// Stored connections refused on load because they carry plaintext credentials.
+    pub fn quarantined_connections(&self) -> Vec<QuarantinedConnection> {
+        rlock(&self.store).quarantined().to_vec()
+    }
+
     pub fn remove_connection(&self, id: &str) -> Result<bool, DbError> {
         let removed = {
             let mut store = wlock(&self.store);
-            let removed = store.remove(id);
+            let mut next = store.clone();
+            let removed = next.remove(id);
             if removed {
-                store.save()?;
+                next.save()?;
+                *store = next;
             }
             removed
         };
@@ -1635,6 +1646,22 @@ pub(crate) mod tests {
         let err = wb.apply_sync_plan("dev", &plan, true).await.unwrap_err();
         assert!(err.to_string().contains("not applied"), "{err}");
         assert!(executed(&rec).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn failed_save_does_not_publish_the_change() {
+        let (wb, _, dir) = workbench();
+        let path = connections_path(&dir);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(path.join("blocker")).unwrap();
+        let err = wb
+            .upsert_connection(DbConnectionEntry::new(config("late", "drv-sqlite", "dev")))
+            .unwrap_err();
+        assert!(matches!(err, DbError::Io(_)), "{err:?}");
+        assert!(wb.connection("late").is_none(), "memory must match disk");
+        assert!(wb.remove_connection("dev").is_err());
+        assert!(wb.connection("dev").is_some());
         std::fs::remove_dir_all(dir).ok();
     }
 }

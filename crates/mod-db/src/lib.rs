@@ -18,7 +18,9 @@ pub mod secrets;
 pub mod sidecar;
 pub mod workbench;
 
-pub use connections::{AiSampleMode, ConnectionStore, DbConnectionEntry, env_level};
+pub use connections::{
+    AiSampleMode, ConnectionStore, DbConnectionEntry, QuarantinedConnection, env_level,
+};
 pub use dialect::Dialect;
 pub use driver_hub::{
     DriverHub, DriverHubConfig, DriverInstaller, DriverSpawner, HubError, InMemorySpawner, Page,
