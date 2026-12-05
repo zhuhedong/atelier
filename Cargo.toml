@@ -12,6 +12,7 @@ members = [
     "crates/mod-demo",
     "crates/mod-knowledge",
     "crates/mod-ssh",
+    "crates/mod-rdp",
     "crates/atelier-desktop",
     "crates/poc-cpui",
     "crates/poc-gpui",
@@ -84,3 +85,4 @@ atelier-host-core = { path = "crates/atelier-host-core" }
 atelier-db-proto = { path = "crates/atelier-db-proto" }
 mod-knowledge = { path = "crates/mod-knowledge" }
 mod-ssh = { path = "crates/mod-ssh" }
+mod-rdp = { path = "crates/mod-rdp" }

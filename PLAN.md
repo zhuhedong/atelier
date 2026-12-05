@@ -44,7 +44,7 @@
 
 ---
 
-## 3. 当前已完成进度总览（14 个 Crate 已构建并全绿通过）
+## 3. 当前已完成进度总览（15 个 Crate 已构建并全绿通过）
 
 | 状态 | Crate 路径 | 职责与核心已实现能力 | 测试状态 |
 | :---: | :--- | :--- | :---: |
@@ -58,6 +58,7 @@
 | ✅ | `crates/atelier-db-proto` | RFC-04 统一动态驱动协议：`DriverCapabilities`、无损 `DbValue`、`TableSchema`/`StagedRowEdit`/`SessionProcessInfo`/`KvEntryDetail`、`DbDriverRequest`/`DbDriverResponse` 帧编解码 | 已通过 |
 | ✅ | `crates/mod-knowledge` | 多 Space 文件优先 `.md` + 内嵌 `rusqlite` FTS5 CJK 一元/二元分词索引 + 字段加权 + RRF 混合检索、5 色 Text-Quote 划线、`atelier:ssh`/`atelier:db` Runbook 解析、SSRF 防护网页采集（微信/GitHub API/通用正文）、`roxmltree` RSS/OPML 与 `primed` 防洪峰、RAG、本地 MCP、Sidecar 入口 | 已通过 |
 | ✅ | `crates/mod-ssh` | `SshAssetStore` + 只读 `~/.ssh/config` 解析 + 4A Web Portal URI 解析、RFC 6238 TOTP、ANSI 剥离 4A Expect 自动应答状态机、高危命令 `SafetyGuard`、Xshell Highlight Sets、3 层防护多终端广播、`russh-sftp` + `<5MiB` mtime 校验 + Zmodem (`rz`/`sz`) 探测、`/proc` 监控解析（4A 自动静默）+ 脱敏日志、真实 `portable-pty` + `alacritty_terminal` 本地终端、真实 `russh 0.66` (`ring` + Legacy 算法开关 + TOFU) 与 `TunnelBroker` | 已通过 |
+| ✅ | `crates/mod-rdp` | 纯 Rust `IronRDP 0.13`（TLS `rustls-ring` + CredSSP/NLA + TOFU 证书指纹 + Fast-Path 输入）、`ShmFrameBuffer` 零拷贝双缓冲脏矩形帧发布与 300ms `MS-RDPEDISP` 防抖、macOS `Cmd→Ctrl` 键位映射与 `Ctrl+Alt+Del`/`Win` 宏、4A `.rdp` 与 `rdp://` 解析、`CLIPRDR` 剪贴板策略与默认关闭的 `RDPDR` 单目录安全隔离、本机 `mstsc`/Windows App 兜底与完整 IPC Sidecar | 已通过 |
 | ✅ | `crates/atelier-desktop` | GPUI 正式主壳基础框架（Top Bar / Activity Rail / 总启动台 + 项目卡片 / `Ctrl+Shift+K` & `Cmd+K` 命令面板 / 开发微工具 / 模块市场 / 设置：Vault·AI·网络·进程诊断与任务中心 / 知识库与 SSH 占位槽位） | 已构建 |
 | ✅ | `crates/mod-demo` | Phase 0 压测参考 Sidecar（10k 目录 + 50k 表 + 30fps SHM + PTY） | 已通过 |
 | ✅ | `crates/poc-cpui` / `crates/poc-gpui` | Phase 0 UI 框架对比原型归档（保留可编译参考） | 已构建 |
@@ -98,22 +99,22 @@
 
 ---
 
-### Track B：RDP 远程桌面模块 (`mod-rdp`)
+### Track B：RDP 远程桌面模块 (`mod-rdp`) — ✅ 已完成
 - **依赖**：`atelier-protocol`、`atelier-ipc`、`atelier-vault`（✅ 已就绪）
 - **独占目录**：
   - `crates/mod-rdp/**`
 - **共享文件改动**：仅向根 `Cargo.toml` 追加 `crates/mod-rdp`。
 - **核心任务清单（对标 RFC-05）**：
-  - [ ] `Cargo.toml`：引入 `ironrdp = "0.17"`、`ironrdp-connector = "0.12"`（纯 Rust）、`atelier-ipc`、`atelier-protocol`、`atelier-vault`。
-  - [ ] `assets.rs`：RDP 连接资产模型（`env=prod` 警示色带、NLA 域账号 `DOMAIN\user`、画质档位：清晰/平衡/省流、固定分辨率或 `MS-RDPEDISP` 动态分辨率、SSH 隧道关联 `ssh_tunnel_host_id`、服务器证书指纹 TOFU）。
-  - [ ] `portal_rdp.rs`：解析 4A / UGate Web Portal 导出的 `.rdp` 文本文件与 `rdp://` URI（提取地址、端口、用户名、临时凭据/网关字段）。
-  - [ ] `keymap.rs`：macOS ↔ Windows 键位映射引擎（macOS 默认开启 `Cmd+C/V/X/A/Z/S/F` -> `Ctrl+...`、`Option` -> `Alt`，可一键切回原始键位，提供快捷发送 `Ctrl+Alt+Del` 与 `Win` 扫描码序列）。
-  - [ ] `channels.rs`：虚拟通道策略控制（`CLIPRDR` 双向文本/图片剪贴板默认开启；`RDPDR` 本地目录映射默认**关闭**，仅允许按会话显式授权单个共享交换目录且支持只读模式）。
-  - [ ] `framebuffer.rs`：基于 `atelier_ipc::ShmFrameBuffer` 的双缓冲脏矩形（`DirtyRect`）帧发布器与 32 字节 `FrameSignal` 通知，支持空闲 0 流量与无真实 RDP 服务器的离线测试画面/诊断帧渲染。
-  - [ ] `ironrdp_session.rs`：纯 Rust `IronRDP` 连接与解码封装（TLS + CredSSP/NLA 握手状态机、Fast-Path/Bitmap 脏矩形写入 `ShmFrameBuffer`）。
-  - [ ] `native_fallback.rs`：一键兜底拉起系统原生客户端（Windows 生成临时受保护 `.rdp` 拉起 `mstsc.exe`；macOS 拉起 Windows App / FreeRDP）。
-  - [ ] `main.rs`：`mod-rdp` 独立 Sidecar 入口（`run_rdp_sidecar`）。
-  - [ ] **验收测试**：`.rdp` / `rdp://` 解析单测、macOS `Cmd→Ctrl` 扫描码映射单测、`RDPDR` 默认拒绝与单目录只读授权策略单测、`ShmFrameBuffer` 脏矩形写入/读取集成测试、原生兜底 `.rdp` 生成测试。
+  - [x] `Cargo.toml`：引入 `ironrdp = "0.13"`、`ironrdp-tokio = "0.7"`、`ironrdp-tls = { version = "0.3", features = ["rustls-ring"] }`、`picky = "=7.0.0-rc.17"`（详见第 5 节兼容备忘）。
+  - [x] `assets.rs`：RDP 连接资产模型（`env=prod` 警示色带、NLA 域账号 `DOMAIN\user`、画质档位：清晰/平衡/省流、固定分辨率或 `MS-RDPEDISP` 动态分辨率、SSH 隧道关联 `ssh_tunnel_host_id`、服务器证书指纹 TOFU）。
+  - [x] `portal_rdp.rs`：解析 4A / UGate Web Portal 导出的 `.rdp` 文本文件与 `rdp://` URI（提取地址、端口、用户名、临时凭据/网关字段，并强制剥离不可信整盘映射）。
+  - [x] `keymap.rs`：macOS ↔ Windows 键位映射引擎（macOS 默认开启 `Cmd+C/V/X/A/Z/S/F` -> `Ctrl+...`、`Option` -> `Alt`，可一键切回原始键位，提供快捷发送 `Ctrl+Alt+Del` 与 `Win` 扫描码序列）。
+  - [x] `channels.rs`：虚拟通道策略控制（`CLIPRDR` 双向文本/图片剪贴板默认开启；`RDPDR` 本地目录映射默认**关闭**，仅允许按会话显式授权单个共享交换目录且阻断整盘与 `..` 路径穿越、支持只读模式）。
+  - [x] `framebuffer.rs`：基于 `atelier_ipc::ShmFrameBuffer` 的双缓冲脏矩形（`DirtyRect`）帧发布器与 300ms `ResizeDebouncer`，空闲 0 流量、含 `env=prod` 红色警戒栏预览帧与 GPUI `RGBA->BGRA` 转换工具。
+  - [x] `ironrdp_session.rs`：纯 Rust `IronRDP` 连接与解码封装（TLS + CredSSP/NLA 握手状态机、TOFU 证书指纹校验、Fast-Path 键盘编码、Bitmap 脏矩形写入 `ShmFrameBuffer`、支持 SSH 隧道 `127.0.0.1:<port>` 目标）。
+  - [x] `native_fallback.rs`：一键兜底拉起系统原生客户端（Windows 生成临时受保护 `.rdp` 拉起 `mstsc.exe`；macOS 拉起 Windows App / Linux `xfreerdp`）。
+  - [x] `main.rs`：`mod-rdp` 独立 Sidecar 入口（`run_rdp_sidecar`）。
+  - [x] **验收测试**：5/5 单元与 IPC 端到端集成测试全部通过（`.rdp`/`rdp://` 解析、macOS `Cmd→Ctrl` & Fast-Path 编码、`RDPDR` 默认拒绝与单目录隔离、`ShmFrameBuffer` 脏矩形读写与空闲 0 流量、`LocalIpcServer <-> mod-rdp` 完整握手/目录上报/心跳/关闭 E2E）。
 
 ---
 
@@ -214,6 +215,9 @@
    - 替换动态 `Arc<RenderImage>` 必须先 `window.drop_image(old_img)`。
 5. **跨平台 Local IPC (`interprocess 2.4`)**：
    - `interprocess::local_socket::tokio::{RecvHalf, SendHalf}` 已废弃，统一按 `crates/atelier-ipc` 的 `Arc<Stream>` 方案收发。
+6. **IronRDP 与 `russh 0.66` 共存版本锁定 (`mod-rdp`)**：
+   - `ironrdp 0.14–0.17` 依赖 `picky 7.0.0-rc.20..26`，后者锁死 `ecdsa@=0.17.0-rc.*` / `rsa@=0.10.0-rc.*`，与 `russh 0.66` 的正式版 `ecdsa 0.17.0` / `rsa 0.10.0` 在同一 workspace 内不可共存；而 `picky 7.0.0-rc.18` 会因 `picky-asn1-x509 0.15.6` 新增 `Mldsa` 变体而编译失败。
+   - 已验证无冲突黄金组合：**`ironrdp = "0.13"` + `ironrdp-tokio = "0.7"` + `ironrdp-tls = { version = "0.3", features = ["rustls-ring"] }` + `picky = "=7.0.0-rc.17"`**，全工作区零冲突、零警告编译通过！
 
 ---
 
