@@ -4,12 +4,13 @@
 //! always sends `read_only = true`, caps rows and masks sensitive columns and values. Vault
 //! content is never exposed.
 
+use crate::dialect::Dialect;
 use crate::driver_hub::{HubError, Page, RequestOptions};
 use crate::error::DbError;
 use crate::safety::audit::AuditOutcome;
 use crate::safety::guard::SafetyReason;
 use crate::safety::masking::{MASK, is_sensitive_column, mask_sensitive_values};
-use crate::safety::splitter::{StatementKind, classify, split_sql};
+use crate::safety::splitter::{StatementKind, Tok, classify, split_sql, tokens};
 use crate::workbench::{DbWorkbench, Engine, engine_of, single_read_statement};
 use serde_json::{Value, json};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -322,10 +323,25 @@ impl DbMcpHandler {
             },
             elapsed,
         );
+        let projection = match engine {
+            Engine::Sql(d) => sql_projection(&text, d),
+            Engine::Mongo => mongo_projection(&text),
+            Engine::Redis => Projection::ByName,
+        };
         let sensitive: Vec<bool> = page
             .columns
             .iter()
-            .map(|col| is_sensitive_column(&col.name))
+            .enumerate()
+            .map(|(i, col)| {
+                is_sensitive_column(&col.name)
+                    || match &projection {
+                        Projection::ByName => false,
+                        Projection::MaskAll => true,
+                        Projection::MaskColumns(m) => {
+                            m.len() != page.columns.len() || m.get(i).copied().unwrap_or(true)
+                        }
+                    }
+            })
             .collect();
         let rows: Vec<Value> = page
             .rows
@@ -392,6 +408,166 @@ impl DbMcpHandler {
             }
         })
     }
+}
+
+/// How reliably result columns can be traced back to source columns (for masking by name).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Projection {
+    /// Result names are source column names: mask by name (plus value patterns).
+    ByName,
+    /// Per select-list item: `true` = the source cannot be told, mask the whole column.
+    MaskColumns(Vec<bool>),
+    /// No reliable mapping (set operations, CTEs, derived tables, `*` mixed with
+    /// expressions, renaming pipelines): mask every column.
+    MaskAll,
+}
+
+/// Select-list analysis for MCP masking. Only bare column references (`col`, `t.col`, `"col"`,
+/// optionally aliased to their own name) and literals keep their name; aliases, expressions
+/// and function calls hide where a value comes from, so such columns are masked entirely.
+/// Views can still rename columns server-side; MCP connections should use accounts without
+/// access to sensitive views.
+fn sql_projection(sql: &str, d: Dialect) -> Projection {
+    let (mut toks, _) = tokens(sql, d);
+    toks.retain(|t| t.kind != Tok::ExecMarker);
+    let word = |i: usize| {
+        toks.get(i)
+            .filter(|t| t.kind == Tok::Word)
+            .map(|t| t.text(sql).to_ascii_uppercase())
+    };
+    let punct = |i: usize, c: u8| toks.get(i).is_some_and(|t| t.kind == Tok::Punct(c));
+    match word(0).as_deref() {
+        Some("SELECT") => {}
+        Some("WITH" | "VALUES" | "TABLE") => return Projection::MaskAll,
+        None if punct(0, b'(') => return Projection::MaskAll,
+        _ => return Projection::ByName,
+    }
+    let top = |i: usize| toks[i].depth == 0;
+    if (0..toks.len()).any(|i| {
+        top(i)
+            && word(i)
+                .is_some_and(|w| matches!(w.as_str(), "UNION" | "INTERSECT" | "EXCEPT" | "MINUS"))
+    }) {
+        return Projection::MaskAll;
+    }
+    let from = (1..toks.len()).find(|&i| top(i) && word(i).as_deref() == Some("FROM"));
+    if let Some(f) = from
+        && (f..toks.len()).any(|i| {
+            top(i)
+                && punct(i + 1, b'(')
+                && (word(i).is_some_and(|w| matches!(w.as_str(), "FROM" | "JOIN" | "LATERAL"))
+                    || punct(i, b','))
+        })
+    {
+        return Projection::MaskAll;
+    }
+    let mut start = 1;
+    while word(start).is_some_and(|w| matches!(w.as_str(), "DISTINCT" | "ALL")) {
+        start += 1;
+    }
+    let end = from.unwrap_or(toks.len());
+    let mut items: Vec<(usize, usize)> = Vec::new();
+    let mut a = start;
+    for i in start..end {
+        if top(i) && punct(i, b',') {
+            items.push((a, i));
+            a = i + 1;
+        }
+    }
+    items.push((a, end));
+    let mut has_star = false;
+    let masked: Vec<bool> = items
+        .iter()
+        .map(|&(a, b)| {
+            let t = &toks[a..b];
+            let kind = |k: usize| t.get(k).map(|x| x.kind);
+            if t.len() == 1 && matches!(t[0].kind, Tok::Num | Tok::Str) {
+                return false;
+            }
+            if t.last().is_some_and(|x| x.kind == Tok::Punct(b'*'))
+                && (t.len() == 1 || (t.len() >= 3 && kind(t.len() - 2) == Some(Tok::Punct(b'.'))))
+            {
+                has_star = true;
+                return false;
+            }
+            // `a.b.c` chain, optionally `AS <same name>`.
+            let mut k = 0;
+            let mut last = None;
+            while matches!(kind(k), Some(Tok::Word | Tok::QuotedIdent)) {
+                last = Some(&t[k]);
+                if kind(k + 1) == Some(Tok::Punct(b'.')) {
+                    k += 2;
+                } else {
+                    k += 1;
+                    break;
+                }
+            }
+            let Some(last) = last else { return true };
+            let unq = |x: &crate::safety::splitter::Token| {
+                x.text(sql)
+                    .trim_matches(['"', '`', '[', ']'])
+                    .to_lowercase()
+            };
+            match &t[k..] {
+                [] => false,
+                [alias] if matches!(alias.kind, Tok::Word | Tok::QuotedIdent) => {
+                    unq(alias) != unq(last)
+                }
+                [as_kw, alias]
+                    if as_kw.text(sql).eq_ignore_ascii_case("AS")
+                        && matches!(alias.kind, Tok::Word | Tok::QuotedIdent) =>
+                {
+                    unq(alias) != unq(last)
+                }
+                _ => true,
+            }
+        })
+        .collect();
+    if masked.iter().all(|m| !m) {
+        Projection::ByName
+    } else if has_star {
+        Projection::MaskAll
+    } else {
+        Projection::MaskColumns(masked)
+    }
+}
+
+/// Mongo commands whose result fields may be renamed or computed (aggregation stages other
+/// than filters, computed find projections, `distinct` on a sensitive key) are masked whole.
+fn mongo_projection(cmd: &str) -> Projection {
+    let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(cmd) else {
+        return Projection::MaskAll;
+    };
+    if let Some(Value::Array(stages)) = doc.get("pipeline") {
+        let plain = stages.iter().all(|st| {
+            st.as_object().is_some_and(|m| {
+                m.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "$match" | "$sort" | "$limit" | "$skip" | "$sample"
+                    )
+                })
+            })
+        });
+        return if plain {
+            Projection::ByName
+        } else {
+            Projection::MaskAll
+        };
+    }
+    if let Some(Value::Object(p)) = doc.get("projection")
+        && p.values()
+            .any(|v| !matches!(v, Value::Number(_) | Value::Bool(_)))
+    {
+        return Projection::MaskAll;
+    }
+    if let Some(Value::String(key)) = doc.get("key")
+        && doc.contains_key("distinct")
+        && is_sensitive_column(key)
+    {
+        return Projection::MaskAll;
+    }
+    Projection::ByName
 }
 
 async fn respond(stream: &mut TcpStream, status: u16, body: Option<&Value>) {
@@ -841,6 +1017,103 @@ mod tests {
             TcpStream::connect(addr).await.is_err(),
             "listener closed after shutdown"
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn projection_tracing_for_masking() {
+        use Projection::*;
+        let pg = |q: &str| sql_projection(q, Dialect::Postgres);
+        assert_eq!(pg("SELECT id, email FROM users"), ByName);
+        assert_eq!(pg("SELECT u.id, \"users\".\"email\" FROM users u"), ByName);
+        assert_eq!(pg("SELECT *, 1 FROM users"), ByName);
+        assert_eq!(pg("SELECT u.* FROM users u WHERE id = 1"), ByName);
+        assert_eq!(pg("SELECT email AS email FROM users"), ByName);
+        assert_eq!(pg("SHOW TABLES"), ByName);
+        assert_eq!(
+            pg("SELECT id, password_hash AS note FROM users"),
+            MaskColumns(vec![false, true])
+        );
+        assert_eq!(
+            pg("SELECT id, password_hash note FROM users"),
+            MaskColumns(vec![false, true])
+        );
+        assert_eq!(
+            pg("SELECT lower(email), id FROM users"),
+            MaskColumns(vec![true, false])
+        );
+        assert_eq!(pg("SELECT email || '' FROM users"), MaskColumns(vec![true]));
+        assert_eq!(
+            pg("SELECT (SELECT password FROM u LIMIT 1) FROM t"),
+            MaskColumns(vec![true])
+        );
+        assert_eq!(pg("SELECT *, password AS x FROM users"), MaskAll);
+        assert_eq!(
+            pg("SELECT name FROM t UNION SELECT password FROM u"),
+            MaskAll
+        );
+        assert_eq!(
+            pg("WITH x AS (SELECT password AS name FROM u) SELECT name FROM x"),
+            MaskAll
+        );
+        assert_eq!(
+            pg("SELECT name FROM (SELECT password AS name FROM u) s"),
+            MaskAll
+        );
+        assert_eq!(pg("SELECT name FROM t, (SELECT 1) s"), MaskAll);
+        assert_eq!(pg("(SELECT password FROM u)"), MaskAll);
+        assert_eq!(
+            sql_projection("SELECT email /*!AS x */ FROM users", Dialect::MySql),
+            MaskColumns(vec![true])
+        );
+        assert_eq!(mongo_projection(r#"{"find": "u", "filter": {}}"#), ByName);
+        assert_eq!(
+            mongo_projection(r#"{"find": "u", "projection": {"name": 1}}"#),
+            ByName
+        );
+        assert_eq!(
+            mongo_projection(r#"{"find": "u", "projection": {"x": "$password"}}"#),
+            MaskAll
+        );
+        assert_eq!(
+            mongo_projection(
+                r#"{"aggregate": "u", "pipeline": [{"$match": {}}, {"$limit": 1}], "cursor": {}}"#
+            ),
+            ByName
+        );
+        assert_eq!(
+            mongo_projection(
+                r#"{"aggregate": "u", "pipeline": [{"$project": {"x": "$pwd"}}], "cursor": {}}"#
+            ),
+            MaskAll
+        );
+        assert_eq!(
+            mongo_projection(r#"{"distinct": "u", "key": "password"}"#),
+            MaskAll
+        );
+    }
+
+    #[tokio::test]
+    async fn aliased_sensitive_columns_are_masked() {
+        let (h, _, dir) = handler();
+        for sql in [
+            "SELECT email AS contact, note FROM users",
+            "SELECT email contact FROM users",
+            "WITH x AS (SELECT email AS v FROM users) SELECT v FROM x",
+        ] {
+            let res = call(
+                &h,
+                "run_readonly_query",
+                json!({"connection_id": "dev", "sql": sql}),
+            )
+            .await;
+            let rows = res["result"]["structuredContent"]["rows"]
+                .as_array()
+                .unwrap()
+                .clone();
+            assert!(!rows.is_empty(), "{sql}: {res}");
+            assert!(rows.iter().all(|r| r[0] == "***"), "{sql}: {rows:?}");
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 }

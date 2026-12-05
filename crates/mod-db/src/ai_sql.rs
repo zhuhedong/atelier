@@ -746,4 +746,28 @@ mod tests {
         assert_eq!(extract_sql_blocks(md), ["SELECT 1;", "SELECT 2"]);
         assert!(extract_sql_blocks("no code").is_empty());
     }
+
+    #[test]
+    fn samples_mask_nested_json_keys() {
+        let cols = vec![
+            QueryColumn {
+                name: "id".into(),
+                type_name: "INTEGER".into(),
+                comment: None,
+            },
+            QueryColumn {
+                name: "profile".into(),
+                type_name: "JSON".into(),
+                comment: None,
+            },
+        ];
+        let rows = vec![vec![
+            DbValue::Int64(1),
+            DbValue::Json(r#"{"theme":"dark","password":"short1","auth":{"token":"t0k"}}"#.into()),
+        ]];
+        let s = mask_sample("customers", &cols, &rows);
+        let cell = &s.rows[0][1];
+        assert!(!cell.contains("short1") && !cell.contains("t0k"), "{cell}");
+        assert!(cell.contains("dark"), "{cell}");
+    }
 }

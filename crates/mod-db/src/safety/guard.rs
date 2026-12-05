@@ -403,7 +403,7 @@ pub(crate) fn redis_is_read_only(words: &[String]) -> bool {
         .map(|w| w.to_ascii_uppercase())
         .unwrap_or_default();
     match cmd.as_str() {
-        "CONFIG" => sub == "GET",
+        "CONFIG" => sub == "GET" && !redis_config_get_sensitive(words),
         "CLIENT" => matches!(sub.as_str(), "LIST" | "INFO" | "GETNAME" | "ID"),
         "SLOWLOG" => matches!(sub.as_str(), "GET" | "LEN"),
         "MEMORY" => matches!(sub.as_str(), "USAGE" | "STATS" | "DOCTOR"),
@@ -412,6 +412,19 @@ pub(crate) fn redis_is_read_only(words: &[String]) -> bool {
             REDIS_READ_ONLY.contains(&cmd.as_str()) || REDIS_READ_ONLY_EXTRA.contains(&cmd.as_str())
         }
     }
+}
+
+/// `CONFIG GET` naming a credential-bearing parameter (`requirepass`, `masterauth`,
+/// `tls-key-file-pass`, …) or using a glob pattern that may match one.
+pub(crate) fn redis_config_get_sensitive(words: &[String]) -> bool {
+    words.len() < 3
+        || words.iter().skip(2).any(|w| {
+            let w = w.to_ascii_lowercase();
+            w.contains(['*', '?', '['])
+                || ["pass", "auth", "secret", "key", "user", "acl"]
+                    .iter()
+                    .any(|m| w.contains(m))
+        })
 }
 
 pub(crate) fn redis_statement_info(line: &str) -> StatementInfo {
@@ -604,6 +617,9 @@ impl SafetyGuard {
             .get(1)
             .map(|w| w.to_ascii_uppercase())
             .unwrap_or_default();
+        if cmd == "CONFIG" && sub == "GET" {
+            return destructive(p, SafetyReason::RedisDangerous("CONFIG GET".into()));
+        }
         let dangerous = REDIS_DANGEROUS.contains(&cmd.as_str())
             || (matches!(cmd.as_str(), "SCRIPT" | "FUNCTION") && sub == "FLUSH")
             || (cmd == "CLUSTER" && matches!(sub.as_str(), "RESET" | "FAILOVER"))
@@ -1003,5 +1019,37 @@ mod tests {
             V::RequireConfirm(vec![R::ProdWrite])
         );
         assert_eq!(g.evaluate_redis(&prod, "SINTER a b"), V::Allow);
+    }
+
+    #[test]
+    fn redis_config_get_only_reads_harmless_parameters() {
+        let g = SafetyGuard;
+        let (dev, prod) = (policy("dev", false), policy("prod", false));
+        for ok in [
+            "CONFIG GET maxmemory",
+            "config get maxmemory-policy timeout",
+        ] {
+            assert_eq!(g.evaluate_redis(&prod, ok), V::Allow, "{ok}");
+            assert!(redis_is_read_only(&redis_words(ok)));
+        }
+        for bad in [
+            "CONFIG GET requirepass",
+            "CONFIG GET masterauth",
+            "config get MASTERUSER",
+            "CONFIG GET tls-key-file-pass",
+            "CONFIG GET *",
+            "CONFIG GET *pass*",
+            "CONFIG GET maxmemory requirepass",
+            "CONFIG GET",
+        ] {
+            assert!(!redis_is_read_only(&redis_words(bad)), "{bad}");
+            let r = || vec![R::RedisDangerous("CONFIG GET".into())];
+            assert_eq!(g.evaluate_redis(&prod, bad), V::Block(r()), "{bad}");
+            assert_eq!(g.evaluate_redis(&dev, bad), V::RequireConfirm(r()), "{bad}");
+            assert_eq!(
+                g.evaluate_redis(&policy("dev", true), bad),
+                V::Block(vec![R::ReadOnlyLocked])
+            );
+        }
     }
 }

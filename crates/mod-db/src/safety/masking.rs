@@ -70,8 +70,56 @@ fn text_is_sensitive(s: &str) -> bool {
         || LONG_B64_RE.is_match(s)
 }
 
-/// Value-pattern fallback: masks the whole value when it contains sensitive-looking data.
+/// Masks a JSON document recursively: values under sensitive key names (any depth) and string /
+/// number values that look sensitive become `"***"`.
+pub fn mask_json(v: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value as J;
+    let masked = || J::String(MASK.into());
+    match v {
+        J::Object(m) => J::Object(
+            m.iter()
+                .map(|(k, x)| {
+                    let x = if is_sensitive_column(k) && !x.is_null() {
+                        masked()
+                    } else {
+                        mask_json(x)
+                    };
+                    (k.clone(), x)
+                })
+                .collect(),
+        ),
+        J::Array(items) => J::Array(items.iter().map(mask_json).collect()),
+        J::String(s) if text_is_sensitive(s) => masked(),
+        J::Number(n) if text_is_sensitive(&n.to_string()) => masked(),
+        x => x.clone(),
+    }
+}
+
+fn json_document(s: &str) -> Option<serde_json::Value> {
+    let t = s.trim_start();
+    if !t.starts_with(['{', '[']) {
+        return None;
+    }
+    serde_json::from_str(s).ok()
+}
+
+/// Value-pattern fallback: JSON documents (`Json`, or `Text` holding an object / array) are
+/// masked per key with [`mask_json`]; other values are masked whole when they contain
+/// sensitive-looking data.
 pub fn mask_sensitive_values(v: &DbValue) -> DbValue {
+    match v {
+        DbValue::Json(s) => {
+            if let Some(doc) = json_document(s) {
+                return DbValue::Json(mask_json(&doc).to_string());
+            }
+        }
+        DbValue::Text(s) => {
+            if let Some(doc) = json_document(s) {
+                return DbValue::Text(mask_json(&doc).to_string());
+            }
+        }
+        _ => {}
+    }
     let sensitive = match v {
         DbValue::Text(s) | DbValue::Json(s) | DbValue::Decimal(s) => text_is_sensitive(s),
         DbValue::Int64(i) => text_is_sensitive(&i.to_string()),
@@ -261,6 +309,26 @@ mod tests {
                 DbValue::Int64(1)
             ])),
             DbValue::Array(vec![DbValue::Text(MASK.into()), DbValue::Int64(1)])
+        );
+    }
+
+    #[test]
+    fn json_documents_are_masked_by_key_at_any_depth() {
+        let doc = r#"{"name":"ann","password":"short","nested":{"api_key":"k1","list":[{"token":"t"},{"ok":"x@y.io"}]},"n":1}"#;
+        for v in [DbValue::Json(doc.into()), DbValue::Text(doc.into())] {
+            let out = mask_sensitive_values(&v).to_display_string();
+            for secret in ["short", "k1", "\"t\"", "x@y.io"] {
+                assert!(!out.contains(secret), "{out}");
+            }
+            assert!(out.contains("\"name\":\"ann\"") && out.contains("\"n\":1"), "{out}");
+        }
+        assert_eq!(
+            mask_sensitive_values(&DbValue::Json(r#"{"password":null}"#.into())),
+            DbValue::Json(r#"{"password":null}"#.into())
+        );
+        assert_eq!(
+            mask_sensitive_values(&DbValue::Text("{not json".into())),
+            DbValue::Text("{not json".into())
         );
     }
 }
