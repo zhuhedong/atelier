@@ -1,2 +1,1307 @@
-//! `DbWorkbench`: the facade Track D calls — safety guard, then execution, then audit; schema
-//! cache, session toggles, staged edits, sync plans, transfer and AI SQL context. Plan §3.2.3.
+//! `DbWorkbench`: the façade Track D (library mode) and the Sidecar call. Every statement goes
+//! guard → (audit when blocked / unconfirmed) → `DriverHub` → audit; schema snapshots are
+//! cached per connection; demo masking and the read-only lock are per-connection toggles.
+
+use crate::ai_sql::{AiSqlContext, AiSqlError, AiSqlOptions, build_context, ensure_ai_allowed};
+use crate::connections::{ConnectionStore, DbConnectionEntry, connections_path, db_dir};
+use crate::dialect::Dialect;
+use crate::driver_hub::{DriverHub, HubError, Page, RequestOptions, SchemaSnapshot};
+use crate::error::DbError;
+use crate::safety::audit::{AuditEntry, AuditLog, AuditOutcome};
+use crate::safety::guard::{
+    SafetyGuard, SafetyPolicy, SafetyReason, SafetyVerdict, ScriptVerdict, mongo_statement_info,
+    redis_is_read_only, redis_statement_info, redis_words,
+};
+use crate::safety::inspector::{InspectorField, inspect_row};
+use crate::safety::masking::MaskingPolicy;
+use crate::safety::splitter::{SqlStatement, StatementInfo, classify, split_sql};
+use crate::schema_diff::ddl::pk_columns;
+use crate::schema_diff::structure::SyncPlan;
+use crate::schema_diff::transfer::{
+    TransferJob, TransferMode, TransferProgress, TransferReport, run_transfer,
+};
+use atelier_db_proto::{
+    ConnectionConfig, DbValue, QueryColumn, QueryResultPage, StagedRowEdit, TableSchema,
+};
+use atelier_protocol::CatalogSearchEntry;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionToggles {
+    pub read_only_lock: bool,
+    pub demo_masking: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RunOptions {
+    pub page: Page,
+    pub confirmed: bool,
+    pub timeout: Option<Duration>,
+}
+
+#[derive(Clone, Debug)]
+pub enum StatementOutcome {
+    Rows(QueryResultPage),
+    Affected { rows: u64, elapsed_ms: u64 },
+    Blocked(Vec<SafetyReason>),
+    NeedsConfirmation(Vec<SafetyReason>),
+    Failed { code: String, message: String },
+    Skipped,
+}
+
+#[derive(Clone, Debug)]
+pub struct StatementRun {
+    pub statement: SqlStatement,
+    pub info: StatementInfo,
+    pub outcome: StatementOutcome,
+}
+
+#[derive(Clone, Debug)]
+pub struct ScriptRun {
+    pub verdict: ScriptVerdict,
+    pub runs: Vec<StatementRun>,
+}
+
+impl ScriptRun {
+    /// Every statement ran successfully.
+    pub fn succeeded(&self) -> bool {
+        self.runs.iter().all(|r| {
+            matches!(
+                r.outcome,
+                StatementOutcome::Rows(_) | StatementOutcome::Affected { .. }
+            )
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedPreview {
+    pub statements: Vec<String>,
+    pub applied: bool,
+    pub affected_rows: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectKind {
+    Table,
+    View,
+    Column,
+    Comment,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectHit {
+    pub connection_id: String,
+    pub connection_name: String,
+    pub kind: ObjectKind,
+    /// `ns.name` (or `name` when the namespace is empty).
+    pub table: String,
+    pub column: Option<String>,
+    /// The matched text (name or comment).
+    pub matched: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Engine {
+    Sql(Dialect),
+    Redis,
+    Mongo,
+}
+
+pub(crate) fn engine_of(c: &ConnectionConfig) -> Result<Engine, DbError> {
+    if let Some(d) = Dialect::from_driver_id(&c.driver_id) {
+        return Ok(Engine::Sql(d));
+    }
+    match c.driver_id.as_str() {
+        "drv-redis" => Ok(Engine::Redis),
+        "drv-mongodb" => Ok(Engine::Mongo),
+        other => Err(DbError::Invalid(format!(
+            "no statement engine for driver `{other}`"
+        ))),
+    }
+}
+
+fn rlock<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn wlock<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    l.write().unwrap_or_else(|e| e.into_inner())
+}
+
+fn mask_page(page: &mut QueryResultPage, m: &MaskingPolicy) {
+    if !m.enabled {
+        return;
+    }
+    for row in &mut page.rows {
+        for (v, c) in row.iter_mut().zip(&page.columns) {
+            *v = m.mask_for_display(&c.name, v);
+        }
+    }
+}
+
+pub struct DbWorkbench {
+    data_dir: PathBuf,
+    hub: Arc<DriverHub>,
+    store: RwLock<ConnectionStore>,
+    audit: AuditLog,
+    guard: SafetyGuard,
+    toggles: RwLock<HashMap<String, SessionToggles>>,
+    schema_cache: RwLock<HashMap<String, SchemaSnapshot>>,
+}
+
+impl DbWorkbench {
+    /// Loads (or creates with the demo connection) `<data_dir>/db/connections.json` and opens
+    /// the audit log in `<data_dir>/db/audit/`.
+    pub fn open(data_dir: &Path, hub: Arc<DriverHub>) -> Result<Self, DbError> {
+        let store = ConnectionStore::load_or_starter(&connections_path(data_dir), data_dir)?;
+        let audit = AuditLog::open(&db_dir(data_dir).join("audit"))?;
+        Ok(Self {
+            data_dir: data_dir.to_path_buf(),
+            hub,
+            store: RwLock::new(store),
+            audit,
+            guard: SafetyGuard,
+            toggles: RwLock::new(HashMap::new()),
+            schema_cache: RwLock::new(HashMap::new()),
+        })
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn hub(&self) -> &Arc<DriverHub> {
+        &self.hub
+    }
+
+    pub fn audit(&self) -> &AuditLog {
+        &self.audit
+    }
+
+    pub fn connections(&self) -> Vec<DbConnectionEntry> {
+        rlock(&self.store).list().cloned().collect()
+    }
+
+    pub fn connection(&self, id: &str) -> Option<DbConnectionEntry> {
+        rlock(&self.store).get(id).cloned()
+    }
+
+    pub fn catalog_entries(&self) -> Vec<CatalogSearchEntry> {
+        rlock(&self.store).catalog_entries()
+    }
+
+    fn entry(&self, id: &str) -> Result<DbConnectionEntry, DbError> {
+        self.connection(id)
+            .ok_or_else(|| DbError::ConnectionNotFound(id.to_string()))
+    }
+
+    /// Validates (no plaintext credentials) and persists the entry.
+    pub fn upsert_connection(&self, e: DbConnectionEntry) -> Result<(), DbError> {
+        let secret_keys: Vec<String> = self
+            .hub
+            .cached_capabilities(&e.config.driver_id)
+            .map(|c| {
+                c.connection_fields
+                    .into_iter()
+                    .filter(|f| f.secret)
+                    .map(|f| f.key)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let id = e.config.id.clone();
+        {
+            let mut store = wlock(&self.store);
+            store.upsert(e, &secret_keys)?;
+            store.save()?;
+        }
+        wlock(&self.schema_cache).remove(&id);
+        Ok(())
+    }
+
+    pub fn remove_connection(&self, id: &str) -> Result<bool, DbError> {
+        let removed = {
+            let mut store = wlock(&self.store);
+            let removed = store.remove(id);
+            if removed {
+                store.save()?;
+            }
+            removed
+        };
+        wlock(&self.schema_cache).remove(id);
+        wlock(&self.toggles).remove(id);
+        Ok(removed)
+    }
+
+    pub fn toggles(&self, conn_id: &str) -> SessionToggles {
+        rlock(&self.toggles)
+            .get(conn_id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub fn set_read_only_lock(&self, conn_id: &str, on: bool) {
+        wlock(&self.toggles)
+            .entry(conn_id.into())
+            .or_default()
+            .read_only_lock = on;
+    }
+
+    pub fn set_demo_masking(&self, conn_id: &str, on: bool) {
+        wlock(&self.toggles)
+            .entry(conn_id.into())
+            .or_default()
+            .demo_masking = on;
+    }
+
+    fn masking(&self, conn_id: &str) -> MaskingPolicy {
+        MaskingPolicy {
+            enabled: self.toggles(conn_id).demo_masking,
+            extra_patterns: Vec::new(),
+        }
+    }
+
+    pub fn policy(&self, conn_id: &str) -> Result<SafetyPolicy, DbError> {
+        let e = self.entry(conn_id)?;
+        Ok(SafetyPolicy::for_connection(
+            &e.config,
+            self.toggles(conn_id).read_only_lock,
+        ))
+    }
+
+    pub(crate) fn record(
+        &self,
+        c: &ConnectionConfig,
+        statement: &str,
+        read_only: bool,
+        verdict: &str,
+        outcome: AuditOutcome,
+        elapsed_ms: u64,
+    ) {
+        let entry = AuditEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            connection_id: c.id.clone(),
+            connection_name: c.name.clone(),
+            env: c.env.clone(),
+            driver_id: c.driver_id.clone(),
+            statement: statement.to_string(),
+            read_only,
+            verdict: verdict.to_string(),
+            outcome,
+            elapsed_ms,
+        };
+        if let Err(e) = self.audit.append(&entry) {
+            tracing::warn!("audit append failed: {e}");
+        }
+    }
+
+    fn evaluate(&self, engine: Engine, p: &SafetyPolicy, script: &str) -> ScriptVerdict {
+        let statements: Vec<(SqlStatement, StatementInfo, SafetyVerdict)> = match engine {
+            Engine::Sql(d) => return self.guard.evaluate_sql(p, d, script),
+            Engine::Redis => {
+                let mut offset = 0;
+                script
+                    .split_inclusive('\n')
+                    .filter_map(|line| {
+                        let start = offset + (line.len() - line.trim_start().len());
+                        offset += line.len();
+                        let text = line.trim();
+                        (!text.is_empty() && !text.starts_with('#')).then(|| {
+                            let st = SqlStatement {
+                                text: text.into(),
+                                start,
+                                end: start + text.len(),
+                            };
+                            (
+                                st,
+                                redis_statement_info(text),
+                                self.guard.evaluate_redis(p, text),
+                            )
+                        })
+                    })
+                    .collect()
+            }
+            Engine::Mongo => {
+                let text = script.trim();
+                if text.is_empty() {
+                    Vec::new()
+                } else {
+                    let start = script.len() - script.trim_start().len();
+                    let st = SqlStatement {
+                        text: text.into(),
+                        start,
+                        end: start + text.len(),
+                    };
+                    vec![(
+                        st,
+                        mongo_statement_info(text),
+                        self.guard.evaluate_mongo_command(p, text),
+                    )]
+                }
+            }
+        };
+        let overall = SafetyVerdict::combine(statements.iter().map(|(_, _, v)| v));
+        ScriptVerdict {
+            statements,
+            overall,
+        }
+    }
+
+    /// Splits and evaluates the whole script first: any Block → nothing runs (all audited);
+    /// RequireConfirm without `confirmed` → nothing runs; otherwise statements run in order and
+    /// the first failure skips the rest. `read_only` is sent as lock ∨ `config.read_only`.
+    pub async fn run_script(
+        &self,
+        conn_id: &str,
+        sql: &str,
+        o: RunOptions,
+    ) -> Result<ScriptRun, DbError> {
+        let entry = self.entry(conn_id)?;
+        let cfg = &entry.config;
+        let engine = engine_of(cfg)?;
+        let policy = SafetyPolicy::for_connection(cfg, self.toggles(conn_id).read_only_lock);
+        let verdict = self.evaluate(engine, &policy, sql);
+        let read_only = policy.read_only;
+
+        let halt = match &verdict.overall {
+            SafetyVerdict::Block(_) => Some(true),
+            SafetyVerdict::RequireConfirm(_) if !o.confirmed => Some(false),
+            _ => None,
+        };
+        if let Some(blocked) = halt {
+            let runs = verdict
+                .statements
+                .iter()
+                .map(|(st, info, v)| {
+                    let outcome = match v {
+                        SafetyVerdict::Block(r) => StatementOutcome::Blocked(r.clone()),
+                        SafetyVerdict::RequireConfirm(r) if !blocked => {
+                            StatementOutcome::NeedsConfirmation(r.clone())
+                        }
+                        _ => StatementOutcome::Skipped,
+                    };
+                    let audit = match &outcome {
+                        StatementOutcome::Blocked(r) => {
+                            AuditOutcome::Blocked { reasons: r.clone() }
+                        }
+                        StatementOutcome::NeedsConfirmation(r) => {
+                            AuditOutcome::NeedsConfirmation { reasons: r.clone() }
+                        }
+                        _ if blocked => AuditOutcome::Blocked {
+                            reasons: verdict.overall.reasons().to_vec(),
+                        },
+                        _ => AuditOutcome::NeedsConfirmation {
+                            reasons: verdict.overall.reasons().to_vec(),
+                        },
+                    };
+                    self.record(cfg, &st.text, read_only, v.label(), audit, 0);
+                    StatementRun {
+                        statement: st.clone(),
+                        info: info.clone(),
+                        outcome,
+                    }
+                })
+                .collect();
+            return Ok(ScriptRun { verdict, runs });
+        }
+
+        let masking = self.masking(conn_id);
+        let mut runs = Vec::with_capacity(verdict.statements.len());
+        let mut failed = false;
+        let mut ddl_ran = false;
+        for (st, info, v) in &verdict.statements {
+            if failed {
+                runs.push(StatementRun {
+                    statement: st.clone(),
+                    info: info.clone(),
+                    outcome: StatementOutcome::Skipped,
+                });
+                continue;
+            }
+            let started = Instant::now();
+            let res = self
+                .hub
+                .execute(
+                    cfg,
+                    &st.text,
+                    o.page,
+                    read_only,
+                    RequestOptions { timeout: o.timeout },
+                )
+                .await;
+            let elapsed = started.elapsed().as_millis() as u64;
+            let outcome = match res {
+                Ok(mut page) => {
+                    self.record(
+                        cfg,
+                        &st.text,
+                        read_only,
+                        v.label(),
+                        AuditOutcome::Ok {
+                            affected_rows: page.affected_rows,
+                            rows_returned: page.rows.len() as u64,
+                        },
+                        elapsed,
+                    );
+                    ddl_ran |= info.kind.is_ddl();
+                    if page.columns.is_empty() {
+                        StatementOutcome::Affected {
+                            rows: page.affected_rows,
+                            elapsed_ms: page.elapsed_ms,
+                        }
+                    } else {
+                        mask_page(&mut page, &masking);
+                        StatementOutcome::Rows(page)
+                    }
+                }
+                Err(e) => {
+                    failed = true;
+                    let (code, message) = hub_error_parts(&e);
+                    self.record(
+                        cfg,
+                        &st.text,
+                        read_only,
+                        v.label(),
+                        AuditOutcome::Error {
+                            code: code.clone(),
+                            message: message.clone(),
+                        },
+                        elapsed,
+                    );
+                    StatementOutcome::Failed { code, message }
+                }
+            };
+            runs.push(StatementRun {
+                statement: st.clone(),
+                info: info.clone(),
+                outcome,
+            });
+        }
+        if ddl_ran {
+            wlock(&self.schema_cache).remove(conn_id);
+        }
+        Ok(ScriptRun { verdict, runs })
+    }
+
+    /// Read-only re-query of a single statement (DataGrid windows). Writes are refused.
+    pub async fn fetch_page(
+        &self,
+        conn_id: &str,
+        sql: &str,
+        page: Page,
+    ) -> Result<QueryResultPage, DbError> {
+        let entry = self.entry(conn_id)?;
+        let text = single_read_statement(engine_of(&entry.config)?, sql)?;
+        let mut result = self
+            .hub
+            .execute(&entry.config, &text, page, true, RequestOptions::default())
+            .await?;
+        mask_page(&mut result, &self.masking(conn_id));
+        Ok(result)
+    }
+
+    pub async fn preview_staged(
+        &self,
+        conn_id: &str,
+        edits: Vec<StagedRowEdit>,
+    ) -> Result<StagedPreview, DbError> {
+        let entry = self.entry(conn_id)?;
+        let (statements, applied, affected_rows) =
+            self.hub.apply_staged(&entry.config, edits, true).await?;
+        Ok(StagedPreview {
+            statements,
+            applied,
+            affected_rows,
+        })
+    }
+
+    /// Validates that every `pk_column` is the table's single-column primary key, applies the
+    /// policy (read-only → Block, Prod → confirmation) and commits atomically in the driver.
+    pub async fn commit_staged(
+        &self,
+        conn_id: &str,
+        edits: Vec<StagedRowEdit>,
+        confirmed: bool,
+    ) -> Result<StagedPreview, DbError> {
+        let entry = self.entry(conn_id)?;
+        let cfg = &entry.config;
+        if edits.is_empty() {
+            return Ok(StagedPreview::default());
+        }
+        let mut tables: Vec<&str> = edits.iter().map(|e| e.table.as_str()).collect();
+        tables.dedup();
+        let summary = format!(
+            "-- staged edits: {} cell(s) on {}",
+            edits.len(),
+            tables.join(", ")
+        );
+        let policy = self.policy(conn_id)?;
+        if policy.read_only {
+            let r = vec![SafetyReason::ReadOnlyLocked];
+            self.record(
+                cfg,
+                &summary,
+                true,
+                "block",
+                AuditOutcome::Blocked { reasons: r.clone() },
+                0,
+            );
+            return Err(DbError::Blocked(r));
+        }
+        let mut described: HashMap<String, TableSchema> = HashMap::new();
+        for e in &edits {
+            if !described.contains_key(&e.table) {
+                let t = self.describe(conn_id, &e.table).await?;
+                described.insert(e.table.clone(), t);
+            }
+            let t = &described[&e.table];
+            let pk = pk_columns(t);
+            if pk.len() != 1 || !pk[0].eq_ignore_ascii_case(&e.pk_column) {
+                return Err(DbError::Invalid(format!(
+                    "`{}` is not the single-column primary key of `{}`",
+                    e.pk_column, e.table
+                )));
+            }
+            if !t
+                .columns
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(&e.column))
+            {
+                return Err(DbError::Invalid(format!(
+                    "unknown column `{}` in `{}`",
+                    e.column, e.table
+                )));
+            }
+        }
+        if policy.is_prod() && !confirmed {
+            let r = vec![SafetyReason::ProdWrite];
+            self.record(
+                cfg,
+                &summary,
+                false,
+                "require_confirm",
+                AuditOutcome::NeedsConfirmation { reasons: r.clone() },
+                0,
+            );
+            return Err(DbError::NeedsConfirmation(r));
+        }
+        let verdict = if policy.is_prod() {
+            "require_confirm"
+        } else {
+            "allow"
+        };
+        let started = Instant::now();
+        match self.hub.apply_staged(cfg, edits, false).await {
+            Ok((statements, applied, affected_rows)) => {
+                self.record(
+                    cfg,
+                    &statements.join(";\n"),
+                    false,
+                    verdict,
+                    AuditOutcome::Ok {
+                        affected_rows,
+                        rows_returned: 0,
+                    },
+                    started.elapsed().as_millis() as u64,
+                );
+                Ok(StagedPreview {
+                    statements,
+                    applied,
+                    affected_rows,
+                })
+            }
+            Err(e) => {
+                let (code, message) = hub_error_parts(&e);
+                self.record(
+                    cfg,
+                    &summary,
+                    false,
+                    verdict,
+                    AuditOutcome::Error { code, message },
+                    started.elapsed().as_millis() as u64,
+                );
+                Err(e.into())
+            }
+        }
+    }
+
+    pub async fn schema(&self, conn_id: &str, refresh: bool) -> Result<SchemaSnapshot, DbError> {
+        if !refresh && let Some(s) = rlock(&self.schema_cache).get(conn_id) {
+            return Ok(s.clone());
+        }
+        let entry = self.entry(conn_id)?;
+        let snap = self.hub.list_schemas(&entry.config).await?;
+        wlock(&self.schema_cache).insert(conn_id.into(), snap.clone());
+        Ok(snap)
+    }
+
+    /// Cached schema without any driver request.
+    pub fn cached_schema(&self, conn_id: &str) -> Option<SchemaSnapshot> {
+        rlock(&self.schema_cache).get(conn_id).cloned()
+    }
+
+    pub async fn describe(&self, conn_id: &str, table: &str) -> Result<TableSchema, DbError> {
+        let entry = self.entry(conn_id)?;
+        let t = self.hub.describe_table(&entry.config, table).await?;
+        if let Some(snap) = wlock(&self.schema_cache).get_mut(conn_id)
+            && let Some(slot) = snap
+                .tables
+                .iter_mut()
+                .find(|x| x.name == t.name && x.database == t.database)
+        {
+            *slot = t.clone();
+        }
+        Ok(t)
+    }
+
+    /// Case-insensitive search over cached schemas (table / column names, comments).
+    pub fn find_in_db(&self, query: &str, limit: usize) -> Vec<ObjectHit> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let names: HashMap<String, String> = rlock(&self.store)
+            .list()
+            .map(|e| (e.config.id.clone(), e.config.name.clone()))
+            .collect();
+        let cache = rlock(&self.schema_cache);
+        let mut ids: Vec<&String> = cache.keys().collect();
+        ids.sort();
+        let mut tables = Vec::new();
+        let mut columns = Vec::new();
+        let mut comments = Vec::new();
+        for id in ids {
+            let conn_name = names.get(id).cloned().unwrap_or_default();
+            for t in &cache[id].tables {
+                let qualified = if t.database.is_empty() {
+                    t.name.clone()
+                } else {
+                    format!("{}.{}", t.database, t.name)
+                };
+                let hit = |kind, column: Option<String>, matched: String| ObjectHit {
+                    connection_id: id.clone(),
+                    connection_name: conn_name.clone(),
+                    kind,
+                    table: qualified.clone(),
+                    column,
+                    matched,
+                };
+                if t.name.to_lowercase().contains(&q) {
+                    let kind = if t
+                        .engine
+                        .as_deref()
+                        .is_some_and(|e| e.to_lowercase().contains("view"))
+                    {
+                        ObjectKind::View
+                    } else {
+                        ObjectKind::Table
+                    };
+                    tables.push(hit(kind, None, t.name.clone()));
+                } else if let Some(c) = t
+                    .comment
+                    .as_deref()
+                    .filter(|c| c.to_lowercase().contains(&q))
+                {
+                    comments.push(hit(ObjectKind::Comment, None, c.to_string()));
+                }
+                for c in &t.columns {
+                    if c.name.to_lowercase().contains(&q) {
+                        columns.push(hit(
+                            ObjectKind::Column,
+                            Some(c.name.clone()),
+                            c.name.clone(),
+                        ));
+                    } else if let Some(cm) = c
+                        .comment
+                        .as_deref()
+                        .filter(|cm| cm.to_lowercase().contains(&q))
+                    {
+                        comments.push(hit(
+                            ObjectKind::Comment,
+                            Some(c.name.clone()),
+                            cm.to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        tables
+            .into_iter()
+            .chain(columns)
+            .chain(comments)
+            .take(limit)
+            .collect()
+    }
+
+    pub fn inspect_row(
+        &self,
+        conn_id: &str,
+        cols: &[QueryColumn],
+        row: &[DbValue],
+        table: Option<&TableSchema>,
+    ) -> Vec<InspectorField> {
+        inspect_row(cols, row, table, &self.masking(conn_id))
+    }
+
+    /// Runs a structure / data sync plan through [`run_script`](Self::run_script) (same guard
+    /// rails; destructive plans need `confirmed`) and drops the schema cache.
+    pub async fn apply_sync_plan(
+        &self,
+        conn_id: &str,
+        plan: &SyncPlan,
+        confirmed: bool,
+    ) -> Result<ScriptRun, DbError> {
+        let script = plan.statements.join(";\n");
+        let run = self
+            .run_script(
+                conn_id,
+                &script,
+                RunOptions {
+                    confirmed,
+                    page: Page {
+                        limit: 1,
+                        offset: 0,
+                    },
+                    ..Default::default()
+                },
+            )
+            .await?;
+        wlock(&self.schema_cache).remove(conn_id);
+        Ok(run)
+    }
+
+    /// Target policy first: read-only → Block; Prod: `TruncateFirst` → Block, otherwise
+    /// `confirmed` required. One summary audit entry per transfer.
+    pub async fn transfer(
+        &self,
+        job: TransferJob,
+        confirmed: bool,
+        cancel: Arc<AtomicBool>,
+        progress: impl FnMut(&TransferProgress) + Send,
+    ) -> Result<TransferReport, DbError> {
+        let target = &job.target;
+        let policy = SafetyPolicy::for_connection(target, self.toggles(&target.id).read_only_lock);
+        let source = job
+            .source_sql
+            .clone()
+            .unwrap_or_else(|| job.source_table.clone());
+        let summary = format!(
+            "-- transfer {}:{} -> {} ({})",
+            job.source.id,
+            source,
+            job.target_table,
+            if job.mode == TransferMode::TruncateFirst {
+                "truncate first"
+            } else {
+                "append"
+            }
+        );
+        let deny = |reasons: Vec<SafetyReason>, confirm: bool| {
+            let (verdict, outcome) = if confirm {
+                (
+                    "require_confirm",
+                    AuditOutcome::NeedsConfirmation {
+                        reasons: reasons.clone(),
+                    },
+                )
+            } else {
+                (
+                    "block",
+                    AuditOutcome::Blocked {
+                        reasons: reasons.clone(),
+                    },
+                )
+            };
+            self.record(target, &summary, policy.read_only, verdict, outcome, 0);
+            if confirm {
+                DbError::NeedsConfirmation(reasons)
+            } else {
+                DbError::Blocked(reasons)
+            }
+        };
+        if policy.read_only {
+            return Err(deny(vec![SafetyReason::ReadOnlyLocked], false));
+        }
+        if policy.is_prod() {
+            if job.mode == TransferMode::TruncateFirst {
+                return Err(deny(vec![SafetyReason::Truncate], false));
+            }
+            if !confirmed {
+                return Err(deny(vec![SafetyReason::ProdWrite], true));
+            }
+        }
+        let verdict = if policy.is_prod() {
+            "require_confirm"
+        } else {
+            "allow"
+        };
+        let started = Instant::now();
+        let res = run_transfer(&self.hub, &job, &cancel, progress).await;
+        let elapsed = started.elapsed().as_millis() as u64;
+        match &res {
+            Ok(r) => self.record(
+                target,
+                &summary,
+                false,
+                verdict,
+                AuditOutcome::Ok {
+                    affected_rows: r.progress.rows_written,
+                    rows_returned: r.progress.rows_read,
+                },
+                elapsed,
+            ),
+            Err(e) => {
+                let (code, message) = match e {
+                    DbError::Hub(h) => hub_error_parts(h),
+                    other => ("transfer_failed".to_string(), other.to_string()),
+                };
+                self.record(
+                    target,
+                    &summary,
+                    false,
+                    verdict,
+                    AuditOutcome::Error { code, message },
+                    elapsed,
+                );
+            }
+        }
+        if res.as_ref().is_ok_and(|r| r.created_table) {
+            wlock(&self.schema_cache).remove(&target.id);
+        }
+        res
+    }
+
+    /// AI context: `ai_exclude` is checked before the schema is read or any row is sampled.
+    pub async fn ai_sql_context(
+        &self,
+        conn_id: &str,
+        question: &str,
+        targets: &[String],
+        o: &AiSqlOptions,
+    ) -> Result<AiSqlContext, AiSqlError> {
+        let entry = self.entry(conn_id)?;
+        ensure_ai_allowed(&entry.config)?;
+        let snap = self.schema(conn_id, false).await?;
+        build_context(
+            &self.hub,
+            &entry.config,
+            entry.ai_samples,
+            &snap.tables,
+            question,
+            targets,
+            o,
+        )
+        .await
+    }
+}
+
+pub(crate) fn hub_error_parts(e: &HubError) -> (String, String) {
+    match e {
+        HubError::Driver { code, message } => (code.clone(), message.clone()),
+        other => (other.code().to_string(), other.to_string()),
+    }
+}
+
+/// Exactly one statement that does not write; returns its text.
+pub(crate) fn single_read_statement(engine: Engine, sql: &str) -> Result<String, DbError> {
+    let (text, write) = match engine {
+        Engine::Sql(d) => {
+            let stmts = split_sql(sql, d);
+            let [st] = stmts.as_slice() else {
+                return Err(DbError::Blocked(vec![SafetyReason::MultiStatementInMcp]));
+            };
+            (st.text.clone(), classify(&st.text, d).is_write)
+        }
+        Engine::Redis => {
+            let t = sql.trim();
+            (
+                t.to_string(),
+                !redis_is_read_only(&redis_words(t)) || t.contains('\n'),
+            )
+        }
+        Engine::Mongo => {
+            let t = sql.trim();
+            (t.to_string(), mongo_statement_info(t).is_write)
+        }
+    };
+    if write {
+        Err(DbError::Blocked(vec![SafetyReason::ReadOnlyLocked]))
+    } else {
+        Ok(text)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::connections::tests::{config, temp_dir};
+    use crate::driver_hub::tests::{Recorded, fake_hub};
+    use crate::schema_diff::ddl::tests::{col, table};
+    use atelier_db_proto::DbDriverRequest;
+
+    pub(crate) fn workbench() -> (Arc<DbWorkbench>, Recorded, PathBuf) {
+        let dir = temp_dir();
+        let (hub, _, rec) = fake_hub();
+        let wb = DbWorkbench::open(&dir, Arc::new(hub)).unwrap();
+        for (id, env) in [("dev", "dev"), ("prod", "prod")] {
+            wb.upsert_connection(DbConnectionEntry::new(config(id, "drv-sqlite", env)))
+                .unwrap();
+        }
+        (Arc::new(wb), rec, dir)
+    }
+
+    fn executed(rec: &Recorded) -> Vec<(String, bool)> {
+        rec.lock()
+            .unwrap()
+            .iter()
+            .filter_map(|r| match r {
+                DbDriverRequest::ExecuteQuery { sql, read_only, .. } => {
+                    Some((sql.clone(), *read_only))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn prod_guard_rails_and_audit() {
+        let (wb, rec, dir) = workbench();
+        let run = wb
+            .run_script(
+                "prod",
+                "DELETE FROM customers; SELECT 1",
+                RunOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(run.runs[0].outcome, StatementOutcome::Blocked(ref r) if r == &[SafetyReason::UnboundedDelete])
+        );
+        assert!(matches!(run.runs[1].outcome, StatementOutcome::Skipped));
+        let run = wb
+            .run_script("prod", "DROP TABLE customers", RunOptions::default())
+            .await
+            .unwrap();
+        assert!(matches!(run.runs[0].outcome, StatementOutcome::Blocked(_)));
+        assert!(
+            executed(&rec).is_empty(),
+            "blocked scripts never reach the driver"
+        );
+
+        let upd = "UPDATE customers SET name = 'x' WHERE id = 1";
+        let run = wb
+            .run_script("prod", upd, RunOptions::default())
+            .await
+            .unwrap();
+        assert!(matches!(
+            run.runs[0].outcome,
+            StatementOutcome::NeedsConfirmation(_)
+        ));
+        assert!(executed(&rec).is_empty());
+        let run = wb
+            .run_script(
+                "prod",
+                upd,
+                RunOptions {
+                    confirmed: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(run.succeeded());
+        assert_eq!(executed(&rec), vec![(upd.to_string(), false)]);
+
+        wb.set_read_only_lock("prod", true);
+        let run = wb
+            .run_script(
+                "prod",
+                "INSERT INTO t VALUES (1)",
+                RunOptions {
+                    confirmed: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(run.runs[0].outcome, StatementOutcome::Blocked(ref r) if r == &[SafetyReason::ReadOnlyLocked])
+        );
+        wb.run_script("prod", "SELECT 1", RunOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            executed(&rec).last().unwrap(),
+            &("SELECT 1".to_string(), true),
+            "lock sends read_only=true"
+        );
+
+        let audit = wb.audit().search("", Some("prod"), 100).unwrap();
+        let statuses: Vec<String> = audit
+            .iter()
+            .rev()
+            .map(|e| {
+                serde_json::to_value(&e.outcome).unwrap()["status"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                "blocked",
+                "blocked",
+                "blocked",
+                "needs_confirmation",
+                "ok",
+                "blocked",
+                "ok"
+            ]
+        );
+        assert!(audit.iter().any(|e| e.statement == "DELETE FROM customers"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn failure_stops_script_and_dev_allows_writes() {
+        let (wb, rec, dir) = workbench();
+        let run = wb
+            .run_script("dev", "SELECT 1; FAIL; SELECT 2", RunOptions::default())
+            .await
+            .unwrap();
+        assert!(matches!(run.runs[0].outcome, StatementOutcome::Rows(_)));
+        assert!(
+            matches!(&run.runs[1].outcome, StatementOutcome::Failed { code, .. } if code == "query_failed")
+        );
+        assert!(matches!(run.runs[2].outcome, StatementOutcome::Skipped));
+        assert!(!run.succeeded());
+        assert_eq!(executed(&rec).len(), 2);
+        let run = wb
+            .run_script(
+                "dev",
+                "UPDATE t SET a = 1 WHERE id = 2",
+                RunOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(run.succeeded());
+        let run = wb
+            .run_script("dev", "DELETE FROM t", RunOptions::default())
+            .await
+            .unwrap();
+        assert!(matches!(
+            run.runs[0].outcome,
+            StatementOutcome::NeedsConfirmation(_)
+        ));
+        assert!(matches!(
+            wb.run_script("nope", "SELECT 1", RunOptions::default())
+                .await,
+            Err(DbError::ConnectionNotFound(_))
+        ));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn fetch_page_is_read_only_and_masks_in_demo_mode() {
+        let (wb, rec, dir) = workbench();
+        assert!(matches!(
+            wb.fetch_page("dev", "DELETE FROM t WHERE id = 1", Page::default())
+                .await,
+            Err(DbError::Blocked(_))
+        ));
+        assert!(matches!(
+            wb.fetch_page("dev", "SELECT 1; SELECT 2", Page::default())
+                .await,
+            Err(DbError::Blocked(_))
+        ));
+        let p = wb.fetch_page("dev", "ROWS 2", Page::default()).await;
+        assert!(
+            matches!(p, Err(DbError::Blocked(_))),
+            "unknown statements are treated as writes"
+        );
+        let page = wb
+            .fetch_page(
+                "dev",
+                "SELECT 13800001111",
+                Page {
+                    limit: 10,
+                    offset: 5,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(
+            executed(&rec),
+            vec![("SELECT 13800001111".to_string(), true)]
+        );
+        wb.set_demo_masking("dev", true);
+        assert!(wb.toggles("dev").demo_masking);
+        let row = [DbValue::Text("a@b.cn".into())];
+        let cols = [QueryColumn {
+            name: "email".into(),
+            type_name: String::new(),
+            comment: None,
+        }];
+        assert!(wb.inspect_row("dev", &cols, &row, None)[0].masked);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn ai_exclude_context_makes_no_driver_request() {
+        let (wb, rec, dir) = workbench();
+        let mut c = config("secret", "drv-sqlite", "dev");
+        c.ai_exclude = true;
+        wb.upsert_connection(DbConnectionEntry::new(c)).unwrap();
+        let before = wb.hub().total_requests();
+        let err = wb
+            .ai_sql_context("secret", "q", &[], &AiSqlOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AiSqlError::ExcludedByPrivacy { .. }));
+        assert_eq!(wb.hub().total_requests(), before);
+        assert!(rec.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn transfer_policy_on_prod_target() {
+        let (wb, _, dir) = workbench();
+        let prod = wb.connection("prod").unwrap().config;
+        let dev = wb.connection("dev").unwrap().config;
+        let mut job = TransferJob::new(dev.clone(), "t", prod.clone(), "t2");
+        job.mode = TransferMode::TruncateFirst;
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert!(
+            matches!(wb.transfer(job.clone(), true, cancel.clone(), |_| {}).await, Err(DbError::Blocked(ref r)) if r == &[SafetyReason::Truncate])
+        );
+        job.mode = TransferMode::Append;
+        assert!(matches!(
+            wb.transfer(job.clone(), false, cancel.clone(), |_| {})
+                .await,
+            Err(DbError::NeedsConfirmation(_))
+        ));
+        wb.set_read_only_lock("prod", true);
+        assert!(
+            matches!(wb.transfer(job, true, cancel, |_| {}).await, Err(DbError::Blocked(ref r)) if r == &[SafetyReason::ReadOnlyLocked])
+        );
+        assert_eq!(wb.audit().search("transfer", None, 10).unwrap().len(), 3);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn staged_commit_policy() {
+        let (wb, _, dir) = workbench();
+        let edit = StagedRowEdit {
+            table: "t".into(),
+            pk_column: "id".into(),
+            pk_value: DbValue::Int64(1),
+            column: "v".into(),
+            old_value: DbValue::Null,
+            new_value: DbValue::Int64(2),
+        };
+        wb.set_read_only_lock("dev", true);
+        assert!(matches!(
+            wb.commit_staged("dev", vec![edit.clone()], true).await,
+            Err(DbError::Blocked(_))
+        ));
+        wb.set_read_only_lock("dev", false);
+        // The default fake driver cannot describe tables.
+        assert!(matches!(
+            wb.commit_staged("dev", vec![edit], true).await,
+            Err(DbError::Hub(HubError::Unsupported { .. }))
+        ));
+        assert!(
+            wb.commit_staged("dev", vec![], false)
+                .await
+                .unwrap()
+                .statements
+                .is_empty()
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn schema_cache_and_find_in_db() {
+        let (wb, rec, dir) = workbench();
+        wb.schema("dev", false).await.unwrap();
+        wb.schema("dev", false).await.unwrap();
+        let lists = rec
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| matches!(r, DbDriverRequest::ListSchemas { .. }))
+            .count();
+        assert_eq!(lists, 1, "second call served from cache");
+        let mut snap = wb.cached_schema("dev").unwrap();
+        let mut t = table(
+            "customers",
+            vec![
+                col("id", "INTEGER", false, true),
+                col("email_address", "TEXT", true, false),
+            ],
+        );
+        t.columns[0].comment = Some("客户编号".into());
+        snap.tables.push(t);
+        wlock(&wb.schema_cache).insert("dev".into(), snap);
+        let hits = wb.find_in_db("EMAIL", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            (
+                hits[0].kind,
+                hits[0].table.as_str(),
+                hits[0].column.as_deref()
+            ),
+            (ObjectKind::Column, "main.customers", Some("email_address"))
+        );
+        assert_eq!(wb.find_in_db("customer", 10)[0].kind, ObjectKind::Table);
+        assert_eq!(wb.find_in_db("客户", 10)[0].kind, ObjectKind::Comment);
+        assert!(wb.find_in_db("", 10).is_empty());
+        wb.run_script("dev", "CREATE TABLE x (a int)", RunOptions::default())
+            .await
+            .unwrap();
+        assert!(
+            wb.cached_schema("dev").is_none(),
+            "DDL invalidates the cache"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn connections_persist_and_reject_plaintext() {
+        let (wb, _, dir) = workbench();
+        let mut bad = config("pg", "drv-postgres", "dev");
+        bad.params.insert("password".into(), "x".into());
+        assert!(matches!(
+            wb.upsert_connection(DbConnectionEntry::new(bad)),
+            Err(DbError::PlaintextSecret(_))
+        ));
+        assert_eq!(wb.connections().len(), 3);
+        assert!(wb.remove_connection("dev").unwrap());
+        let reopened = DbWorkbench::open(&dir, wb.hub().clone()).unwrap();
+        assert_eq!(reopened.connections().len(), 2);
+        assert!(
+            reopened
+                .connection(crate::connections::DEMO_CONNECTION_ID)
+                .is_some()
+        );
+        assert_eq!(reopened.catalog_entries().len(), 2);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn redis_and_mongo_statements() {
+        assert!(single_read_statement(Engine::Redis, "GET a").is_ok());
+        assert!(single_read_statement(Engine::Redis, "DEL a").is_err());
+        assert!(single_read_statement(Engine::Mongo, r#"{"find":"c"}"#).is_ok());
+        assert!(single_read_statement(Engine::Mongo, r#"{"delete":"c","deletes":[]}"#).is_err());
+    }
+}
