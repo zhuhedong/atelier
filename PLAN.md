@@ -160,10 +160,10 @@
     - [ ] 虚拟化结果网格 + Navicat 积木筛选条 + 右键复制为 `INSERT` / `IN (...)` + Staged Diff 暂存提交预览；
     - [ ] **右侧竖排 Row Inspector 抽屉**（自动换算 Unix 时间戳、美化 JSON、外键穿透按钮）；
     - [ ] 功能子页签：表设计器 / Structure Diff / ER 图画布 / 实体代码生成（Rust/Go/Java/TS/Python）/ Faker / 导出（CSV/JSON/SQL/MD）/ SQL 审计历史 / AI SQL 助手（DDL + 脱敏采样开关）。
-  - [ ] **RDP 远程桌面视图 (`views/rdp.rs`)**：
-    - [ ] 左侧 RDP 资产树 + `.rdp` / `rdp://` 导入入口；
-    - [ ] 中央 `CanvasFrameSurface`（绑定 `ShmFrameBuffer`，**强制使用 `window.drop_image` 释放旧帧显存**，RGBA8→BGRA8 转换）；
-    - [ ] 工具栏：macOS `Cmd→Ctrl` 映射开关、`Ctrl+Alt+Del` / `Win` 快捷发送、画质档位、SSH 隧道勾选、单目录安全共享授权开关、一键本机 `mstsc` / Windows App 兜底按钮。
+  - [x] **RDP 远程桌面视图 (`views/rdp.rs`)**（✅ 已提前完成并实测真机连通）：
+    - [x] 主窗口 RDP 资产与多会话控制台 + `.rdp` / `rdp://` 导入 + `RDPDR` 单目录安全授权；
+    - [x] 每次连接弹出独立原生系统窗口 `RdpSessionWindowView`（全画幅 `CanvasFrameSurface` + `ShmFrameBuffer` + `window.drop_image` 释放显存 + 完整实时键鼠/滚轮/光标渲染 + `DeactivateAll` 登录重激活）；
+    - [x] 独立窗口顶部紧凑工具栏：macOS `Cmd→Ctrl` 映射开关、`Ctrl+Alt+Del` / `Win` 快捷发送、剪贴板开关、TOFU 指纹、一键断开并关闭；主窗口支持分辨率档位、画质档位与一键本机 `mstsc` / Windows App 兜底。
   - [ ] **E2E 双端加密同步与备份 (`views/settings.rs` / `settings_sync.rs`)**：
     - [ ] 接入真实 `atelier-sync`：配置同步口令、选择本地网盘目录（iCloud/OneDrive/Syncthing）或 WebDAV URL、一键 Push/Pull 与冲突备份提示、一键导出/恢复加密备份包。
 
@@ -218,6 +218,8 @@
 6. **IronRDP 与 `russh 0.66` 共存版本锁定 (`mod-rdp`)**：
    - `ironrdp 0.14–0.17` 依赖 `picky 7.0.0-rc.20..26`，后者锁死 `ecdsa@=0.17.0-rc.*` / `rsa@=0.10.0-rc.*`，与 `russh 0.66` 的正式版 `ecdsa 0.17.0` / `rsa 0.10.0` 在同一 workspace 内不可共存；而 `picky 7.0.0-rc.18` 会因 `picky-asn1-x509 0.15.6` 新增 `Mldsa` 变体而编译失败。
    - 已验证无冲突黄金组合：**`ironrdp = "0.13"` + `ironrdp-tokio = "0.7"` + `ironrdp-tls = { version = "0.3", features = ["rustls-ring"] }` + `picky = "=7.0.0-rc.17"`**，全工作区零冲突、零警告编译通过！
+7. **`rustls 0.23` 进程级 `CryptoProvider` 显式安装**：
+   - 当 workspace 同时统一了 `ring` 与 `aws-lc-rs` 特性时，`rustls 0.23` 不会自动猜测加密后端，必须在进程启动或 TLS 握手前调用 `mod_rdp::ensure_rustls_crypto_provider()`（内部调用 `rustls::crypto::ring::default_provider().install_default()` 并加 `#[allow(deprecated)]`），已在 `atelier-desktop` 与 `mod-rdp` 入口统一处理。
 
 ---
 
