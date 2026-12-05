@@ -281,7 +281,7 @@ pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
     };
     let bytes = s.as_bytes();
     let pad = bytes.iter().rev().take_while(|&&c| c == b'=').count();
-    if pad > 2 {
+    if pad > 2 || bytes[..bytes.len() - pad].contains(&b'=') {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
@@ -456,6 +456,9 @@ mod tests {
     #[test]
     fn base64_and_uuid_views() {
         assert_eq!(base64_decode("aGVsbG8gd29ybGQ=").unwrap(), b"hello world");
+        for bad in ["====AAAA", "AAAA====AAAA", "AA=AAAAA", "A==="] {
+            assert_eq!(base64_decode(bad), None, "{bad}");
+        }
         assert_eq!(
             decoded_views(&DbValue::Text("aGVsbG8gd29ybGQ=".into())),
             vec![DecodedView::Base64Text {

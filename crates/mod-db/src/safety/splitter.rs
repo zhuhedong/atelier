@@ -43,6 +43,8 @@ pub(crate) struct Lexer<'a> {
     pub pos: usize,
     pub depth: u32,
     d: Dialect,
+    /// A quote, identifier, dollar-quoted body or block comment ran to the end of the input.
+    pub unclosed: bool,
 }
 
 fn is_word_start(c: u8) -> bool {
@@ -53,7 +55,7 @@ fn is_word_cont(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80
 }
 
-fn quoted_end(b: &[u8], open: usize, backslash: bool) -> usize {
+fn quoted_end(b: &[u8], open: usize, backslash: bool) -> Option<usize> {
     let q = b[open];
     let mut j = open + 1;
     while j < b.len() {
@@ -64,16 +66,16 @@ fn quoted_end(b: &[u8], open: usize, backslash: bool) -> usize {
             if b.get(j + 1) == Some(&q) {
                 j += 2;
             } else {
-                return j + 1;
+                return Some(j + 1);
             }
         } else {
             j += 1;
         }
     }
-    b.len()
+    None
 }
 
-fn dollar_quote_end(b: &[u8], open: usize) -> Option<usize> {
+fn dollar_quote_end(b: &[u8], open: usize) -> Option<Option<usize>> {
     let mut j = open + 1;
     if j < b.len() && is_word_start(b[j]) {
         while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] >= 0x80) {
@@ -88,7 +90,7 @@ fn dollar_quote_end(b: &[u8], open: usize) -> Option<usize> {
     Some(
         (body..=b.len().saturating_sub(delim.len()))
             .find(|&p| b[p..].starts_with(delim))
-            .map_or(b.len(), |p| p + delim.len()),
+            .map(|p| p + delim.len()),
     )
 }
 
@@ -99,7 +101,15 @@ impl<'a> Lexer<'a> {
             pos: 0,
             depth: 0,
             d,
+            unclosed: false,
         }
+    }
+
+    fn closed(&mut self, end: Option<usize>) -> usize {
+        end.unwrap_or_else(|| {
+            self.unclosed = true;
+            self.b.len()
+        })
     }
 
     /// Skips whitespace and comments.
@@ -139,6 +149,9 @@ impl<'a> Lexer<'a> {
                         j += 1;
                     }
                 }
+                if depth > 0 {
+                    self.unclosed = true;
+                }
                 self.pos = j.min(b.len());
             } else {
                 return;
@@ -164,11 +177,11 @@ impl<'a> Lexer<'a> {
         let backslash = matches!(self.d, Dialect::MySql | Dialect::ClickHouse);
         Some(match c {
             b'\'' => {
-                let end = quoted_end(b, i, backslash);
+                let end = self.closed(quoted_end(b, i, backslash));
                 self.tok(Tok::Str, i, end)
             }
             b'"' => {
-                let end = quoted_end(b, i, backslash);
+                let end = self.closed(quoted_end(b, i, backslash));
                 let kind = if self.d == Dialect::MySql {
                     Tok::Str
                 } else {
@@ -177,18 +190,19 @@ impl<'a> Lexer<'a> {
                 self.tok(kind, i, end)
             }
             b'`' => {
-                let end = quoted_end(b, i, self.d == Dialect::ClickHouse);
+                let end = self.closed(quoted_end(b, i, self.d == Dialect::ClickHouse));
                 self.tok(Tok::QuotedIdent, i, end)
             }
             b'[' if self.d == Dialect::Sqlite => {
-                let end = b[i..]
-                    .iter()
-                    .position(|&x| x == b']')
-                    .map_or(b.len(), |p| i + p + 1);
+                let end = b[i..].iter().position(|&x| x == b']').map(|p| i + p + 1);
+                let end = self.closed(end);
                 self.tok(Tok::QuotedIdent, i, end)
             }
             b'$' if self.d == Dialect::Postgres => match dollar_quote_end(b, i) {
-                Some(end) => self.tok(Tok::Str, i, end),
+                Some(end) => {
+                    let end = self.closed(end);
+                    self.tok(Tok::Str, i, end)
+                }
                 None => self.tok(Tok::Punct(b'$'), i, i + 1),
             },
             b'(' => {
@@ -218,7 +232,7 @@ impl<'a> Lexer<'a> {
                     && (c == b'E' || c == b'e')
                     && b.get(j) == Some(&b'\'')
                 {
-                    let end = quoted_end(b, j, true);
+                    let end = self.closed(quoted_end(b, j, true));
                     return Some(self.tok(Tok::Str, i, end));
                 }
                 self.tok(Tok::Word, i, j)
@@ -237,8 +251,10 @@ impl Iterator for Lexer<'_> {
     }
 }
 
-pub(crate) fn tokens(sql: &str, d: Dialect) -> Vec<Token> {
-    Lexer::new(sql, d).collect()
+pub(crate) fn tokens(sql: &str, d: Dialect) -> (Vec<Token>, bool) {
+    let mut lx = Lexer::new(sql, d);
+    let toks = lx.by_ref().collect();
+    (toks, lx.unclosed)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -445,6 +461,10 @@ pub struct StatementInfo {
     /// `WHERE 1=1`, `WHERE true`, `WHERE 'a'='a'`, `WHERE x OR 1=1`, …
     pub trivial_where: bool,
     pub targets: Vec<String>,
+    /// Incomplete input (unclosed quote, identifier or comment): not classifiable, treated as a
+    /// write and refused by the guard.
+    #[serde(default)]
+    pub malformed: bool,
 }
 
 impl StatementInfo {
@@ -456,6 +476,7 @@ impl StatementInfo {
             has_where: false,
             trivial_where: false,
             targets: Vec::new(),
+            malformed: false,
         }
     }
 }
@@ -558,16 +579,18 @@ impl Ctx<'_> {
 
     fn unquote(&self, t: &Token) -> String {
         let s = t.text(self.sql);
-        match t.kind {
-            Tok::QuotedIdent if s.len() >= 2 => {
-                let q = &s[..1];
-                let inner = &s[1..s.len() - 1];
-                match q {
-                    "[" => inner.to_string(),
-                    _ => inner.replace(&format!("{q}{q}"), q),
-                }
-            }
-            _ => s.to_string(),
+        if t.kind != Tok::QuotedIdent {
+            return s.to_string();
+        }
+        let Some(q) = s.chars().next() else {
+            return String::new();
+        };
+        let close = if q == '[' { ']' } else { q };
+        let body = &s[q.len_utf8()..];
+        let inner = body.strip_suffix(close).unwrap_or(body);
+        match q {
+            '[' => inner.to_string(),
+            _ => inner.replace(&format!("{q}{q}"), &q.to_string()),
         }
     }
 
@@ -808,6 +831,7 @@ impl Ctx<'_> {
                 has_where: inner_info.has_where,
                 trivial_where: inner_info.trivial_where,
                 targets: inner_info.targets,
+                malformed: inner_info.malformed,
             }
         }
     }
@@ -977,7 +1001,13 @@ fn split_at_word(
 
 /// Classifies one statement (as produced by [`split_sql`]).
 pub fn classify(stmt: &str, d: Dialect) -> StatementInfo {
-    let toks = tokens(stmt, d);
+    let (toks, unclosed) = tokens(stmt, d);
+    if unclosed {
+        return StatementInfo {
+            malformed: true,
+            ..StatementInfo::simple(StatementKind::Other, true)
+        };
+    }
     if toks.is_empty() {
         return StatementInfo::simple(StatementKind::Other, false);
     }
@@ -1194,5 +1224,34 @@ mod tests {
         let u = classify("ALTER TABLE t UPDATE a = 1 WHERE id = 3", ClickHouse);
         assert_eq!(u.effective, K::Update);
         assert!(u.has_where && !u.trivial_where);
+    }
+
+    #[test]
+    fn unclosed_multibyte_identifiers_are_malformed_not_panics() {
+        for (sql, d) in [
+            ("SELECT * FROM \"表", Postgres),
+            ("UPDATE \"订单 SET a = 1", Postgres),
+            ("DELETE FROM `表", MySql),
+            ("SELECT * FROM [表", Sqlite),
+            ("INSERT INTO \"表", Sqlite),
+            ("SELECT * FROM `数据", ClickHouse),
+            ("SELECT 'é", Postgres),
+            ("SELECT $x$ é", Postgres),
+            ("SELECT 1 /* 注释", MySql),
+            ("SELECT E'\\", Postgres),
+        ] {
+            let info = classify(sql, d);
+            assert!(info.malformed, "{sql}");
+            assert!(info.is_write, "{sql}");
+            assert!(!split_sql(sql, d).is_empty(), "{sql}");
+        }
+        let ok = classify("SELECT * FROM \"表\" JOIN [x] ON 1 = 1", Postgres);
+        assert!(!ok.malformed);
+        assert_eq!(ok.targets, ["表"]);
+        assert_eq!(classify("SELECT * FROM [数据]", Sqlite).targets, ["数据"]);
+        assert_eq!(
+            classify("UPDATE `订单` SET a = 1 WHERE id = 1", MySql).targets,
+            ["订单"]
+        );
     }
 }

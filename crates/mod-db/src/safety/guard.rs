@@ -59,6 +59,7 @@ pub enum SafetyReason {
     MongoUnboundedWrite,
     MongoWriteStage,
     MultiStatementInMcp,
+    MalformedStatement,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -384,6 +385,9 @@ pub struct SafetyGuard;
 impl SafetyGuard {
     /// Verdict for one classified SQL statement.
     pub fn evaluate_statement(&self, p: &SafetyPolicy, info: &StatementInfo) -> SafetyVerdict {
+        if info.malformed {
+            return SafetyVerdict::Block(vec![SafetyReason::MalformedStatement]);
+        }
         if !info.is_write {
             return SafetyVerdict::Allow;
         }
@@ -713,5 +717,15 @@ mod tests {
         );
         assert_eq!(mongo_statement_info(find).kind, StatementKind::Select);
         assert!(mongo_statement_info(del_one).is_write);
+    }
+
+    #[test]
+    fn malformed_sql_is_blocked_everywhere() {
+        for env in ["dev", "prod"] {
+            assert_eq!(
+                sql(&policy(env, false), "SELECT * FROM \"表"),
+                V::Block(vec![R::MalformedStatement])
+            );
+        }
     }
 }
