@@ -1,9 +1,25 @@
 //! MySQL / MariaDB / TiDB driver Sidecar (mysql_async, rustls + ring). Plan §3.7.
 //!
-//! Skeleton: capabilities are final (frozen in plan §3.3); every op still answers `unsupported`.
+//! Supported ops: `TestConnection`, `ListSchemas`, `DescribeTable`, `ExecuteQuery` (EXPLAIN is a
+//! plain query), `ApplyStagedEdits`, `InspectSessions`, `KillSession` (`cancel:<id>` kills only
+//! the running query).
+//!
+//! `ssl_mode=required/preferred` encrypts with rustls (ring) without certificate verification,
+//! like the MySQL client's `REQUIRED` mode.
 
-use atelier_db_proto::{DbDriverRequest, DbDriverResponse, DriverCapabilities, EngineFamily};
-use drv_common::{DbDriver, field};
+pub mod connect;
+pub mod introspect;
+pub mod query;
+pub mod sessions;
+pub mod staged;
+pub mod value;
+
+use atelier_db_proto::{
+    ConnectionConfig, DbDriverRequest, DbDriverResponse, DriverCapabilities, EngineFamily,
+};
+use drv_common::{DbDriver, DriverError, DriverResult, codes, field};
+use mysql_async::prelude::Queryable;
+use std::time::Instant;
 
 pub const DRIVER_ID: &str = "drv-mysql";
 
@@ -58,12 +74,93 @@ pub fn capabilities() -> DriverCapabilities {
 }
 
 #[derive(Default)]
-pub struct MySqlDriver {}
+pub struct MySqlDriver {
+    pool: connect::Pool,
+}
 
 impl MySqlDriver {
     pub fn new() -> Self {
         Self::default()
     }
+
+    async fn dispatch(&mut self, req: DbDriverRequest) -> DriverResult<DbDriverResponse> {
+        let started = Instant::now();
+        Ok(match req {
+            DbDriverRequest::TestConnection { config } => {
+                let s = self.pool.get(config).await?;
+                let version: Option<String> = s
+                    .conn
+                    .query_first("SELECT VERSION()")
+                    .await
+                    .map_err(|e| connect::my_error(&e, codes::CONNECTION_FAILED))?;
+                let flavor = match s.flavor {
+                    connect::ServerFlavor::MySql => "MySQL",
+                    connect::ServerFlavor::MariaDb => "MariaDB",
+                    connect::ServerFlavor::TiDb => "TiDB",
+                };
+                drv_common::ok(format!("{flavor} {}", version.unwrap_or_default()), started)
+            }
+            DbDriverRequest::ListSchemas { config } => {
+                let s = self.pool.get(config).await?;
+                let (databases, tables) = introspect::list_schemas(&mut s.conn).await?;
+                DbDriverResponse::Schemas { databases, tables }
+            }
+            DbDriverRequest::DescribeTable { config, table } => {
+                let s = self.pool.get(config).await?;
+                DbDriverResponse::TableDetail(
+                    introspect::describe_table(&mut s.conn, &table).await?,
+                )
+            }
+            DbDriverRequest::ExecuteQuery {
+                config,
+                sql,
+                limit,
+                offset,
+                read_only,
+            } => {
+                let read_only = read_only || config.read_only;
+                let (exec_sql, _) = query::plan(&sql, limit, offset)?;
+                if read_only {
+                    query::check_read_only(&exec_sql)?;
+                }
+                let s = self.pool.get(config).await?;
+                DbDriverResponse::QueryResult(
+                    query::execute(&mut s.conn, &sql, limit, offset, read_only).await?,
+                )
+            }
+            DbDriverRequest::ApplyStagedEdits {
+                config,
+                edits,
+                dry_run,
+            } => {
+                reject_read_only(&config)?;
+                staged::validate(&edits)?;
+                let s = self.pool.get(config).await?;
+                staged::apply(&mut s.conn, &edits, dry_run).await?
+            }
+            DbDriverRequest::InspectSessions { config } => {
+                let s = self.pool.get(config).await?;
+                DbDriverResponse::Sessions(sessions::inspect(s).await?)
+            }
+            DbDriverRequest::KillSession { config, session_id } => {
+                sessions::parse_session_id(&session_id)?;
+                let s = self.pool.get(config).await?;
+                drv_common::ok(sessions::kill(s, &session_id).await?, started)
+            }
+            other => drv_common::unsupported(DRIVER_ID, &other),
+        })
+    }
+}
+
+/// Staged edits on a `read_only` connection are refused before connecting (plan §2.4).
+fn reject_read_only(config: &ConnectionConfig) -> DriverResult<()> {
+    if config.read_only {
+        return Err(DriverError::new(
+            codes::READ_ONLY_VIOLATION,
+            "connection is read-only: staged edits are not allowed",
+        ));
+    }
+    Ok(())
 }
 
 impl DbDriver for MySqlDriver {
@@ -72,13 +169,121 @@ impl DbDriver for MySqlDriver {
     }
 
     async fn handle(&mut self, req: DbDriverRequest) -> DbDriverResponse {
-        drv_common::unsupported(DRIVER_ID, &req)
+        self.dispatch(req).await.unwrap_or_else(Into::into)
+    }
+
+    async fn shutdown(&mut self) {
+        self.pool.clear().await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use atelier_db_proto::{DbValue, StagedRowEdit};
+    use drv_common::testkit;
+
+    fn cfg(extra: &[(&str, &str)]) -> ConnectionConfig {
+        let mut base = vec![
+            ("host", "127.0.0.1"),
+            ("port", "1"),
+            ("user", "root"),
+            ("password", "hunter2-secret"),
+        ];
+        base.extend_from_slice(extra);
+        testkit::config(DRIVER_ID, &base)
+    }
+
+    fn error_code(resp: DbDriverResponse) -> (String, String) {
+        match resp {
+            DbDriverResponse::Error { code, message } => (code, message),
+            other => panic!("expected error, got {other:?}"),
+        }
+    }
+
+    fn exec(config: ConnectionConfig, sql: &str, read_only: bool) -> DbDriverRequest {
+        DbDriverRequest::ExecuteQuery {
+            config,
+            sql: sql.into(),
+            limit: 0,
+            offset: 0,
+            read_only,
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_validation_happens_before_connecting() {
+        let (served, ()) = testkit::with_driver(MySqlDriver::new(), |mut c| async move {
+            let r = c
+                .call(&exec(cfg(&[]), "SELECT 1; DROP TABLE t", false))
+                .await
+                .unwrap();
+            assert_eq!(error_code(r).0, codes::INVALID_REQUEST);
+            let r = c
+                .call(&exec(cfg(&[]), "DELETE FROM t WHERE id = 1", true))
+                .await
+                .unwrap();
+            assert_eq!(error_code(r).0, codes::READ_ONLY_VIOLATION);
+            let mut ro = cfg(&[]);
+            ro.read_only = true;
+            let r = c
+                .call(&exec(ro.clone(), "INSERT INTO t VALUES (1)", false))
+                .await
+                .unwrap();
+            assert_eq!(
+                error_code(r).0,
+                codes::READ_ONLY_VIOLATION,
+                "config.read_only is enforced too"
+            );
+            let staged = DbDriverRequest::ApplyStagedEdits {
+                config: ro,
+                edits: vec![StagedRowEdit {
+                    table: "t".into(),
+                    pk_column: "id".into(),
+                    pk_value: DbValue::Int64(1),
+                    column: "c".into(),
+                    old_value: DbValue::Null,
+                    new_value: DbValue::Int64(2),
+                }],
+                dry_run: true,
+            };
+            assert_eq!(
+                error_code(c.call(&staged).await.unwrap()).0,
+                codes::READ_ONLY_VIOLATION
+            );
+            let kill = DbDriverRequest::KillSession {
+                config: cfg(&[]),
+                session_id: "1 OR 1".into(),
+            };
+            assert_eq!(
+                error_code(c.call(&kill).await.unwrap()).0,
+                codes::INVALID_REQUEST
+            );
+            let bad_ssl = DbDriverRequest::TestConnection {
+                config: cfg(&[("ssl_mode", "verify_ca")]),
+            };
+            assert_eq!(
+                error_code(c.call(&bad_ssl).await.unwrap()).0,
+                codes::INVALID_REQUEST
+            );
+            let refused = DbDriverRequest::TestConnection { config: cfg(&[]) };
+            let (code, msg) = error_code(c.call(&refused).await.unwrap());
+            assert_eq!(code, codes::CONNECTION_FAILED);
+            assert!(!msg.contains("hunter2"), "{msg}");
+            let find = DbDriverRequest::FindDocuments {
+                config: cfg(&[]),
+                collection: "c".into(),
+                filter_json: "{}".into(),
+                limit: 1,
+            };
+            assert_eq!(
+                error_code(c.call(&find).await.unwrap()).0,
+                codes::UNSUPPORTED
+            );
+        })
+        .await;
+        served.unwrap();
+    }
 
     #[test]
     fn capabilities_contract() {
