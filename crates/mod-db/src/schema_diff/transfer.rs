@@ -162,8 +162,99 @@ async fn write(hub: &DriverHub, c: &ConnectionConfig, sql: &str) -> Result<u64, 
     Ok(page.affected_rows)
 }
 
+fn param<'a>(c: &'a ConnectionConfig, key: &str) -> Option<&'a str> {
+    c.params
+        .get(key)
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+}
+
+fn norm_host(h: &str) -> String {
+    let h = h
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_lowercase();
+    match h.as_str() {
+        "localhost" | "127.0.0.1" | "::1" | "0:0:0:0:0:0:0:1" => "localhost".into(),
+        _ => h,
+    }
+}
+
+/// Best-effort physical database behind a connection, as `(database key, default namespace)`;
+/// `None` when it cannot be told from the parameters.
+fn database_identity(c: &ConnectionConfig) -> Option<(String, String)> {
+    let lower = |s: &str| s.to_lowercase();
+    match c.driver_id.as_str() {
+        "drv-sqlite" => {
+            let path = param(c, "path")?;
+            let key = if path == ":memory:" {
+                format!("sqlite-memory:{}", c.id)
+            } else {
+                let canon = std::fs::canonicalize(path)
+                    .map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned());
+                format!("sqlite:{canon}")
+            };
+            Some((key, "main".into()))
+        }
+        "drv-postgres" => Some((
+            format!(
+                "pg:{}:{}/{}",
+                norm_host(param(c, "host")?),
+                param(c, "port").unwrap_or("5432"),
+                param(c, "dbname").unwrap_or("postgres")
+            ),
+            "public".into(),
+        )),
+        "drv-mysql" => Some((
+            format!(
+                "mysql:{}:{}",
+                norm_host(param(c, "host")?),
+                param(c, "port").unwrap_or("3306")
+            ),
+            lower(param(c, "database").unwrap_or("")),
+        )),
+        "drv-clickhouse" => Some((
+            format!(
+                "clickhouse:{}",
+                lower(param(c, "url").unwrap_or("http://localhost:8123")).trim_end_matches('/')
+            ),
+            lower(param(c, "database").unwrap_or("default")),
+        )),
+        _ => None,
+    }
+}
+
+/// `(same database, same table)` for two connections and table names (`name` or `ns.name`).
+fn physical_overlap(
+    src: &ConnectionConfig,
+    src_table: &str,
+    dst: &ConnectionConfig,
+    dst_table: &str,
+) -> (bool, bool) {
+    let (s, d) = (database_identity(src), database_identity(dst));
+    let same_db = src.driver_id == dst.driver_id
+        && (src.id == dst.id || matches!((&s, &d), (Some(a), Some(b)) if a.0 == b.0));
+    if !same_db {
+        return (false, false);
+    }
+    let qualify = |id: &Option<(String, String)>, t: &str| {
+        let (ns, name) = t
+            .split_once('.')
+            .map_or((None, t), |(n, rest)| (Some(n), rest));
+        let ns = ns.map_or_else(
+            || id.as_ref().map(|i| i.1.clone()).unwrap_or_default(),
+            str::to_lowercase,
+        );
+        (ns, name.to_lowercase())
+    };
+    (true, qualify(&s, src_table) == qualify(&d, dst_table))
+}
+
 /// Runs the transfer. Policy checks (read-only / prod confirmation) are done by
-/// `DbWorkbench::transfer`; this function only moves data.
+/// `DbWorkbench::transfer`; this function only moves data. `TruncateFirst` is refused before
+/// any write when the target is (or, with a custom `source_sql`, may be) the source table:
+/// emptying it would lose every page not read yet.
 pub async fn run_transfer(
     hub: &DriverHub,
     job: &TransferJob,
@@ -172,6 +263,25 @@ pub async fn run_transfer(
 ) -> Result<TransferReport, DbError> {
     let started = Instant::now();
     let (sd, td) = (dialect_of(&job.source)?, dialect_of(&job.target)?);
+    if job.mode == TransferMode::TruncateFirst {
+        let (same_db, same_table) = physical_overlap(
+            &job.source,
+            &job.source_table,
+            &job.target,
+            &job.target_table,
+        );
+        if same_table && job.source_sql.is_none() {
+            return Err(DbError::Invalid(format!(
+                "source and target are the same table `{}`; TruncateFirst would delete rows not yet read",
+                job.target_table
+            )));
+        }
+        if same_db && job.source_sql.is_some() {
+            return Err(DbError::Invalid(
+                "TruncateFirst with a custom source query on the target's database is refused: the query may read the target table".into(),
+            ));
+        }
+    }
     let mut report = TransferReport::default();
     let source_schema = match &job.source_sql {
         None => Some(hub.describe_table(&job.source, &job.source_table).await?),
@@ -494,5 +604,90 @@ pub(crate) mod tests {
             Err(DbError::Cancelled)
         ));
         assert!(writes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn truncate_first_refuses_the_source_table() {
+        let (hub, writes) = transfer_hub(5);
+        let dir = std::env::temp_dir().join(format!("atelier-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("same.sqlite");
+        std::fs::write(&file, b"").unwrap();
+        let sqlite = |id: &str, path: String| {
+            let mut c = config(id, "drv-sqlite", "dev");
+            c.params.insert("path".into(), path);
+            c
+        };
+        let a = sqlite("a", file.to_string_lossy().into_owned());
+        let b = sqlite(
+            "b",
+            dir.join(".")
+                .join("same.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let other = sqlite("o", dir.join("other.sqlite").to_string_lossy().into_owned());
+        let run = |src: &ConnectionConfig,
+                   st: &str,
+                   dst: &ConnectionConfig,
+                   dt: &str,
+                   sql: Option<&str>| {
+            let mut job = TransferJob::new(src.clone(), st, dst.clone(), dt);
+            job.mode = TransferMode::TruncateFirst;
+            job.source_sql = sql.map(Into::into);
+            job
+        };
+        let cancel = AtomicBool::new(false);
+        for job in [
+            run(&a, "items", &a, "items", None),
+            run(&a, "items", &a, "main.ITEMS", None),
+            run(&a, "items", &b, "items", None),
+            run(&a, "x", &a, "y", Some("SELECT * FROM y")),
+            run(&a, "x", &b, "y", Some("SELECT 1")),
+        ] {
+            let err = run_transfer(&hub, &job, &cancel, |_| {}).await.unwrap_err();
+            assert!(matches!(err, DbError::Invalid(_)), "{err:?}");
+        }
+        assert!(writes.lock().unwrap().is_empty());
+        assert_eq!(
+            physical_overlap(&a, "items", &other, "items"),
+            (false, false)
+        );
+        assert_eq!(physical_overlap(&a, "items", &a, "copy"), (true, false));
+
+        let pg = |id: &str, host: &str, db: &str| {
+            let mut c = config(id, "drv-postgres", "dev");
+            c.params.insert("host".into(), host.into());
+            c.params.insert("dbname".into(), db.into());
+            c
+        };
+        assert_eq!(
+            physical_overlap(
+                &pg("p1", "localhost", "shop"),
+                "t",
+                &pg("p2", "127.0.0.1", "shop"),
+                "public.t"
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            physical_overlap(&pg("p1", "db1", "shop"), "t", &pg("p2", "db1", "crm"), "t"),
+            (false, false)
+        );
+        let pg_job = run(
+            &pg("p1", "localhost", "shop"),
+            "t",
+            &pg("p2", "::1", "shop"),
+            "t",
+            None,
+        );
+        assert!(run_transfer(&hub, &pg_job, &cancel, |_| {}).await.is_err());
+        let mut append = run(&a, "items", &a, "items", None);
+        append.mode = TransferMode::Append;
+        assert_eq!(
+            physical_overlap(&append.source, "items", &append.target, "items"),
+            (true, true)
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 }
