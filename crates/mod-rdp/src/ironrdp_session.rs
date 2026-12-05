@@ -1,12 +1,22 @@
 use crate::assets::{RdpAsset, RdpQualityPreset};
+use crate::channels::{ClipboardPolicy, RdpdrFolderPolicy};
+use crate::cliprdr_bridge::{AtelierCliprdrBackend, ClipboardBridgeHandle, CliprdrCommand};
 use crate::framebuffer::RdpFramebufferPublisher;
-use crate::keymap::{KeyAction, RdpInputEvent, RdpMouseButton};
+use crate::keymap::{
+    HostKeyModifiers, KeyAction, RdpInputEvent, RdpKeymapConfig, RdpMouseButton,
+    logical_key_to_scancode, scancodes,
+};
+use crate::rdpdr_bridge::{AtelierRdpdrBackend, active_drive_announcement};
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
+use ironrdp::cliprdr::CliprdrClient;
 use ironrdp::connector::{
     BitmapConfig, ClientConnector, Config, Credentials, DesktopSize,
     connection_activation::ConnectionActivationState,
 };
+use ironrdp::displaycontrol::client::DisplayControlClient;
+use ironrdp::displaycontrol::pdu::MonitorLayoutEntry;
+use ironrdp::dvc::DrdynvcClient;
 use ironrdp::graphics::image_processing::PixelFormat;
 use ironrdp::input::{
     Database as InputDatabase, MouseButton, MousePosition, Operation, Scancode, WheelRotations,
@@ -14,12 +24,16 @@ use ironrdp::input::{
 use ironrdp::pdu::geometry::Rectangle as _;
 use ironrdp::pdu::rdp::capability_sets::{BitmapCodecs, MajorPlatformType};
 use ironrdp::pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
+use ironrdp::rdpdr::Rdpdr;
+use ironrdp::rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
 use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{ActiveStage, ActiveStageOutput};
 use ironrdp_tokio::{FramedWrite as _, TokioFramed};
 use sha2::{Digest, Sha256};
+use std::path::PathBuf;
 use std::sync::Once;
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 /// Ensure `rustls` has a process-level `CryptoProvider` (`ring`) installed.
@@ -137,8 +151,7 @@ pub fn build_ironrdp_config(
     }
 }
 
-/// Convert `KeyAction` scancode sequences (including macOS Cmd->Ctrl translations and Ctrl+Alt+Del)
-/// directly into `ironrdp::input::Operation` events for Fast-Path transmission.
+/// Convert `KeyAction` scancode sequences directly into `ironrdp::input::Operation` events.
 pub fn key_actions_to_ironrdp_ops(actions: &[KeyAction]) -> Vec<Operation> {
     actions
         .iter()
@@ -194,19 +207,51 @@ impl RdpDialTarget {
     }
 }
 
-/// Connected pure-Rust IronRDP active session backed by `TokioFramed` + `DecodedImage`.
+/// Session options passed when opening a live IronRDP connection (virtual channels + keymap).
+#[derive(Debug, Clone)]
+pub struct RdpSessionOptions {
+    pub desktop_width: u16,
+    pub desktop_height: u16,
+    pub keymap: RdpKeymapConfig,
+    pub clipboard_policy: ClipboardPolicy,
+    pub folder_policy: RdpdrFolderPolicy,
+    pub temp_dir: PathBuf,
+}
+
+impl Default for RdpSessionOptions {
+    fn default() -> Self {
+        Self {
+            desktop_width: 1280,
+            desktop_height: 720,
+            keymap: RdpKeymapConfig::default(),
+            clipboard_policy: ClipboardPolicy::default(),
+            folder_policy: RdpdrFolderPolicy::disabled(),
+            temp_dir: std::env::temp_dir(),
+        }
+    }
+}
+
+/// Connected pure-Rust IronRDP active session with:
+/// - `CLIPRDR` bidirectional text + image clipboard
+/// - `MS-RDPEDISP` dynamic window resize DVC
+/// - `RDPDR` + `RDPSND` confined single-folder redirection (when explicitly authorized)
+/// - Full modifier-synchronized keyboard + Chinese/Unicode input + mouse + software cursor
 pub struct LiveIronRdpSession {
     pub server_fingerprint_sha256: String,
     pub desktop_width: u16,
     pub desktop_height: u16,
+    pub rdpdr_active_share: Option<String>,
+    keymap: RdpKeymapConfig,
     framed: TokioFramed<ironrdp_tls::TlsStream<TcpStream>>,
     active_stage: ActiveStage,
     image: DecodedImage,
     input_db: InputDatabase,
+    clipboard_bridge: ClipboardBridgeHandle,
+    cliprdr_rx: mpsc::UnboundedReceiver<CliprdrCommand>,
 }
 
 impl LiveIronRdpSession {
-    /// Establish a pure-Rust TLS + CredSSP/NLA IronRDP session with TOFU server cert verification.
+    /// Establish a pure-Rust TLS + CredSSP/NLA IronRDP session with all virtual channels wired.
     pub async fn connect(
         asset: &RdpAsset,
         target: &RdpDialTarget,
@@ -214,15 +259,73 @@ impl LiveIronRdpSession {
         desktop_width: u16,
         desktop_height: u16,
     ) -> Result<Self> {
+        let opts = RdpSessionOptions {
+            desktop_width,
+            desktop_height,
+            clipboard_policy: ClipboardPolicy {
+                enabled: asset.enable_clipboard,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        Self::connect_with_options(asset, target, password, opts).await
+    }
+
+    pub async fn connect_with_options(
+        asset: &RdpAsset,
+        target: &RdpDialTarget,
+        password: Zeroizing<String>,
+        options: RdpSessionOptions,
+    ) -> Result<Self> {
         ensure_rustls_crypto_provider();
         let tcp_addr = format!("{}:{}", target.tcp_host, target.tcp_port);
         let tcp = TcpStream::connect(&tcp_addr)
             .await
             .with_context(|| format!("RDP TCP connect failed: {tcp_addr}"))?;
+        let _ = tcp.set_nodelay(true);
         let client_addr = tcp.local_addr().context("read local TCP addr")?;
 
-        let config = build_ironrdp_config(asset, password, desktop_width, desktop_height, 100);
-        let mut connector = ClientConnector::new(config, client_addr);
+        let config = build_ironrdp_config(
+            asset,
+            password,
+            options.desktop_width,
+            options.desktop_height,
+            100,
+        );
+
+        let (clip_tx, clip_rx) = mpsc::unbounded_channel::<CliprdrCommand>();
+        let clipboard_bridge = ClipboardBridgeHandle::new(options.clipboard_policy.clone(), clip_tx);
+        let clip_backend = AtelierCliprdrBackend::new(
+            options.temp_dir.to_string_lossy().to_string(),
+            clipboard_bridge.clone(),
+        );
+
+        // 1. Always attach CLIPRDR (policy can be toggled live at runtime)
+        // 2. Always attach DRDYNVC + MS-RDPEDISP DisplayControl for dynamic window resize
+        let dvc = DrdynvcClient::new()
+            .with_dynamic_channel(DisplayControlClient::new(|_caps| Ok(Vec::new())));
+
+        let mut connector = ClientConnector::new(config, client_addr)
+            .with_static_channel(CliprdrClient::new(Box::new(clip_backend)))
+            .with_static_channel(dvc);
+
+        // 3. Attach RDPDR (+ required RDPSND per MS-RDPEFS Appendix A<1>) ONLY when user explicitly authorized a folder
+        let rdpdr_active_share = if let Some((dev_id, share_name)) =
+            active_drive_announcement(&options.folder_policy)
+        {
+            let rdpdr = Rdpdr::new(
+                Box::new(AtelierRdpdrBackend::new(options.folder_policy.clone())),
+                "ATELIER".to_string(),
+            )
+            .with_drives(Some(vec![(dev_id, share_name.clone())]));
+            connector = connector
+                .with_static_channel(rdpdr)
+                .with_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
+            Some(share_name)
+        } else {
+            None
+        };
+
         let mut framed = TokioFramed::new(tcp);
 
         let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
@@ -270,14 +373,47 @@ impl LiveIronRdpSession {
             server_fingerprint_sha256: observed_fp,
             desktop_width: w,
             desktop_height: h,
+            rdpdr_active_share,
+            keymap: options.keymap,
             framed: tls_framed,
             active_stage,
             image,
             input_db: InputDatabase::new(),
+            clipboard_bridge,
+            cliprdr_rx: clip_rx,
         })
     }
 
-    /// Read one RDP server PDU, decode any graphics/bitmap updates into `publisher`, and flush SHM.
+    /// Poll local OS clipboard for user copy actions and flush all pending CLIPRDR SVC messages.
+    pub async fn poll_clipboard_and_flush(&mut self) -> Result<()> {
+        self.clipboard_bridge.poll_local_os_clipboard();
+        self.flush_cliprdr_commands().await
+    }
+
+    /// Drain pending CLIPRDR backend commands (`InitiateCopy`, `InitiatePaste`, `SubmitFormatData`).
+    pub async fn flush_cliprdr_commands(&mut self) -> Result<()> {
+        while let Ok(cmd) = self.cliprdr_rx.try_recv() {
+            let maybe_msgs = {
+                let Some(clip) = self.active_stage.get_svc_processor_mut::<CliprdrClient>() else {
+                    continue;
+                };
+                match cmd {
+                    CliprdrCommand::InitiateCopy(formats) => clip.initiate_copy(&formats).ok(),
+                    CliprdrCommand::InitiatePaste(fmt_id) => clip.initiate_paste(fmt_id).ok(),
+                    CliprdrCommand::SubmitFormatData(resp) => clip.submit_format_data(resp).ok(),
+                }
+            };
+            if let Some(msgs) = maybe_msgs
+                && let Ok(frame) = self.active_stage.process_svc_processor_messages(msgs)
+                && !frame.is_empty()
+            {
+                self.framed.write_all(&frame).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Read one RDP server PDU, process graphics/clipboard/RDPDR updates, and flush SHM.
     pub async fn step_and_publish(
         &mut self,
         publisher: &mut RdpFramebufferPublisher,
@@ -332,6 +468,9 @@ impl LiveIronRdpSession {
                 _ => {}
             }
         }
+
+        // Flush any CLIPRDR responses triggered while processing server PDUs!
+        self.flush_cliprdr_commands().await?;
         Ok(publisher.flush())
     }
 
@@ -360,6 +499,45 @@ impl LiveIronRdpSession {
         Ok(())
     }
 
+    /// Request dynamic remote desktop resize over `MS-RDPEDISP` DVC.
+    pub async fn request_resize(&mut self, width: u16, height: u16) -> Result<bool> {
+        let (adj_w, adj_h) = MonitorLayoutEntry::adjust_display_size(width as u32, height as u32);
+        if adj_w == self.desktop_width as u32 && adj_h == self.desktop_height as u32 {
+            return Ok(false);
+        }
+        if let Some(res) = self
+            .active_stage
+            .encode_resize(adj_w, adj_h, Some(100), None)
+        {
+            let bytes = res.context("encode MS-RDPEDISP resize PDU")?;
+            if !bytes.is_empty() {
+                self.framed.write_all(&bytes).await?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Synchronize exact modifier key state (`Ctrl`/`Shift`/`Alt`/`Win`) into `ops`.
+    fn push_modifier_sync(&self, target: HostKeyModifiers, mac_cmd_to_ctrl: bool, ops: &mut Vec<Operation>) {
+        let want_ctrl = target.ctrl || (mac_cmd_to_ctrl && target.cmd);
+        let want_win = target.cmd && !mac_cmd_to_ctrl;
+        let pairs = [
+            (Scancode::from_u8(false, scancodes::LCTRL), want_ctrl),
+            (Scancode::from_u8(false, scancodes::LSHIFT), target.shift),
+            (Scancode::from_u8(false, scancodes::LALT), target.alt),
+            (Scancode::from_u8(true, scancodes::LWIN_EXT), want_win),
+        ];
+        for (sc, desired) in pairs {
+            let currently = self.input_db.is_key_pressed(sc);
+            if desired && !currently {
+                ops.push(Operation::KeyPressed(sc));
+            } else if !desired && currently {
+                ops.push(Operation::KeyReleased(sc));
+            }
+        }
+    }
+
     /// Send translated keyboard scancode actions to the remote Windows host.
     pub async fn send_key_actions(&mut self, actions: &[KeyAction]) -> Result<()> {
         let events = encode_key_actions_fastpath(&mut self.input_db, actions);
@@ -377,13 +555,101 @@ impl LiveIronRdpSession {
         Ok(())
     }
 
-    /// Send any mouse/keyboard/wheel `RdpInputEvent` and publish pointer framebuffer updates if any.
+    /// Send any mouse/keyboard/wheel/resize/clipboard `RdpInputEvent` to the active IronRDP session.
     pub async fn send_input_event(
         &mut self,
         event: RdpInputEvent,
         publisher: &mut RdpFramebufferPublisher,
     ) -> Result<Option<atelier_protocol::FrameReadySignal>> {
         let ops: Vec<Operation> = match event {
+            RdpInputEvent::RequestResize { width, height } => {
+                let _ = self.request_resize(width, height).await?;
+                return Ok(None);
+            }
+            RdpInputEvent::UpdateClipboardEnabled(enabled) => {
+                self.clipboard_bridge.set_policy(ClipboardPolicy {
+                    enabled,
+                    ..Default::default()
+                });
+                return Ok(None);
+            }
+            RdpInputEvent::UpdateKeymap(km) => {
+                self.keymap = km;
+                return Ok(None);
+            }
+            RdpInputEvent::SyncModifiers(mods) => {
+                let mut ops = Vec::new();
+                self.push_modifier_sync(mods, false, &mut ops);
+                ops
+            }
+            RdpInputEvent::TypeUnicodeString(text) => {
+                let mut ops = Vec::with_capacity(text.chars().count() * 2);
+                for ch in text.chars() {
+                    if ch == '\n' {
+                        let enter = Scancode::from_u8(false, scancodes::ENTER);
+                        ops.push(Operation::KeyPressed(enter));
+                        ops.push(Operation::KeyReleased(enter));
+                    } else if ch != '\r' {
+                        ops.push(Operation::UnicodeKeyPressed(ch));
+                        ops.push(Operation::UnicodeKeyReleased(ch));
+                    }
+                }
+                ops
+            }
+            RdpInputEvent::SyncKey {
+                key,
+                key_char,
+                modifiers,
+                press,
+            } => {
+                let mut ops = Vec::new();
+                let key_lower = key.trim().to_ascii_lowercase();
+                let is_ergonomic_cmd = self.keymap.mac_cmd_to_ctrl
+                    && modifiers.cmd
+                    && matches!(
+                        key_lower.as_str(),
+                        "a" | "c" | "f" | "l" | "n" | "p" | "r" | "s" | "t" | "v" | "w" | "x"
+                            | "y" | "z"
+                    );
+
+                // If pasting with Ctrl+V / Cmd+V, poll local clipboard immediately first so remote sees latest data!
+                if press && key_lower == "v" && (modifiers.ctrl || is_ergonomic_cmd) {
+                    let _ = self.poll_clipboard_and_flush().await;
+                }
+
+                // Non-ASCII / Chinese IME character without Ctrl/Alt/Cmd -> send via RDP Unicode event!
+                if !modifiers.ctrl
+                    && !modifiers.alt
+                    && !modifiers.cmd
+                    && let Some(ref s) = key_char
+                    && !s.is_ascii()
+                {
+                    if press {
+                        for ch in s.chars() {
+                            ops.push(Operation::UnicodeKeyPressed(ch));
+                            ops.push(Operation::UnicodeKeyReleased(ch));
+                        }
+                    }
+                } else {
+                    self.push_modifier_sync(modifiers, is_ergonomic_cmd, &mut ops);
+                    if let Some((sc, ext)) = logical_key_to_scancode(&key_lower) {
+                        let scancode = Scancode::from_u8(ext, sc);
+                        if press {
+                            ops.push(Operation::KeyPressed(scancode));
+                        } else {
+                            ops.push(Operation::KeyReleased(scancode));
+                        }
+                    } else if let Some(ref s) = key_char
+                        && press
+                    {
+                        for ch in s.chars() {
+                            ops.push(Operation::UnicodeKeyPressed(ch));
+                            ops.push(Operation::UnicodeKeyReleased(ch));
+                        }
+                    }
+                }
+                ops
+            }
             RdpInputEvent::KeyActions(actions) => key_actions_to_ironrdp_ops(&actions),
             RdpInputEvent::UnicodeChar { ch, press } => {
                 if press {

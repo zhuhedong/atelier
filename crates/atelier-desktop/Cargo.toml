@@ -13,6 +13,7 @@ atelier-ai.workspace = true
 atelier-modman.workspace = true
 atelier-host-core.workspace = true
 mod-rdp.workspace = true
+mod-ssh.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
 gpui-component-assets.workspace = true

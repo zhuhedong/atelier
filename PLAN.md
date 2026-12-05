@@ -58,7 +58,7 @@
 | ✅ | `crates/atelier-db-proto` | RFC-04 统一动态驱动协议：`DriverCapabilities`、无损 `DbValue`、`TableSchema`/`StagedRowEdit`/`SessionProcessInfo`/`KvEntryDetail`、`DbDriverRequest`/`DbDriverResponse` 帧编解码 | 已通过 |
 | ✅ | `crates/mod-knowledge` | 多 Space 文件优先 `.md` + 内嵌 `rusqlite` FTS5 CJK 一元/二元分词索引 + 字段加权 + RRF 混合检索、5 色 Text-Quote 划线、`atelier:ssh`/`atelier:db` Runbook 解析、SSRF 防护网页采集（微信/GitHub API/通用正文）、`roxmltree` RSS/OPML 与 `primed` 防洪峰、RAG、本地 MCP、Sidecar 入口 | 已通过 |
 | ✅ | `crates/mod-ssh` | `SshAssetStore` + 只读 `~/.ssh/config` 解析 + 4A Web Portal URI 解析、RFC 6238 TOTP、ANSI 剥离 4A Expect 自动应答状态机、高危命令 `SafetyGuard`、Xshell Highlight Sets、3 层防护多终端广播、`russh-sftp` + `<5MiB` mtime 校验 + Zmodem (`rz`/`sz`) 探测、`/proc` 监控解析（4A 自动静默）+ 脱敏日志、真实 `portable-pty` + `alacritty_terminal` 本地终端、真实 `russh 0.66` (`ring` + Legacy 算法开关 + TOFU) 与 `TunnelBroker` | 已通过 |
-| ✅ | `crates/mod-rdp` | 纯 Rust `IronRDP 0.13`（TLS `rustls-ring` + CredSSP/NLA + TOFU 证书指纹 + Fast-Path 输入）、`ShmFrameBuffer` 零拷贝双缓冲脏矩形帧发布与 300ms `MS-RDPEDISP` 防抖、macOS `Cmd→Ctrl` 键位映射与 `Ctrl+Alt+Del`/`Win` 宏、4A `.rdp` 与 `rdp://` 解析、`CLIPRDR` 剪贴板策略与默认关闭的 `RDPDR` 单目录安全隔离、本机 `mstsc`/Windows App 兜底与完整 IPC Sidecar | 已通过 |
+| ✅ | `crates/mod-rdp` | 纯 Rust `IronRDP 0.13`（TLS `rustls-ring` + CredSSP/NLA + TOFU 证书指纹 + Fast-Path 输入）、`CLIPRDR` 双向文本/截图剪贴板（`arboard` + 防回声哈希）、`MS-RDPEDISP` 动态窗口分辨率调整 + 300ms 防抖、`RDPDR` + `RDPSND` 单目录安全共享隔离（`\\tsclient\atelier_share`）、修饰键同步 + 中文/Unicode 直输 + macOS `Cmd→Ctrl`、`ShmFrameBuffer` 零拷贝脏矩形帧流、4A `.rdp`/`rdp://` 解析、本机 `mstsc`/Windows App 兜底与完整 IPC Sidecar | 已通过 (6/6) |
 | ✅ | `crates/atelier-desktop` | GPUI 正式主壳基础框架（Top Bar / Activity Rail / 总启动台 + 项目卡片 / `Ctrl+Shift+K` & `Cmd+K` 命令面板 / 开发微工具 / 模块市场 / 设置：Vault·AI·网络·进程诊断与任务中心 / 知识库与 SSH 占位槽位） | 已构建 |
 | ✅ | `crates/mod-demo` | Phase 0 压测参考 Sidecar（10k 目录 + 50k 表 + 30fps SHM + PTY） | 已通过 |
 | ✅ | `crates/poc-cpui` / `crates/poc-gpui` | Phase 0 UI 框架对比原型归档（保留可编译参考） | 已构建 |
@@ -111,10 +111,11 @@
   - [x] `keymap.rs`：macOS ↔ Windows 键位映射引擎（macOS 默认开启 `Cmd+C/V/X/A/Z/S/F` -> `Ctrl+...`、`Option` -> `Alt`，可一键切回原始键位，提供快捷发送 `Ctrl+Alt+Del` 与 `Win` 扫描码序列）。
   - [x] `channels.rs`：虚拟通道策略控制（`CLIPRDR` 双向文本/图片剪贴板默认开启；`RDPDR` 本地目录映射默认**关闭**，仅允许按会话显式授权单个共享交换目录且阻断整盘与 `..` 路径穿越、支持只读模式）。
   - [x] `framebuffer.rs`：基于 `atelier_ipc::ShmFrameBuffer` 的双缓冲脏矩形（`DirtyRect`）帧发布器与 300ms `ResizeDebouncer`，空闲 0 流量、含 `env=prod` 红色警戒栏预览帧与 GPUI `RGBA->BGRA` 转换工具。
-  - [x] `ironrdp_session.rs`：纯 Rust `IronRDP` 连接与解码封装（TLS + CredSSP/NLA 握手状态机、TOFU 证书指纹校验、Fast-Path 键盘编码、Bitmap 脏矩形写入 `ShmFrameBuffer`、支持 SSH 隧道 `127.0.0.1:<port>` 目标）。
+  - [x] `cliprdr_bridge.rs` + `rdpdr_bridge.rs`：完整实现 `CLIPRDR`（`AtelierCliprdrBackend` 双向 `CF_UNICODETEXT`/`CF_TEXT`/`CF_DIB` 截图同步、`arboard` 轮询与 SHA-256 防回声）及 `RDPDR` + `RDPSND`（`AtelierRdpdrBackend` 按 `RdpdrFolderPolicy` 严控单目录读写、通配符列目录、阻断 `..` 穿越与整盘映射，满足 Windows `[MS-RDPEFS] Appendix A<1>` 依赖 `RDPSND` 约束）。
+  - [x] `ironrdp_session.rs`：纯 Rust `IronRDP` 连接与解码封装（TLS + CredSSP/NLA 握手状态机、TOFU 证书指纹校验、Fast-Path 键盘修饰键精准同步与中文/Unicode 直输、`DrdynvcClient(DisplayControlClient)` `MS-RDPEDISP` 动态分辨率调整、Bitmap 脏矩形写入 `ShmFrameBuffer`、支持 SSH 隧道 `127.0.0.1:<port>` 目标）。
   - [x] `native_fallback.rs`：一键兜底拉起系统原生客户端（Windows 生成临时受保护 `.rdp` 拉起 `mstsc.exe`；macOS 拉起 Windows App / Linux `xfreerdp`）。
   - [x] `main.rs`：`mod-rdp` 独立 Sidecar 入口（`run_rdp_sidecar`）。
-  - [x] **验收测试**：5/5 单元与 IPC 端到端集成测试全部通过（`.rdp`/`rdp://` 解析、macOS `Cmd→Ctrl` & Fast-Path 编码、`RDPDR` 默认拒绝与单目录隔离、`ShmFrameBuffer` 脏矩形读写与空闲 0 流量、`LocalIpcServer <-> mod-rdp` 完整握手/目录上报/心跳/关闭 E2E）。
+  - [x] **验收测试**：6/6 单元与 IPC 端到端集成测试全部通过（`.rdp`/`rdp://` 解析、macOS `Cmd→Ctrl` & Fast-Path 编码、`CLIPRDR` UTF-16LE/DIB 图像编解码与 `RDPDR` 通配符、`RDPDR` 默认拒绝与单目录隔离、`ShmFrameBuffer` 脏矩形读写与空闲 0 流量、`LocalIpcServer <-> mod-rdp` 完整握手/目录上报/心跳/关闭 E2E）。
 
 ---
 
@@ -160,10 +161,10 @@
     - [ ] 虚拟化结果网格 + Navicat 积木筛选条 + 右键复制为 `INSERT` / `IN (...)` + Staged Diff 暂存提交预览；
     - [ ] **右侧竖排 Row Inspector 抽屉**（自动换算 Unix 时间戳、美化 JSON、外键穿透按钮）；
     - [ ] 功能子页签：表设计器 / Structure Diff / ER 图画布 / 实体代码生成（Rust/Go/Java/TS/Python）/ Faker / 导出（CSV/JSON/SQL/MD）/ SQL 审计历史 / AI SQL 助手（DDL + 脱敏采样开关）。
-  - [x] **RDP 远程桌面视图 (`views/rdp.rs`)**（✅ 已提前完成并实测真机连通）：
-    - [x] 主窗口 RDP 资产与多会话控制台 + `.rdp` / `rdp://` 导入 + `RDPDR` 单目录安全授权；
-    - [x] 每次连接弹出独立原生系统窗口 `RdpSessionWindowView`（全画幅 `CanvasFrameSurface` + `ShmFrameBuffer` + `window.drop_image` 释放显存 + 完整实时键鼠/滚轮/光标渲染 + `DeactivateAll` 登录重激活）；
-    - [x] 独立窗口顶部紧凑工具栏：macOS `Cmd→Ctrl` 映射开关、`Ctrl+Alt+Del` / `Win` 快捷发送、剪贴板开关、TOFU 指纹、一键断开并关闭；主窗口支持分辨率档位、画质档位与一键本机 `mstsc` / Windows App 兜底。
+  - [x] **RDP 远程桌面视图 (`views/rdp.rs`)**（✅ 全部核心能力已补齐并实测真机连通）：
+    - [x] 主窗口 RDP 资产与多会话控制台 + `.rdp` / `rdp://` 导入 + `atelier-vault` 加密记密（`SecretScope::Rdp`）与留空自动取密登录 + `mod-ssh` 3389 跳板机隧道（支持密码与私钥、`TunnelBroker` 断开自动回收）+ `RDPDR` 单目录安全授权；
+    - [x] 每次连接弹出独立原生系统窗口 `RdpSessionWindowView`（全画幅 `CanvasFrameSurface` + `ShmFrameBuffer` + `window.drop_image` 释放显存 + `MS-RDPEDISP` 拖拽窗口自适应分辨率 + `CLIPRDR` 双向文本/截图剪贴板 + `on_modifiers_changed` 全修饰键精准同步 + 可折叠「中文直输」条 + `DeactivateAll` 登录/改分辨率重激活）；
+    - [x] 独立窗口顶部紧凑工具栏：自适应分辨率开关、macOS `Cmd→Ctrl` 映射开关、剪贴板实时开关、「中文直输」条、`Ctrl+Alt+Del` / `Win` 快捷发送、`\\tsclient\atelier_share` / SSH 隧道 / TOFU 指纹徽章、一键断开并关闭；主窗口支持分辨率档位、画质档位与一键本机 `mstsc` / Windows App 兜底。
   - [ ] **E2E 双端加密同步与备份 (`views/settings.rs` / `settings_sync.rs`)**：
     - [ ] 接入真实 `atelier-sync`：配置同步口令、选择本地网盘目录（iCloud/OneDrive/Syncthing）或 WebDAV URL、一键 Push/Pull 与冲突备份提示、一键导出/恢复加密备份包。
 

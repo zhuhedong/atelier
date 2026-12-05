@@ -11,11 +11,13 @@
 
 pub mod assets;
 pub mod channels;
+pub mod cliprdr_bridge;
 pub mod framebuffer;
 pub mod ironrdp_session;
 pub mod keymap;
 pub mod native_fallback;
 pub mod portal_rdp;
+pub mod rdpdr_bridge;
 
 pub use assets::{
     RdpAsset, RdpAssetStore, RdpDisplayMode, RdpQualityPreset, RdpSharedFolderConfig,
@@ -24,13 +26,18 @@ pub use channels::{
     ClipboardPayloadKind, ClipboardPolicy, DEFAULT_MAX_CLIPBOARD_BYTES, RdpdrFolderPolicy,
     SharedFolderGrant,
 };
+pub use cliprdr_bridge::{
+    AtelierCliprdrBackend, ClipboardBridgeHandle, CliprdrCommand, decode_dib_to_rgba,
+    decode_utf16le_nul, encode_rgba_to_dib, encode_utf16le_crlf_nul,
+};
 pub use framebuffer::{
     RdpFramebufferPublisher, ResizeDebouncer, swizzle_rgba_to_bgra_in_place,
 };
 pub use ironrdp_session::{
-    LiveIronRdpSession, RdpDialTarget, build_ironrdp_config, cert_der_fingerprint_sha256,
-    encode_key_actions_fastpath, ensure_rustls_crypto_provider, key_actions_to_ironrdp_ops,
-    preview_fastpath_event_count, quality_to_performance_flags, verify_tofu_fingerprint,
+    LiveIronRdpSession, RdpDialTarget, RdpSessionOptions, build_ironrdp_config,
+    cert_der_fingerprint_sha256, encode_key_actions_fastpath, ensure_rustls_crypto_provider,
+    key_actions_to_ironrdp_ops, preview_fastpath_event_count, quality_to_performance_flags,
+    verify_tofu_fingerprint,
 };
 pub use keymap::{
     HostKeyModifiers, KeyAction, RdpInputEvent, RdpKeymapConfig, RdpMouseButton,
@@ -40,6 +47,7 @@ pub use native_fallback::{
     NativeLaunchPlan, generate_safe_rdp_file, prepare_native_launch, spawn_native_client,
 };
 pub use portal_rdp::{PortalRdpTarget, parse_rdp_file, parse_rdp_uri};
+pub use rdpdr_bridge::{AtelierRdpdrBackend, active_drive_announcement, wildcard_match};
 
 use anyhow::Result;
 use atelier_ipc::{IpcFrame, LocalIpcReader, LocalIpcWriter};
@@ -493,5 +501,32 @@ mod tests {
             .unwrap();
         sidecar_task.await.unwrap();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cliprdr_utf16le_dib_image_and_rdpdr_wildcard_roundtrip() {
+        // 1. UTF-16LE CRLF clipboard text (incl. Chinese!)
+        let text = "你好 Atelier\nLine 2 🚀";
+        let utf16 = encode_utf16le_crlf_nul(text);
+        assert!(utf16.ends_with(&[0, 0]));
+        assert_eq!(decode_utf16le_nul(&utf16), "你好 Atelier\r\nLine 2 🚀");
+
+        // 2. CF_DIB 32-bit RGBA <-> DIB image roundtrip
+        let rgba = vec![
+            255, 0, 0, 255, // top-left red
+            0, 255, 0, 255, // top-right green
+            0, 0, 255, 255, // bottom-left blue
+            255, 255, 0, 255, // bottom-right yellow
+        ];
+        let dib = encode_rgba_to_dib(2, 2, &rgba);
+        let (w, h, decoded) = decode_dib_to_rgba(&dib).expect("decode DIB");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(decoded, rgba);
+
+        // 3. RDPDR wildcard matching
+        assert!(wildcard_match("*", "report.xlsx"));
+        assert!(wildcard_match("*.log", "NGINX_ERROR.LOG"));
+        assert!(wildcard_match("app_?.txt", "app_1.txt"));
+        assert!(!wildcard_match("app_?.txt", "app_12.txt"));
     }
 }

@@ -39,10 +39,42 @@ pub enum RdpMouseButton {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RdpInputEvent {
     KeyActions(Vec<KeyAction>),
-    UnicodeChar { ch: char, press: bool },
-    MouseMove { x: u16, y: u16 },
-    MouseButton { button: RdpMouseButton, press: bool },
-    MouseWheel { vertical: bool, delta: i16 },
+    /// Modifier-synchronized key event (automatically syncs Ctrl/Shift/Alt/Win + supports Unicode/Chinese!).
+    SyncKey {
+        key: String,
+        key_char: Option<String>,
+        modifiers: HostKeyModifiers,
+        press: bool,
+    },
+    /// Synchronize standalone modifier state changes (`ModifiersChangedEvent`).
+    SyncModifiers(HostKeyModifiers),
+    /// Type an entire UTF-8 / Chinese string directly via RDP Unicode Fast-Path events.
+    TypeUnicodeString(String),
+    UnicodeChar {
+        ch: char,
+        press: bool,
+    },
+    MouseMove {
+        x: u16,
+        y: u16,
+    },
+    MouseButton {
+        button: RdpMouseButton,
+        press: bool,
+    },
+    MouseWheel {
+        vertical: bool,
+        delta: i16,
+    },
+    /// Request remote Windows desktop resize via `MS-RDPEDISP` dynamic virtual channel.
+    RequestResize {
+        width: u16,
+        height: u16,
+    },
+    /// Update clipboard policy live inside an active session.
+    UpdateClipboardEnabled(bool),
+    /// Update keymap (`mac_cmd_to_ctrl`) live inside an active session.
+    UpdateKeymap(RdpKeymapConfig),
 }
 
 /// Canonical PS/2 Set 1 scancodes used across RDP keyboard mapping.

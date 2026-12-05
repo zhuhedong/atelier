@@ -1,7 +1,8 @@
 use crate::app::AtelierApp;
 use crate::views;
 use atelier_ipc::ShmFrameBuffer;
-use atelier_protocol::EnvironmentLevel;
+use atelier_protocol::{EnvironmentLevel, PermissionScope};
+use atelier_vault::{SecretScope, SecretValue, VaultManager};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -11,16 +12,17 @@ use image::{Frame, RgbaImage};
 use mod_rdp::{
     ClipboardPolicy, HostKeyModifiers, KeyAction, LiveIronRdpSession, RdpAsset, RdpAssetStore,
     RdpDialTarget, RdpDisplayMode, RdpFramebufferPublisher, RdpInputEvent, RdpKeymapConfig,
-    RdpMouseButton, RdpQualityPreset, RdpdrFolderPolicy, ctrl_alt_del_sequence,
-    logical_key_to_scancode, parse_rdp_file, parse_rdp_uri, prepare_native_launch,
+    RdpMouseButton, RdpQualityPreset, RdpSessionOptions, RdpdrFolderPolicy, ResizeDebouncer,
+    ctrl_alt_del_sequence, parse_rdp_file, parse_rdp_uri, prepare_native_launch,
     preview_fastpath_event_count, spawn_native_client, swizzle_rgba_to_bgra_in_place,
-    translate_chord, win_key_sequence,
+    win_key_sequence,
 };
+use mod_ssh::{AuthMethod, LiveSshSession, SshAssetStore, SshAuthSecret, TunnelBroker};
 use smallvec::smallvec;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc, watch};
 use zeroize::Zeroizing;
 
@@ -34,6 +36,8 @@ pub struct RdpFrameTelemetry {
     pub status_text: String,
     pub server_fingerprint: Option<String>,
     pub shm_path: Option<PathBuf>,
+    pub active_share_name: Option<String>,
+    pub active_tunnel_bind: Option<String>,
 }
 
 impl Default for RdpFrameTelemetry {
@@ -47,6 +51,8 @@ impl Default for RdpFrameTelemetry {
             status_text: "正在初始化独立 RDP 会话窗口...".into(),
             server_fingerprint: None,
             shm_path: None,
+            active_share_name: None,
+            active_tunnel_bind: None,
         }
     }
 }
@@ -111,13 +117,24 @@ impl RdpLaunchResolution {
     }
 }
 
+/// Resolved SSH tunnel parameters (when routing RDP 3389 through `mod-ssh::TunnelBroker`).
+struct ResolvedSshTunnel {
+    ssh_host: mod_ssh::HostAsset,
+    ssh_gateway: Option<mod_ssh::GatewayProfile>,
+    ssh_auth: SshAuthSecret,
+}
+
 /// Main-window RDP Asset & Session Manager state (actual desktops open in dedicated native windows!).
 pub struct RdpWorkspaceState {
     pub assets_path: PathBuf,
+    pub ssh_assets_path: PathBuf,
     pub temp_dir: PathBuf,
     pub store: RdpAssetStore,
+    pub ssh_store: SshAssetStore,
     pub selected_host_id: Option<String>,
+    pub selected_ssh_tunnel_id: Option<String>,
     pub launch_res: RdpLaunchResolution,
+    pub dynamic_resize_enabled: bool,
 
     // Default policies inherited by newly opened RDP session windows
     pub keymap: RdpKeymapConfig,
@@ -143,10 +160,17 @@ impl RdpWorkspaceState {
         cx: &mut Context<AtelierApp>,
     ) -> Self {
         let assets_path = data_dir.join("rdp_assets.toml");
+        let ssh_assets_path = data_dir.join("ssh_assets.toml");
         let temp_dir = data_dir.join("cache").join("rdp-runtime");
         let store = RdpAssetStore::load_or_starter(&assets_path)
             .unwrap_or_else(|_| RdpAssetStore::starter_assets());
+        let ssh_store = SshAssetStore::load_or_starter(&ssh_assets_path)
+            .unwrap_or_else(|_| SshAssetStore::starter_assets());
         let selected_host_id = store.hosts.first().map(|h| h.id.clone());
+        let selected_ssh_tunnel_id = store
+            .hosts
+            .first()
+            .and_then(|h| h.ssh_tunnel_host_id.clone());
 
         let (def_host, def_user) = store
             .hosts
@@ -167,7 +191,7 @@ impl RdpWorkspaceState {
         let pass_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder("RDP 登录密码（仅内存 Zeroizing 透传，绝不落盘）")
+                .placeholder("登录密码（留空则自动从已解锁 Vault 取密，或点右侧加密保存）")
         });
         let portal_import_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -180,10 +204,14 @@ impl RdpWorkspaceState {
 
         Self {
             assets_path,
+            ssh_assets_path,
             temp_dir,
             store,
+            ssh_store,
             selected_host_id,
+            selected_ssh_tunnel_id,
             launch_res: RdpLaunchResolution::Hd1280x720,
+            dynamic_resize_enabled: true,
             keymap: RdpKeymapConfig::default(),
             clipboard_policy: ClipboardPolicy::default(),
             folder_policy: RdpdrFolderPolicy::disabled(),
@@ -193,8 +221,7 @@ impl RdpWorkspaceState {
             portal_import_input,
             rdpdr_dir_input,
             active_sessions: Vec::new(),
-            feedback: "就绪：每次连接都会弹出全新的独立远程桌面窗口（支持同时多开与拖到副屏全屏）"
-                .into(),
+            feedback: "就绪：已全面接入 CLIPRDR 双向图文剪贴板、MS-RDPEDISP 动态分辨率、RDPDR 单目录共享、Vault 加密记密与 SSH 隧道".into(),
         }
     }
 
@@ -228,8 +255,14 @@ impl RdpWorkspaceState {
             self.user_input
                 .update(cx, |inp, cx| inp.set_value(usr.clone(), window, cx));
             self.clipboard_policy.enabled = h.enable_clipboard;
+            self.selected_ssh_tunnel_id = h.ssh_tunnel_host_id.clone();
+            let vault_hint = if h.auth_secret_id.is_some() {
+                " · 已绑定 Vault 加密凭据"
+            } else {
+                ""
+            };
             self.feedback = format!(
-                "已选中主机：{} ({hp} · {usr}) — 不会影响已打开的独立 RDP 窗口",
+                "已选中主机：{} ({hp} · {usr}{vault_hint}) — 不会影响已打开的独立 RDP 窗口",
                 h.name
             );
         }
@@ -269,6 +302,7 @@ impl RdpWorkspaceState {
             base.username = username;
         }
         base.enable_clipboard = self.clipboard_policy.enabled;
+        base.ssh_tunnel_host_id = self.selected_ssh_tunnel_id.clone();
         base
     }
 
@@ -287,6 +321,105 @@ impl RdpWorkspaceState {
         let _ = self.store.save(&self.assets_path);
         self.selected_host_id = Some(id);
         self.feedback = format!("已保存 RDP 资产至 {}", self.assets_path.display());
+    }
+
+    /// Save the password input securely into `atelier-vault` (`SecretScope::Rdp`, zero plaintext on disk).
+    pub fn save_password_to_vault(
+        &mut self,
+        vault: &Arc<Mutex<VaultManager>>,
+        window: &mut Window,
+        cx: &mut Context<AtelierApp>,
+    ) {
+        let pw = self.pass_input.read(cx).value().to_string();
+        if pw.is_empty() {
+            self.feedback = "请先在密码框输入要加密保存的 RDP 密码".into();
+            return;
+        }
+        let Some(asset) = self.selected_asset().cloned() else {
+            self.feedback = "请先选择或保存一台 RDP 主机".into();
+            return;
+        };
+        let existing_id = asset.auth_secret_id.clone();
+        let label = format!("RDP: {} ({}:{})", asset.name, asset.hostname, asset.port);
+
+        let res = {
+            let Ok(mut v) = vault.lock() else {
+                self.feedback = "无法访问 Vault 锁".into();
+                return;
+            };
+            if v.is_locked() {
+                // Attempt zero-friction OS keyring unlock first
+                let _ = v.unlock_or_init_with_os_keyring();
+            }
+            v.put_secret(existing_id, label, SecretScope::Rdp, SecretValue::new(pw))
+        };
+
+        match res {
+            Ok(meta) => {
+                if let Some(a) = self.selected_asset_mut() {
+                    a.auth_secret_id = Some(meta.id.clone());
+                }
+                let _ = self.store.save(&self.assets_path);
+                self.pass_input
+                    .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
+                self.feedback = format!(
+                    "已使用 ChaCha20-Poly1305 加密存入 Vault（Scope: vault:rdp · ID {}），下次留空密码框直接一键登录！",
+                    meta.id
+                );
+            }
+            Err(err) => {
+                self.feedback = format!(
+                    "写入 Vault 失败（请先到「安全与系统 → Vault 凭据库」解锁）：{err}"
+                );
+            }
+        }
+    }
+
+    /// Cycle through available `mod-ssh` hosts for optional 3389 SSH tunnel routing.
+    pub fn cycle_ssh_tunnel(&mut self) {
+        if let Ok(fresh) = SshAssetStore::load_or_starter(&self.ssh_assets_path) {
+            self.ssh_store = fresh;
+        }
+        let ids: Vec<String> = self.ssh_store.hosts.iter().map(|h| h.id.clone()).collect();
+        if ids.is_empty() {
+            self.selected_ssh_tunnel_id = None;
+            self.feedback = "当前没有可用的 SSH 跳板机资产".into();
+            return;
+        }
+        let next = match &self.selected_ssh_tunnel_id {
+            None => Some(ids[0].clone()),
+            Some(cur) => {
+                if let Some(pos) = ids.iter().position(|id| id == cur) {
+                    if pos + 1 < ids.len() {
+                        Some(ids[pos + 1].clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(ids[0].clone())
+                }
+            }
+        };
+        self.selected_ssh_tunnel_id = next.clone();
+        if let Some(a) = self.selected_asset_mut() {
+            a.ssh_tunnel_host_id = next.clone();
+        }
+        let _ = self.store.save(&self.assets_path);
+        match next {
+            Some(id) => {
+                let name = self
+                    .ssh_store
+                    .hosts
+                    .iter()
+                    .find(|h| h.id == id)
+                    .map(|h| format!("{} ({}:{})", h.name, h.hostname, h.port))
+                    .unwrap_or(id);
+                self.feedback = format!("已启用 SSH 3389 隧道穿透：经由 {name}");
+            }
+            None => {
+                self.feedback = "已切换为直连模式（不使用 SSH 隧道）".into();
+            }
+        }
     }
 
     pub fn import_portal_target(&mut self, window: &mut Window, cx: &mut Context<AtelierApp>) {
@@ -320,40 +453,142 @@ impl RdpWorkspaceState {
         }
     }
 
-    /// Open a BRAND-NEW dedicated native OS window running a live pure-Rust `IronRDP` session.
-    pub fn open_live_ironrdp_window(&mut self, host_wake: Arc<Notify>, cx: &mut Context<AtelierApp>) {
+    /// Open a BRAND-NEW dedicated native OS window running a live pure-Rust `IronRDP` session
+    /// with CLIPRDR clipboard, MS-RDPEDISP resize, optional RDPDR folder share, Vault auto-auth, and optional SSH tunnel!
+    pub fn open_live_ironrdp_window(
+        &mut self,
+        vault: &Arc<Mutex<VaultManager>>,
+        host_wake: Arc<Notify>,
+        cx: &mut Context<AtelierApp>,
+    ) {
         let asset = self.build_effective_asset(cx);
         if asset.hostname.trim().is_empty() {
             self.feedback = "请输入目标 Windows 主机 IP 或域名".into();
             return;
         }
-        let password = Zeroizing::new(self.pass_input.read(cx).value().to_string());
+
+        // 1. Resolve RDP password: typed input first, else auto-fetch from `atelier-vault` (`vault:rdp`)
+        let typed_pw = self.pass_input.read(cx).value().to_string();
+        let password = if !typed_pw.is_empty() {
+            Zeroizing::new(typed_pw)
+        } else if let Some(sec_id) = asset.auth_secret_id.as_deref() {
+            let fetched = vault.lock().ok().and_then(|mut v| {
+                if v.is_locked() {
+                    let _ = v.unlock_or_init_with_os_keyring();
+                }
+                v.get_secret_for_module(sec_id, &[PermissionScope::VaultRdp])
+                    .ok()
+                    .map(|sv| Zeroizing::new(sv.expose().to_owned()))
+            });
+            match fetched {
+                Some(pw) => pw,
+                None => {
+                    self.feedback =
+                        "Vault 未解锁或未找到该主机凭据，请先解锁 Vault 或在密码框输入密码".into();
+                    return;
+                }
+            }
+        } else {
+            Zeroizing::new(String::new())
+        };
+
+        // 2. Resolve optional `mod-ssh` 3389 tunnel
+        let ssh_tunnel = if let Some(ssh_id) = asset.ssh_tunnel_host_id.as_deref() {
+            let Some(ssh_host) = self.ssh_store.hosts.iter().find(|h| h.id == ssh_id).cloned()
+            else {
+                self.feedback = format!("未找到关联的 SSH 跳板机 `{ssh_id}`");
+                return;
+            };
+            let ssh_gateway = ssh_host
+                .gateway_id
+                .as_deref()
+                .and_then(|gid| self.ssh_store.find_gateway(gid))
+                .cloned();
+            let ssh_profile = ssh_host
+                .auth_profile_id
+                .as_deref()
+                .and_then(|aid| self.ssh_store.find_auth(aid));
+            let ssh_secret_val = ssh_profile
+                .and_then(|a| a.secret_id.as_deref())
+                .and_then(|sid| {
+                    vault.lock().ok().and_then(|mut v| {
+                        if v.is_locked() {
+                            let _ = v.unlock_or_init_with_os_keyring();
+                        }
+                        v.get_secret_for_module(sid, &[PermissionScope::VaultSsh])
+                            .ok()
+                            .map(|sv| Zeroizing::new(sv.expose().to_owned()))
+                    })
+                });
+            let ssh_auth = if matches!(ssh_profile.map(|p| p.method), Some(AuthMethod::VaultKey)) {
+                SshAuthSecret::PrivateKey {
+                    pem: ssh_secret_val.unwrap_or_else(|| Zeroizing::new(String::new())),
+                    passphrase: None,
+                }
+            } else if let Some(ref key_path) = ssh_host.identity_file
+                && let Ok(pem) = std::fs::read_to_string(key_path)
+            {
+                SshAuthSecret::PrivateKey {
+                    pem: Zeroizing::new(pem),
+                    passphrase: ssh_secret_val,
+                }
+            } else {
+                SshAuthSecret::Password(
+                    ssh_secret_val.unwrap_or_else(|| Zeroizing::new(String::new())),
+                )
+            };
+            Some(ResolvedSshTunnel {
+                ssh_host,
+                ssh_gateway,
+                ssh_auth,
+            })
+        } else {
+            None
+        };
+
         let (req_w, req_h) = match asset.display_mode {
             RdpDisplayMode::FixedScale { width, height } => (width, height),
             RdpDisplayMode::DynamicResize => self.launch_res.dims(),
         };
 
+        let session_opts = RdpSessionOptions {
+            desktop_width: req_w,
+            desktop_height: req_h,
+            keymap: self.keymap,
+            clipboard_policy: self.clipboard_policy.clone(),
+            folder_policy: self.folder_policy.clone(),
+            temp_dir: self.temp_dir.clone(),
+        };
+
         let handle = open_dedicated_rdp_window(
             asset.clone(),
-            RdpWindowMode::LiveIronRdp {
+            RdpWindowMode::LiveIronRdp(Box::new(LiveIronRdpLaunch {
                 password,
-                req_w,
-                req_h,
-            },
+                options: session_opts,
+                ssh_tunnel,
+            })),
             self.keymap,
             self.clipboard_policy.clone(),
+            self.dynamic_resize_enabled,
             self.temp_dir.clone(),
             host_wake,
             cx,
         );
         self.active_sessions.push(handle);
         self.feedback = format!(
-            "已在新独立窗口发起 IronRDP 连接：{}:{} ({}×{})",
-            asset.hostname, asset.port, req_w, req_h
+            "已在新独立窗口发起 IronRDP 连接：{}:{} ({}×{} · 剪贴板={} · 共享目录={})",
+            asset.hostname,
+            asset.port,
+            req_w,
+            req_h,
+            if self.clipboard_policy.enabled { "开" } else { "关" },
+            self.folder_policy
+                .active_grant()
+                .map(|g| g.share_name.as_str())
+                .unwrap_or("关")
         );
     }
 
-    /// Open a BRAND-NEW dedicated native OS window running the SHM 24fps zero-copy preview pipeline.
     pub fn open_shm_preview_window(&mut self, host_wake: Arc<Notify>, cx: &mut Context<AtelierApp>) {
         let asset = self.build_effective_asset(cx);
         let handle = open_dedicated_rdp_window(
@@ -361,15 +596,13 @@ impl RdpWorkspaceState {
             RdpWindowMode::ShmPreview,
             self.keymap,
             self.clipboard_policy.clone(),
+            self.dynamic_resize_enabled,
             self.temp_dir.clone(),
             host_wake,
             cx,
         );
         self.active_sessions.push(handle);
-        self.feedback = format!(
-            "已在新独立窗口打开 SHM 零拷贝帧流预览：{}",
-            asset.name
-        );
+        self.feedback = format!("已在新独立窗口打开 SHM 零拷贝帧流预览：{}", asset.name);
     }
 
     pub fn launch_native_fallback(&mut self, cx: &Context<AtelierApp>) {
@@ -412,7 +645,7 @@ impl RdpWorkspaceState {
         {
             Ok(grant) => {
                 self.feedback = format!(
-                    "已按会话授权单一只读交换目录：{} (共享名 `{}`)",
+                    "已按会话授权单一只读交换目录：{}（连接后可在远端资源管理器访问 \\\\tsclient\\{}）",
                     grant.host_root.display(),
                     grant.share_name
                 );
@@ -432,20 +665,24 @@ impl Drop for RdpWorkspaceState {
     }
 }
 
+struct LiveIronRdpLaunch {
+    password: Zeroizing<String>,
+    options: RdpSessionOptions,
+    ssh_tunnel: Option<ResolvedSshTunnel>,
+}
+
 enum RdpWindowMode {
-    LiveIronRdp {
-        password: Zeroizing<String>,
-        req_w: u16,
-        req_h: u16,
-    },
+    LiveIronRdp(Box<LiveIronRdpLaunch>),
     ShmPreview,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_dedicated_rdp_window(
     asset: RdpAsset,
     mode: RdpWindowMode,
     keymap: RdpKeymapConfig,
     clipboard_policy: ClipboardPolicy,
+    dynamic_resize_enabled: bool,
     temp_dir: PathBuf,
     host_wake: Arc<Notify>,
     cx: &mut Context<AtelierApp>,
@@ -459,7 +696,7 @@ fn open_dedicated_rdp_window(
     let window_wake = Arc::new(Notify::new());
 
     let handle = ActiveRdpSessionHandle {
-        id: session_id.clone(),
+        id: session_id,
         title: asset.name.clone(),
         host_port: host_port.clone(),
         username: asset.display_user(),
@@ -471,12 +708,14 @@ fn open_dedicated_rdp_window(
         window_closed: window_closed.clone(),
     };
 
-    let (win_w, win_h) = match &mode {
-        RdpWindowMode::LiveIronRdp { req_w, req_h, .. } => {
-            ((*req_w as f32 + 16.0).min(1680.0), (*req_h as f32 + 76.0).min(1000.0))
+    let (init_w, init_h) = match &mode {
+        RdpWindowMode::LiveIronRdp(launch) => {
+            (launch.options.desktop_width, launch.options.desktop_height)
         }
-        RdpWindowMode::ShmPreview => (1080.0, 680.0),
+        RdpWindowMode::ShmPreview => (960, 540),
     };
+    let win_w = (init_w as f32 + 16.0).min(1680.0);
+    let win_h = (init_h as f32 + 84.0).min(1000.0);
 
     let win_title = if asset.is_prod() {
         format!(
@@ -508,17 +747,18 @@ fn open_dedicated_rdp_window(
     };
 
     let input_tx = match mode {
-        RdpWindowMode::LiveIronRdp {
-            password,
-            req_w,
-            req_h,
-        } => {
+        RdpWindowMode::LiveIronRdp(launch) => {
+            let LiveIronRdpLaunch {
+                password,
+                options: sess_opts,
+                ssh_tunnel,
+            } = *launch;
             let (tx, rx) = mpsc::unbounded_channel::<RdpInputEvent>();
             spawn_live_ironrdp_thread(
                 asset.clone(),
                 password,
-                req_w,
-                req_h,
+                sess_opts,
+                ssh_tunnel,
                 temp_dir,
                 stop_flag.clone(),
                 stop_rx,
@@ -546,8 +786,11 @@ fn open_dedicated_rdp_window(
         let view = cx.new(|cx| {
             RdpSessionWindowView::new(
                 asset,
+                init_w,
+                init_h,
                 keymap,
                 clipboard_policy,
+                dynamic_resize_enabled,
                 telemetry,
                 stop_flag,
                 stop_tx,
@@ -569,8 +812,8 @@ fn open_dedicated_rdp_window(
 fn spawn_live_ironrdp_thread(
     asset: RdpAsset,
     password: Zeroizing<String>,
-    req_w: u16,
-    req_h: u16,
+    options: RdpSessionOptions,
+    ssh_tunnel: Option<ResolvedSshTunnel>,
     temp_dir: PathBuf,
     stop: Arc<AtomicBool>,
     mut stop_rx: watch::Receiver<bool>,
@@ -579,15 +822,18 @@ fn spawn_live_ironrdp_thread(
     window_wake: Arc<Notify>,
     host_wake: Arc<Notify>,
 ) {
-    let target = RdpDialTarget::direct(&asset);
     let shm_path = temp_dir.join(format!("rdp_live_{}.shm", uuid::Uuid::new_v4()));
 
     if let Ok(mut t) = telemetry.lock() {
-        t.mode_label = "IronRDP 握手中...".into();
+        t.mode_label = if ssh_tunnel.is_some() {
+            "SSH 隧道建立中...".into()
+        } else {
+            "IronRDP 握手中...".into()
+        };
         t.status_text = format!(
             "正在连接 {}:{} (TLS + CredSSP/NLA · {})...",
-            target.tcp_host,
-            target.tcp_port,
+            asset.hostname,
+            asset.port,
             asset.display_user()
         );
     }
@@ -604,15 +850,82 @@ fn spawn_live_ironrdp_thread(
                 return;
             };
             rt.block_on(async move {
+                // Keep tunnel broker & SSH session alive for the full lifetime of this RDP window
+                let tunnel_broker = TunnelBroker::default();
+                let mut _ssh_keepalive: Option<LiveSshSession> = None;
+
+                let target = if let Some(tun) = ssh_tunnel {
+                    let ssh_res = tokio::select! {
+                        biased;
+                        _ = stop_rx.changed() => return,
+                        res = LiveSshSession::connect_host(
+                            &tun.ssh_host,
+                            tun.ssh_gateway.as_ref(),
+                            tun.ssh_auth,
+                            None,
+                        ) => res,
+                    };
+                    let ssh_sess = match ssh_res {
+                        Ok(s) => s,
+                        Err(err) => {
+                            if let Ok(mut t) = telemetry.lock() {
+                                t.mode_label = "SSH 隧道失败".into();
+                                t.status_text = format!("建立 SSH 跳板隧道失败：{err:#}");
+                            }
+                            window_wake.notify_waiters();
+                            host_wake.notify_waiters();
+                            return;
+                        }
+                    };
+                    let active_tun = match tunnel_broker
+                        .open_tunnel(
+                            "mod-rdp",
+                            ssh_sess.handle(),
+                            asset.hostname.clone(),
+                            asset.port,
+                        )
+                        .await
+                    {
+                        Ok(info) => info,
+                        Err(err) => {
+                            if let Ok(mut t) = telemetry.lock() {
+                                t.mode_label = "端口转发失败".into();
+                                t.status_text = format!("开启本地 3389 转发失败：{err:#}");
+                            }
+                            window_wake.notify_waiters();
+                            host_wake.notify_waiters();
+                            return;
+                        }
+                    };
+                    let local_port = active_tun
+                        .local_bind
+                        .rsplit_once(':')
+                        .and_then(|(_, p)| p.parse::<u16>().ok())
+                        .unwrap_or(asset.port);
+                    if let Ok(mut t) = telemetry.lock() {
+                        t.mode_label = "隧道就绪 · RDP 握手中...".into();
+                        t.active_tunnel_bind = Some(active_tun.local_bind.clone());
+                    }
+                    window_wake.notify_waiters();
+                    _ssh_keepalive = Some(ssh_sess);
+                    RdpDialTarget::via_ssh_tunnel(&asset, local_port)
+                } else {
+                    RdpDialTarget::direct(&asset)
+                };
+
                 let connect_fut = tokio::select! {
                     biased;
-                    _ = stop_rx.changed() => return,
+                    _ = stop_rx.changed() => {
+                        let _ = tunnel_broker.reclaim_for_module("mod-rdp").await;
+                        return;
+                    }
                     res = tokio::time::timeout(
-                        Duration::from_secs(12),
-                        LiveIronRdpSession::connect(&asset, &target, password, req_w, req_h),
+                        Duration::from_secs(15),
+                        LiveIronRdpSession::connect_with_options(&asset, &target, password, options),
                     ) => res,
                 };
                 if stop.load(Ordering::Relaxed) {
+                    let _ = tunnel_broker.reclaim_for_module("mod-rdp").await;
                     return;
                 }
                 match connect_fut {
@@ -620,6 +933,7 @@ fn spawn_live_ironrdp_thread(
                         let w = session.desktop_width as u32;
                         let h = session.desktop_height as u32;
                         let fp = session.server_fingerprint_sha256.clone();
+                        let share = session.rdpdr_active_share.clone();
                         let Ok(mut publisher) =
                             RdpFramebufferPublisher::create("rdp-live", &shm_path, w, h)
                         else {
@@ -633,6 +947,7 @@ fn spawn_live_ironrdp_thread(
                         };
 
                         if stop.load(Ordering::Relaxed) {
+                            let _ = tunnel_broker.reclaim_for_module("mod-rdp").await;
                             return;
                         }
                         if let Ok(mut t) = telemetry.lock() {
@@ -641,9 +956,10 @@ fn spawn_live_ironrdp_thread(
                             t.width = w;
                             t.height = h;
                             t.server_fingerprint = Some(fp.clone());
+                            t.active_share_name = share;
                             t.status_text = format!(
-                                "已连接 {}:{} ({w}×{h}) · 点击画面即可实时键鼠控制",
-                                target.tcp_host, target.tcp_port
+                                "已连接 {}:{} ({w}×{h}) · 剪贴板/动态分辨率/键鼠全部就绪",
+                                asset.hostname, asset.port
                             );
                         }
                         window_wake.notify_waiters();
@@ -651,6 +967,9 @@ fn spawn_live_ironrdp_thread(
 
                         let mut cur_w = w;
                         let mut cur_h = h;
+                        let mut clip_tick = tokio::time::interval(Duration::from_millis(350));
+                        clip_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
                         while !stop.load(Ordering::Relaxed) {
                             tokio::select! {
                                 biased;
@@ -673,26 +992,29 @@ fn spawn_live_ironrdp_thread(
                                             if !stop.load(Ordering::Relaxed)
                                                 && let Ok(mut t) = telemetry.lock()
                                             {
-                                                t.status_text = format!("键鼠发送异常：{err}");
+                                                t.status_text = format!("输入/控制异常：{err}");
                                             }
                                             window_wake.notify_waiters();
                                         }
                                     }
                                 }
+                                _ = clip_tick.tick() => {
+                                    let _ = session.poll_clipboard_and_flush().await;
+                                }
                                 res = session.step_and_publish(&mut publisher) => {
                                     match res {
-                                        Ok(Some(sig)) => {
-                                            if !stop.load(Ordering::Relaxed)
-                                                && let Ok(mut t) = telemetry.lock()
-                                            {
-                                                t.seq = sig.frame_seq;
-                                                t.width = sig.width;
-                                                t.height = sig.height;
-                                                t.dirty_rect_count = sig.dirty_rects.len();
+                                        Ok(maybe_sig) => {
+                                            if let Some(sig) = maybe_sig {
+                                                if !stop.load(Ordering::Relaxed)
+                                                    && let Ok(mut t) = telemetry.lock()
+                                                {
+                                                    t.seq = sig.frame_seq;
+                                                    t.width = sig.width;
+                                                    t.height = sig.height;
+                                                    t.dirty_rect_count = sig.dirty_rects.len();
+                                                }
+                                                window_wake.notify_waiters();
                                             }
-                                            window_wake.notify_waiters();
-                                        }
-                                        Ok(None) => {
                                             let sw = session.desktop_width as u32;
                                             let sh = session.desktop_height as u32;
                                             if (sw != cur_w || sh != cur_h) && sw > 0 && sh > 0 {
@@ -742,7 +1064,7 @@ fn spawn_live_ironrdp_thread(
                             t.shm_path = None;
                             t.status_text = format!(
                                 "连接 {}:{} 失败：{err:#}",
-                                target.tcp_host, target.tcp_port
+                                asset.hostname, asset.port
                             );
                         }
                         window_wake.notify_waiters();
@@ -755,14 +1077,16 @@ fn spawn_live_ironrdp_thread(
                             t.mode_label = "连接超时".into();
                             t.shm_path = None;
                             t.status_text = format!(
-                                "连接 {}:{} 超时（12s）",
-                                target.tcp_host, target.tcp_port
+                                "连接 {}:{} 超时（15s）",
+                                asset.hostname, asset.port
                             );
                         }
                         window_wake.notify_waiters();
                         host_wake.notify_waiters();
                     }
                 }
+                // Always reclaim ephemeral SSH tunnel on exit
+                let _ = tunnel_broker.reclaim_for_module("mod-rdp").await;
             });
         })
         .ok();
@@ -833,12 +1157,22 @@ pub struct RdpSessionWindowView {
     asset: RdpAsset,
     keymap: RdpKeymapConfig,
     clipboard_policy: ClipboardPolicy,
+    dynamic_resize_enabled: bool,
     telemetry: Arc<Mutex<RdpFrameTelemetry>>,
     stop_flag: Arc<AtomicBool>,
     stop_tx: watch::Sender<bool>,
     window_closed: Arc<AtomicBool>,
     input_tx: Option<mpsc::UnboundedSender<RdpInputEvent>>,
+    window_wake: Arc<Notify>,
     host_wake: Arc<Notify>,
+
+    // Optional collapsible Chinese / Unicode direct-type bar inside the remote window
+    unicode_bar_open: bool,
+    unicode_input: Entity<InputState>,
+
+    // Dynamic resolution debouncer (`MS-RDPEDISP`, 300ms)
+    resize_debouncer: ResizeDebouncer,
+    last_observed_canvas: (u16, u16),
 
     canvas_focus: FocusHandle,
     canvas_bounds: Arc<Mutex<Bounds<Pixels>>>,
@@ -855,8 +1189,11 @@ impl RdpSessionWindowView {
     #[allow(clippy::too_many_arguments)]
     fn new(
         asset: RdpAsset,
+        init_w: u16,
+        init_h: u16,
         keymap: RdpKeymapConfig,
         clipboard_policy: ClipboardPolicy,
+        dynamic_resize_enabled: bool,
         telemetry: Arc<Mutex<RdpFrameTelemetry>>,
         stop_flag: Arc<AtomicBool>,
         stop_tx: watch::Sender<bool>,
@@ -869,6 +1206,11 @@ impl RdpSessionWindowView {
     ) -> Self {
         let canvas_focus = cx.focus_handle();
         window.focus(&canvas_focus);
+
+        let unicode_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("在此用本机输入法输入中文/长文本，点「发送至远端光标」直接上屏...")
+        });
 
         let wake_watch = window_wake.clone();
         cx.spawn(async move |this, cx| {
@@ -885,12 +1227,18 @@ impl RdpSessionWindowView {
             asset,
             keymap,
             clipboard_policy,
+            dynamic_resize_enabled,
             telemetry,
             stop_flag,
             stop_tx,
             window_closed,
             input_tx,
+            window_wake,
             host_wake,
+            unicode_bar_open: false,
+            unicode_input,
+            resize_debouncer: ResizeDebouncer::new(init_w, init_h, 300),
+            last_observed_canvas: (init_w, init_h),
             canvas_focus,
             canvas_bounds: Arc::new(Mutex::new(Bounds::default())),
             cached_frame_seq: 0,
@@ -899,7 +1247,8 @@ impl RdpSessionWindowView {
             scratch_rgba: Vec::new(),
             current_render_image: None,
             pending_drop_images: Vec::new(),
-            toolbar_hint: "点击桌面画面即可实时键鼠操控".into(),
+            toolbar_hint: "点击桌面画面即可实时键鼠操控（支持双向 Ctrl+C/V、窗口拖拽改分辨率）"
+                .into(),
         }
     }
 
@@ -920,6 +1269,45 @@ impl RdpSessionWindowView {
             t.status_text = "会话已断开".into();
         }
         self.host_wake.notify_waiters();
+    }
+
+    fn check_dynamic_resize(&mut self) {
+        if !self.dynamic_resize_enabled || self.input_tx.is_none() {
+            return;
+        }
+        // Only send MS-RDPEDISP resizes after the first remote desktop frame arrives
+        // (guarantees DRDYNVC + DisplayControl channel negotiation has completed).
+        let connected_seq = self.telemetry.lock().ok().map(|t| t.seq).unwrap_or(0);
+        if connected_seq == 0 {
+            return;
+        }
+        let Some(bounds) = self.canvas_bounds.lock().ok().map(|g| *g) else {
+            return;
+        };
+        let bw: f32 = bounds.size.width.into();
+        let bh: f32 = bounds.size.height.into();
+        if bw < 320.0 || bh < 240.0 {
+            return;
+        }
+        let target_w = ((bw as u16) & !1).clamp(640, 8192);
+        let target_h = (bh as u16).clamp(480, 8192);
+        let now = Instant::now();
+        if (target_w, target_h) != self.last_observed_canvas {
+            self.last_observed_canvas = (target_w, target_h);
+            self.resize_debouncer.request_resize(target_w, target_h, now);
+            let wake = self.window_wake.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(330));
+                wake.notify_waiters();
+            });
+        }
+        if let Some((w, h)) = self.resize_debouncer.poll_ready(now) {
+            self.send_input(RdpInputEvent::RequestResize {
+                width: w,
+                height: h,
+            });
+            self.toolbar_hint = format!("MS-RDPEDISP 已请求远端调整分辨率为 {w}×{h}");
+        }
     }
 
     fn refresh_gpu_frame(&mut self, window: &mut Window) {
@@ -995,34 +1383,37 @@ impl RdpSessionWindowView {
         }
     }
 
+    fn to_host_mods(m: &Modifiers) -> HostKeyModifiers {
+        HostKeyModifiers {
+            cmd: m.platform,
+            ctrl: m.control,
+            alt: m.alt,
+            shift: m.shift,
+        }
+    }
+
     fn handle_key(&self, ks: &Keystroke, press: bool) {
         if self.input_tx.is_none() {
             return;
         }
-        if press && self.keymap.mac_cmd_to_ctrl && ks.modifiers.platform {
-            let mods = HostKeyModifiers {
-                cmd: true,
-                ctrl: ks.modifiers.control,
-                alt: ks.modifiers.alt,
-                shift: ks.modifiers.shift,
-            };
-            if let Some(seq) = translate_chord(self.keymap, &ks.key, mods) {
-                self.send_input(RdpInputEvent::KeyActions(seq));
-                return;
-            }
+        self.send_input(RdpInputEvent::SyncKey {
+            key: ks.key.clone(),
+            key_char: ks.key_char.clone(),
+            modifiers: Self::to_host_mods(&ks.modifiers),
+            press,
+        });
+    }
+
+    fn send_unicode_bar_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.unicode_input.read(cx).value().to_string();
+        if text.is_empty() {
+            return;
         }
-        if let Some((sc, ext)) = logical_key_to_scancode(&ks.key) {
-            let act = if press {
-                KeyAction::press(sc, ext)
-            } else {
-                KeyAction::release(sc, ext)
-            };
-            self.send_input(RdpInputEvent::KeyActions(vec![act]));
-        } else if let Some(ch_str) = &ks.key_char {
-            for ch in ch_str.chars() {
-                self.send_input(RdpInputEvent::UnicodeChar { ch, press });
-            }
-        }
+        self.send_input(RdpInputEvent::TypeUnicodeString(text.clone()));
+        self.unicode_input
+            .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
+        window.focus(&self.canvas_focus);
+        self.toolbar_hint = format!("已直输 {} 个字符到远端光标", text.chars().count());
     }
 
     fn send_macro(&mut self, label: &str, actions: Vec<KeyAction>) {
@@ -1047,6 +1438,8 @@ impl Drop for RdpSessionWindowView {
 impl Render for RdpSessionWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh_gpu_frame(window);
+        self.check_dynamic_resize();
+
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
@@ -1058,7 +1451,6 @@ impl Render for RdpSessionWindowView {
             .unwrap_or_default();
         let bounds_ref = self.canvas_bounds.clone();
 
-        // Compact 36px session control bar dedicated to this remote desktop window
         let top_bar = h_flex()
             .w_full()
             .px_3()
@@ -1096,19 +1488,34 @@ impl Render for RdpSessionWindowView {
                             rgb(0x15803D),
                         ))
                     })
-                    .when_some(telem.server_fingerprint.clone(), |el, fp| {
-                        let short = if fp.len() > 22 {
-                            format!("{}…", &fp[..22])
-                        } else {
-                            fp
-                        };
-                        el.child(views::pill(short, rgb(0x0F766E)))
+                    .when_some(telem.active_share_name.clone(), |el, share| {
+                        el.child(views::pill(
+                            format!("共享: \\\\tsclient\\{share}"),
+                            rgb(0xB45309),
+                        ))
+                    })
+                    .when_some(telem.active_tunnel_bind.clone(), |el, bind| {
+                        el.child(views::pill(format!("SSH隧道:{bind}"), rgb(0x7C3AED)))
                     }),
             )
             .child(
                 h_flex()
                     .gap_1()
                     .items_center()
+                    .child(
+                        Button::new("win-rdp-resize")
+                            .xsmall()
+                            .ghost()
+                            .label(if self.dynamic_resize_enabled {
+                                "自适应分辨率:开"
+                            } else {
+                                "自适应分辨率:关"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dynamic_resize_enabled = !this.dynamic_resize_enabled;
+                                cx.notify();
+                            })),
+                    )
                     .child(
                         Button::new("win-rdp-mac")
                             .xsmall()
@@ -1120,6 +1527,7 @@ impl Render for RdpSessionWindowView {
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.keymap.mac_cmd_to_ctrl = !this.keymap.mac_cmd_to_ctrl;
+                                this.send_input(RdpInputEvent::UpdateKeymap(this.keymap));
                                 cx.notify();
                             })),
                     )
@@ -1134,6 +1542,19 @@ impl Render for RdpSessionWindowView {
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.clipboard_policy.enabled = !this.clipboard_policy.enabled;
+                                this.send_input(RdpInputEvent::UpdateClipboardEnabled(
+                                    this.clipboard_policy.enabled,
+                                ));
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("win-rdp-ime")
+                            .xsmall()
+                            .ghost()
+                            .label("中文直输")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.unicode_bar_open = !this.unicode_bar_open;
                                 cx.notify();
                             })),
                     )
@@ -1258,6 +1679,11 @@ impl Render for RdpSessionWindowView {
                     });
                 }
             }))
+            .on_modifiers_changed(cx.listener(|this, evt: &ModifiersChangedEvent, _, _| {
+                this.send_input(RdpInputEvent::SyncModifiers(Self::to_host_mods(
+                    &evt.modifiers,
+                )));
+            }))
             .on_key_down(cx.listener(|this, evt: &KeyDownEvent, _, _| {
                 this.handle_key(&evt.keystroke, true);
             }))
@@ -1314,6 +1740,30 @@ impl Render for RdpSessionWindowView {
             .size_full()
             .bg(rgb(0x020617))
             .child(top_bar)
+            .when(self.unicode_bar_open, |el| {
+                el.child(
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .bg(rgb(0x1E293B))
+                        .border_b_1()
+                        .border_color(border)
+                        .child(div().flex_1().child(Input::new(&self.unicode_input)))
+                        .child(
+                            Button::new("win-rdp-send-unicode")
+                                .xsmall()
+                                .primary()
+                                .label("发送至远端光标")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.send_unicode_bar_text(window, cx);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .when(is_prod, |el| {
                 el.child(
                     div()
@@ -1358,6 +1808,21 @@ pub fn render_rdp(app: &AtelierApp, cx: &mut Context<AtelierApp>) -> AnyElement 
         .as_ref()
         .map(|a| a.quality)
         .unwrap_or(RdpQualityPreset::Balanced);
+    let has_vault_secret = selected_asset
+        .as_ref()
+        .and_then(|a| a.auth_secret_id.as_ref())
+        .is_some();
+
+    let tunnel_label = match &rdp.selected_ssh_tunnel_id {
+        Some(id) => rdp
+            .ssh_store
+            .hosts
+            .iter()
+            .find(|h| &h.id == id)
+            .map(|h| format!("SSH 隧道: {}", h.name))
+            .unwrap_or_else(|| format!("SSH 隧道: {id}")),
+        None => "SSH 隧道: 直连".into(),
+    };
 
     // Left sidebar: saved RDP hosts + 4A import + RDPDR policy
     let mut host_list = v_flex().w_full().gap_2();
@@ -1372,6 +1837,7 @@ pub fn render_rdp(app: &AtelierApp, cx: &mut Context<AtelierApp>) -> AnyElement 
             EnvironmentLevel::Dev
         };
         let tunnel_badge = host.ssh_tunnel_host_id.is_some();
+        let vault_badge = host.auth_secret_id.is_some();
         host_list = host_list.child(
             v_flex()
                 .id(("rdp-host", idx))
@@ -1411,7 +1877,9 @@ pub fn render_rdp(app: &AtelierApp, cx: &mut Context<AtelierApp>) -> AnyElement 
                 .child(
                     h_flex()
                         .gap_1()
+                        .flex_wrap()
                         .child(views::pill(host.quality.label(), rgb(0x334155)))
+                        .when(vault_badge, |el| el.child(views::pill("Vault 记密", rgb(0x15803D))))
                         .when(tunnel_badge, |el| el.child(views::pill("SSH 隧道", rgb(0x7C3AED)))),
                 ),
         );
@@ -1471,7 +1939,7 @@ pub fn render_rdp(app: &AtelierApp, cx: &mut Context<AtelierApp>) -> AnyElement 
                         .w_full()
                         .items_center()
                         .justify_between()
-                        .child(div().text_xs().font_semibold().child("RDPDR 单目录共享"))
+                        .child(div().text_xs().font_semibold().child("RDPDR 单目录共享 (实时通道)"))
                         .child(views::pill(
                             if rdp.folder_policy.is_enabled() {
                                 "只读已授权"
@@ -1525,14 +1993,13 @@ pub fn render_rdp(app: &AtelierApp, cx: &mut Context<AtelierApp>) -> AnyElement 
             .label(*label)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.rdp.launch_res = opt;
-                this.rdp.feedback = format!("新建 RDP 独立窗口分辨率已设为 {}", opt.label());
+                this.rdp.feedback = format!("新建 RDP 独立窗口初始分辨率已设为 {}", opt.label());
                 cx.notify();
             }));
         btn = if active { btn.primary() } else { btn.ghost() };
         res_row = res_row.child(btn);
     }
 
-    // Launch configuration card
     let launch_card = v_flex()
         .w_full()
         .p_4()
@@ -1554,27 +2021,57 @@ pub fn render_rdp(app: &AtelierApp, cx: &mut Context<AtelierApp>) -> AnyElement 
                             div()
                                 .text_xs()
                                 .text_color(muted)
-                                .child("每个远程桌面都会以完全独立的原生系统窗口打开，互不干扰，支持多开、最大化与副屏拖放"),
+                                .child("全通道就绪：CLIPRDR 双向图文剪贴板 · MS-RDPEDISP 拖拽改分辨率 · 完整 Ctrl/Shift/Alt 与中文输入 · RDPDR 单目录共享 · Vault 记密 · SSH 隧道"),
                         ),
                 )
-                .child(views::pill("纯 Rust IronRDP · 独立窗口模式", rgb(0x1D4ED8))),
+                .child(views::pill("纯 Rust IronRDP · 全通道版", rgb(0x1D4ED8))),
         )
         .child(
             h_flex()
                 .w_full()
                 .gap_2()
                 .child(div().flex_1().child(Input::new(&rdp.host_input)))
-                .child(div().w(px(210.0)).child(Input::new(&rdp.user_input)))
-                .child(div().w(px(220.0)).child(Input::new(&rdp.pass_input))),
+                .child(div().w(px(180.0)).child(Input::new(&rdp.user_input)))
+                .child(div().w(px(210.0)).child(Input::new(&rdp.pass_input)))
+                .child(
+                    Button::new("rdp-save-vault")
+                        .small()
+                        .ghost()
+                        .label(if has_vault_secret {
+                            "更新 Vault 密码"
+                        } else {
+                            "存入 Vault 记密"
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let vault = this.vault.clone();
+                            this.rdp.save_password_to_vault(&vault, window, cx);
+                            this.sync_vault_state();
+                            cx.notify();
+                        })),
+                ),
         )
         .child(
             h_flex()
                 .w_full()
-                .gap_3()
+                .gap_2()
                 .items_center()
                 .flex_wrap()
-                .child(div().text_xs().text_color(muted).child("窗口分辨率:"))
+                .child(div().text_xs().text_color(muted).child("初始分辨率:"))
                 .child(res_row)
+                .child(
+                    Button::new("rdp-toggle-dynres")
+                        .xsmall()
+                        .ghost()
+                        .label(if rdp.dynamic_resize_enabled {
+                            "窗口自适应(DISP)：开"
+                        } else {
+                            "窗口自适应(DISP)：关"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.rdp.dynamic_resize_enabled = !this.rdp.dynamic_resize_enabled;
+                            cx.notify();
+                        })),
+                )
                 .child(
                     Button::new("rdp-cycle-quality")
                         .xsmall()
@@ -1600,6 +2097,16 @@ pub fn render_rdp(app: &AtelierApp, cx: &mut Context<AtelierApp>) -> AnyElement 
                         })),
                 )
                 .child(
+                    Button::new("rdp-cycle-tunnel")
+                        .xsmall()
+                        .ghost()
+                        .label(tunnel_label)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.rdp.cycle_ssh_tunnel();
+                            cx.notify();
+                        })),
+                )
+                .child(
                     Button::new("rdp-toggle-mac")
                         .xsmall()
                         .ghost()
@@ -1618,9 +2125,9 @@ pub fn render_rdp(app: &AtelierApp, cx: &mut Context<AtelierApp>) -> AnyElement 
                         .xsmall()
                         .ghost()
                         .label(if rdp.clipboard_policy.enabled {
-                            "剪贴板 CLIPRDR：开"
+                            "双向剪贴板：开"
                         } else {
-                            "剪贴板 CLIPRDR：关"
+                            "双向剪贴板：关"
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.rdp.clipboard_policy.enabled = !this.rdp.clipboard_policy.enabled;
@@ -1638,8 +2145,9 @@ pub fn render_rdp(app: &AtelierApp, cx: &mut Context<AtelierApp>) -> AnyElement 
                         .primary()
                         .label("在新窗口连接 (IronRDP)")
                         .on_click(cx.listener(|this, _, _, cx| {
+                            let vault = this.vault.clone();
                             let wake = this.wake_notify.clone();
-                            this.rdp.open_live_ironrdp_window(wake, cx);
+                            this.rdp.open_live_ironrdp_window(&vault, wake, cx);
                             cx.notify();
                         })),
                 )
@@ -1672,7 +2180,6 @@ pub fn render_rdp(app: &AtelierApp, cx: &mut Context<AtelierApp>) -> AnyElement 
                 ),
         );
 
-    // Active dedicated windows list
     let mut sessions_list = v_flex().w_full().gap_2();
     if rdp.active_sessions.is_empty() {
         sessions_list = sessions_list.child(
@@ -1691,7 +2198,7 @@ pub fn render_rdp(app: &AtelierApp, cx: &mut Context<AtelierApp>) -> AnyElement 
                     div()
                         .text_xs()
                         .text_color(muted)
-                        .child("点击上方「在新窗口连接 (IronRDP)」后会弹出独立的 Windows 远程桌面窗口，可同时连接多台主机"),
+                        .child("点击上方「在新窗口连接 (IronRDP)」弹出独立远程桌面窗口；连接后支持直接双向 Ctrl+C/V 文本/截图、拖大窗口自动调整分辨率与共享单目录"),
                 ),
         );
     } else {
