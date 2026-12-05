@@ -48,6 +48,8 @@ pub enum RdpInputEvent {
     },
     /// Synchronize standalone modifier state changes (`ModifiersChangedEvent`).
     SyncModifiers(HostKeyModifiers),
+    /// Release all currently pressed keys and mouse buttons (on window blur / Alt+Tab).
+    ReleaseAllKeys,
     /// Type an entire UTF-8 / Chinese string directly via RDP Unicode Fast-Path events.
     TypeUnicodeString(String),
     UnicodeChar {
@@ -108,6 +110,7 @@ pub mod scancodes {
     pub const SLASH: u8 = 0x35;
     pub const LALT: u8 = 0x38;
     pub const SPACE: u8 = 0x39;
+    pub const CAPSLOCK: u8 = 0x3A;
     pub const F1: u8 = 0x3B;
     pub const F2: u8 = 0x3C;
     pub const F3: u8 = 0x3D;
@@ -118,8 +121,11 @@ pub mod scancodes {
     pub const F8: u8 = 0x42;
     pub const F9: u8 = 0x43;
     pub const F10: u8 = 0x44;
+    pub const NUMLOCK: u8 = 0x45;
+    pub const SCROLLLOCK: u8 = 0x46;
     pub const F11: u8 = 0x57;
     pub const F12: u8 = 0x58;
+    pub const PRINTSCREEN_EXT: u8 = 0x37;
     pub const HOME_EXT: u8 = 0x47;
     pub const UP_EXT: u8 = 0x48;
     pub const PAGEUP_EXT: u8 = 0x49;
@@ -131,6 +137,7 @@ pub mod scancodes {
     pub const INSERT_EXT: u8 = 0x52;
     pub const DELETE_EXT: u8 = 0x53;
     pub const LWIN_EXT: u8 = 0x5B;
+    pub const CONTEXTMENU_EXT: u8 = 0x5D;
 
     pub const KEY_Q: u8 = 0x10;
     pub const KEY_W: u8 = 0x11;
@@ -266,6 +273,11 @@ pub fn logical_key_to_scancode(key: &str) -> Option<(u8, bool)> {
         "alt" | "option" => (scancodes::LALT, false),
         "shift" => (scancodes::LSHIFT, false),
         "win" | "super" | "meta" => (scancodes::LWIN_EXT, true),
+        "capslock" => (scancodes::CAPSLOCK, false),
+        "numlock" => (scancodes::NUMLOCK, false),
+        "scrolllock" => (scancodes::SCROLLLOCK, false),
+        "printscreen" | "print" => (scancodes::PRINTSCREEN_EXT, true),
+        "contextmenu" | "apps" => (scancodes::CONTEXTMENU_EXT, true),
         _ => return None,
     };
     Some(pair)

@@ -6,7 +6,7 @@ use atelier_vault::{SecretScope, SecretValue, VaultManager};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{ActiveTheme as _, Root, Sizable as _, StyledExt as _, h_flex, v_flex};
 use image::{Frame, RgbaImage};
 use mod_rdp::{
@@ -246,8 +246,11 @@ impl RdpWorkspaceState {
         window: &mut Window,
         cx: &mut Context<AtelierApp>,
     ) {
+        let Some(h) = self.store.hosts.iter().find(|h| h.id == host_id).cloned() else {
+            return;
+        };
         self.selected_host_id = Some(host_id.to_string());
-        if let Some(h) = self.selected_asset().cloned() {
+        {
             let hp = format!("{}:{}", h.hostname, h.port);
             let usr = h.display_user();
             self.host_input
@@ -312,6 +315,24 @@ impl RdpWorkspaceState {
             self.feedback = "请输入主机地址后再保存".into();
             return;
         }
+        // If an existing host already matches this hostname:port, update it in place instead of creating duplicates.
+        if let Some(existing) = self
+            .store
+            .hosts
+            .iter_mut()
+            .find(|h| h.hostname.eq_ignore_ascii_case(&asset.hostname) && h.port == asset.port)
+        {
+            existing.domain = asset.domain;
+            existing.username = asset.username;
+            existing.enable_clipboard = asset.enable_clipboard;
+            existing.ssh_tunnel_host_id = asset.ssh_tunnel_host_id;
+            let id = existing.id.clone();
+            let name = existing.name.clone();
+            let _ = self.store.save(&self.assets_path);
+            self.selected_host_id = Some(id);
+            self.feedback = format!("已更新 RDP 资产「{name}」至 {}", self.assets_path.display());
+            return;
+        }
         asset.id = format!("rdp_custom_{}", &uuid::Uuid::new_v4().to_string()[..8]);
         asset.name = format!("自定义 Windows ({}:{})", asset.hostname, asset.port);
         asset.group = "custom/windows".into();
@@ -320,7 +341,24 @@ impl RdpWorkspaceState {
         self.store.hosts.push(asset);
         let _ = self.store.save(&self.assets_path);
         self.selected_host_id = Some(id);
-        self.feedback = format!("已保存 RDP 资产至 {}", self.assets_path.display());
+        self.feedback = format!("已新增 RDP 资产至 {}", self.assets_path.display());
+    }
+
+    pub fn delete_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<AtelierApp>) {
+        let before = self.store.hosts.len();
+        self.store.hosts.retain(|h| h.id != host_id);
+        if self.store.hosts.len() == before {
+            return;
+        }
+        let _ = self.store.save(&self.assets_path);
+        if self.selected_host_id.as_deref() == Some(host_id) {
+            if let Some(first_id) = self.store.hosts.first().map(|h| h.id.clone()) {
+                self.select_host(&first_id, window, cx);
+            } else {
+                self.selected_host_id = None;
+            }
+        }
+        self.feedback = "已删除该 RDP 主机资产".into();
     }
 
     /// Save the password input securely into `atelier-vault` (`SecretScope::Rdp`, zero plaintext on disk).
@@ -335,12 +373,16 @@ impl RdpWorkspaceState {
             self.feedback = "请先在密码框输入要加密保存的 RDP 密码".into();
             return;
         }
+        let effective = self.build_effective_asset(cx);
         let Some(asset) = self.selected_asset().cloned() else {
             self.feedback = "请先选择或保存一台 RDP 主机".into();
             return;
         };
         let existing_id = asset.auth_secret_id.clone();
-        let label = format!("RDP: {} ({}:{})", asset.name, asset.hostname, asset.port);
+        let label = format!(
+            "RDP: {} ({}:{})",
+            asset.name, effective.hostname, effective.port
+        );
 
         let res = {
             let Ok(mut v) = vault.lock() else {
@@ -357,6 +399,10 @@ impl RdpWorkspaceState {
         match res {
             Ok(meta) => {
                 if let Some(a) = self.selected_asset_mut() {
+                    a.hostname = effective.hostname;
+                    a.port = effective.port;
+                    a.domain = effective.domain;
+                    a.username = effective.username;
                     a.auth_secret_id = Some(meta.id.clone());
                 }
                 let _ = self.store.save(&self.assets_path);
@@ -1196,6 +1242,7 @@ pub struct RdpSessionWindowView {
     current_render_image: Option<Arc<RenderImage>>,
     pending_drop_images: Vec<Arc<RenderImage>>,
     toolbar_hint: String,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl RdpSessionWindowView {
@@ -1222,7 +1269,27 @@ impl RdpSessionWindowView {
 
         let unicode_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("在此用本机输入法输入中文/长文本，点「发送至远端光标」直接上屏...")
+                .placeholder("在此用本机输入法输入中文/长文本，按回车或点右侧按钮直接上屏...")
+        });
+
+        let sub_enter = cx.subscribe_in(
+            &unicode_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.send_unicode_bar_text(window, cx);
+                    cx.notify();
+                }
+            },
+        );
+        // Release all held modifiers & mouse buttons when canvas blurs or OS window deactivates (fixes stuck Alt after Alt+Tab!)
+        let sub_blur = cx.on_blur(&canvas_focus, window, |this, _, _| {
+            this.send_input(RdpInputEvent::ReleaseAllKeys);
+        });
+        let sub_activate = cx.observe_window_activation(window, |this, window, _| {
+            if !window.is_window_active() {
+                this.send_input(RdpInputEvent::ReleaseAllKeys);
+            }
         });
 
         let wake_watch = window_wake.clone();
@@ -1265,6 +1332,7 @@ impl RdpSessionWindowView {
             pending_drop_images: Vec::new(),
             toolbar_hint: "点击桌面画面即可实时键鼠操控（支持双向 Ctrl+C/V、窗口拖拽改分辨率）"
                 .into(),
+            _subscriptions: vec![sub_enter, sub_blur, sub_activate],
         }
     }
 
@@ -1651,8 +1719,14 @@ impl Render for RdpSessionWindowView {
                             .xsmall()
                             .ghost()
                             .label("中文直输")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.unicode_bar_open = !this.unicode_bar_open;
+                                if this.unicode_bar_open {
+                                    this.unicode_input
+                                        .update(cx, |inp, cx| inp.focus(window, cx));
+                                } else {
+                                    window.focus(&this.canvas_focus);
+                                }
                                 cx.notify();
                             })),
                     )
@@ -1723,6 +1797,15 @@ impl Render for RdpSessionWindowView {
                     });
                 }),
             )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.send_input(RdpInputEvent::MouseButton {
+                        button: RdpMouseButton::Left,
+                        press: false,
+                    });
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, evt: &MouseDownEvent, window, _| {
@@ -1737,6 +1820,15 @@ impl Render for RdpSessionWindowView {
                 }),
             )
             .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|this, _, _, _| {
+                    this.send_input(RdpInputEvent::MouseButton {
+                        button: RdpMouseButton::Right,
+                        press: false,
+                    });
+                }),
+            )
+            .on_mouse_up_out(
                 MouseButton::Right,
                 cx.listener(|this, _, _, _| {
                     this.send_input(RdpInputEvent::MouseButton {
@@ -1767,26 +1859,45 @@ impl Render for RdpSessionWindowView {
                     });
                 }),
             )
+            .on_mouse_up_out(
+                MouseButton::Middle,
+                cx.listener(|this, _, _, _| {
+                    this.send_input(RdpInputEvent::MouseButton {
+                        button: RdpMouseButton::Middle,
+                        press: false,
+                    });
+                }),
+            )
             .on_scroll_wheel(cx.listener(|this, evt: &ScrollWheelEvent, _, _| {
                 let delta = evt.delta.pixel_delta(px(16.0));
                 let dy: f32 = delta.y.into();
+                let dx: f32 = delta.x.into();
                 if dy.abs() > 0.1 {
                     this.send_input(RdpInputEvent::MouseWheel {
                         vertical: true,
                         delta: if dy > 0.0 { 1 } else { -1 },
                     });
                 }
+                if dx.abs() > 0.1 {
+                    this.send_input(RdpInputEvent::MouseWheel {
+                        vertical: false,
+                        delta: if dx > 0.0 { 1 } else { -1 },
+                    });
+                }
             }))
-            .on_modifiers_changed(cx.listener(|this, evt: &ModifiersChangedEvent, _, _| {
+            .on_modifiers_changed(cx.listener(|this, evt: &ModifiersChangedEvent, _, cx| {
                 this.send_input(RdpInputEvent::SyncModifiers(Self::to_host_mods(
                     &evt.modifiers,
                 )));
+                cx.stop_propagation();
             }))
-            .on_key_down(cx.listener(|this, evt: &KeyDownEvent, _, _| {
+            .on_key_down(cx.listener(|this, evt: &KeyDownEvent, _, cx| {
                 this.handle_key(&evt.keystroke, true);
+                cx.stop_propagation();
             }))
-            .on_key_up(cx.listener(|this, evt: &KeyUpEvent, _, _| {
+            .on_key_up(cx.listener(|this, evt: &KeyUpEvent, _, cx| {
                 this.handle_key(&evt.keystroke, false);
+                cx.stop_propagation();
             }))
             .child(
                 canvas(
@@ -1927,6 +2038,7 @@ pub fn render_rdp(app: &AtelierApp, cx: &mut Context<AtelierApp>) -> AnyElement 
     for (idx, host) in rdp.store.hosts.iter().enumerate() {
         let is_sel = selected_id.as_deref() == Some(host.id.as_str());
         let hid = host.id.clone();
+        let hid_del = host.id.clone();
         let env_lvl = if host.is_prod() {
             EnvironmentLevel::Prod
         } else if host.env.eq_ignore_ascii_case("staging") {
@@ -1957,8 +2069,19 @@ pub fn render_rdp(app: &AtelierApp, cx: &mut Context<AtelierApp>) -> AnyElement 
                         .items_center()
                         .justify_between()
                         .gap_1()
-                        .child(div().text_xs().font_semibold().truncate().child(host.name.clone()))
-                        .child(views::pill(host.env.to_uppercase(), views::env_color(env_lvl))),
+                        .child(div().flex_1().text_xs().font_semibold().truncate().child(host.name.clone()))
+                        .child(views::pill(host.env.to_uppercase(), views::env_color(env_lvl)))
+                        .child(
+                            Button::new(("rdp-del-host", idx))
+                                .xsmall()
+                                .ghost()
+                                .label("×")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.rdp.delete_host(&hid_del, window, cx);
+                                    cx.notify();
+                                })),
+                        ),
                 )
                 .child(
                     div()
@@ -2000,7 +2123,13 @@ pub fn render_rdp(app: &AtelierApp, cx: &mut Context<AtelierApp>) -> AnyElement 
                 .child(div().text_sm().font_semibold().child("RDP 远程桌面资产"))
                 .child(views::pill(format!("{} 台", rdp.store.hosts.len()), rgb(0x0F766E))),
         )
-        .child(div().flex_1().overflow_hidden().child(host_list))
+        .child(
+            div()
+                .id("rdp-host-list-scroll")
+                .flex_1()
+                .overflow_y_scroll()
+                .child(host_list),
+        )
         .child(
             v_flex()
                 .w_full()
@@ -2051,6 +2180,19 @@ pub fn render_rdp(app: &AtelierApp, cx: &mut Context<AtelierApp>) -> AnyElement 
                             },
                         )),
                 )
+                .when_some(rdp.folder_policy.active_grant().cloned(), |el, grant| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0xF59E0B))
+                            .truncate()
+                            .child(format!(
+                                "已授权：{} → \\\\tsclient\\{}",
+                                grant.host_root.display(),
+                                grant.share_name
+                            )),
+                    )
+                })
                 .child(Input::new(&rdp.rdpdr_dir_input))
                 .child(
                     h_flex()
@@ -2246,6 +2388,7 @@ pub fn render_rdp(app: &AtelierApp, cx: &mut Context<AtelierApp>) -> AnyElement 
                             let vault = this.vault.clone();
                             let wake = this.wake_notify.clone();
                             this.rdp.open_live_ironrdp_window(&vault, wake, cx);
+                            this.sync_vault_state();
                             cx.notify();
                         })),
                 )
@@ -2391,7 +2534,13 @@ pub fn render_rdp(app: &AtelierApp, cx: &mut Context<AtelierApp>) -> AnyElement 
                     rgb(0x0F766E),
                 )),
         )
-        .child(div().flex_1().overflow_hidden().child(sessions_list));
+        .child(
+            div()
+                .id("rdp-sessions-scroll")
+                .flex_1()
+                .overflow_y_scroll()
+                .child(sessions_list),
+        );
 
     let main_pane = v_flex()
         .flex_1()

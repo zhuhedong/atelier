@@ -437,11 +437,12 @@ impl LiveIronRdpSession {
     }
 
     /// Poll local OS clipboard for user copy actions, flush CLIPRDR, and dispatch any deferred resize.
-    pub async fn poll_clipboard_and_flush(&mut self) -> Result<()> {
-        self.clipboard_bridge.poll_local_os_clipboard();
+    /// Returns `true` if a new local clipboard item was just announced to remote Windows.
+    pub async fn poll_clipboard_and_flush(&mut self) -> Result<bool> {
+        let announced = self.clipboard_bridge.poll_local_os_clipboard();
         self.flush_cliprdr_commands().await?;
         let _ = self.flush_pending_resize().await?;
-        Ok(())
+        Ok(announced)
     }
 
     /// Drain pending CLIPRDR backend commands (`InitiateCopy`, `InitiatePaste`, `SubmitFormatData`).
@@ -880,6 +881,10 @@ impl LiveIronRdpSession {
                 self.keymap = km;
                 return Ok(None);
             }
+            RdpInputEvent::ReleaseAllKeys => {
+                let fp_events: Vec<_> = self.input_db.release_all().into_iter().collect();
+                return self.send_fastpath_events_chunked(&fp_events, publisher).await;
+            }
             RdpInputEvent::SyncModifiers(mods) => {
                 let mut ops = Vec::new();
                 self.push_modifier_sync(mods, false, &mut ops);
@@ -916,8 +921,13 @@ impl LiveIronRdpSession {
                     );
 
                 // If pasting with Ctrl+V / Cmd+V, poll local clipboard immediately first so remote sees latest data!
-                if press && key_lower == "v" && (modifiers.ctrl || is_ergonomic_cmd) {
-                    let _ = self.poll_clipboard_and_flush().await;
+                if press
+                    && key_lower == "v"
+                    && (modifiers.ctrl || is_ergonomic_cmd)
+                    && self.poll_clipboard_and_flush().await.unwrap_or(false)
+                {
+                    // Give remote `rdpclip.exe` a brief moment to register the new FormatList before Ctrl+V lands!
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                 }
 
                 // Non-ASCII / Chinese IME character without Ctrl/Alt/Cmd -> send via RDP Unicode event!
@@ -987,24 +997,38 @@ impl LiveIronRdpSession {
         };
 
         let fp_events: Vec<_> = self.input_db.apply(ops).into_iter().collect();
+        self.send_fastpath_events_chunked(&fp_events, publisher).await
+    }
+
+    /// Encode & transmit Fast-Path input events in chunks of at most 15 events per PDU.
+    /// Per `[MS-RDPBCGR] 2.2.8.1.2`, the 4-bit `numEvents` field holds at most 15 events —
+    /// chunking ensures long Chinese/Unicode strings (`TypeUnicodeString`) never fail to encode!
+    async fn send_fastpath_events_chunked(
+        &mut self,
+        fp_events: &[ironrdp::pdu::input::fast_path::FastPathInputEvent],
+        publisher: &mut RdpFramebufferPublisher,
+    ) -> Result<Option<atelier_protocol::FrameReadySignal>> {
         if fp_events.is_empty() {
             return Ok(None);
         }
-        let outputs = self
-            .active_stage
-            .process_fastpath_input(&mut self.image, &fp_events)
-            .context("encode Fast-Path input event")?;
-        for out in outputs {
-            match out {
-                ActiveStageOutput::ResponseFrame(bytes) => {
-                    if !bytes.is_empty() {
-                        self.framed.write_all(&bytes).await?;
+        const MAX_FASTPATH_EVENTS_PER_PDU: usize = 15;
+        for chunk in fp_events.chunks(MAX_FASTPATH_EVENTS_PER_PDU) {
+            let outputs = self
+                .active_stage
+                .process_fastpath_input(&mut self.image, chunk)
+                .context("encode Fast-Path input event")?;
+            for out in outputs {
+                match out {
+                    ActiveStageOutput::ResponseFrame(bytes) => {
+                        if !bytes.is_empty() {
+                            self.framed.write_all(&bytes).await?;
+                        }
                     }
+                    ActiveStageOutput::GraphicsUpdate(region) => {
+                        self.blit_region_to_publisher(region, publisher)?;
+                    }
+                    _ => {}
                 }
-                ActiveStageOutput::GraphicsUpdate(region) => {
-                    self.blit_region_to_publisher(region, publisher)?;
-                }
-                _ => {}
             }
         }
         Ok(publisher.flush())

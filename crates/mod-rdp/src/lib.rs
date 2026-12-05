@@ -604,4 +604,46 @@ mod tests {
             IoShareDataDisposition::ForwardToFinalization
         );
     }
+
+    #[test]
+    fn long_chinese_fastpath_chunking_and_extended_scancodes_work() {
+        use ironrdp::input::{Database, Operation};
+        use ironrdp::pdu::input::fast_path::FastPathInput;
+
+        // 30 Chinese chars -> 60 Fast-Path events; must chunk into <=15 events/PDU to encode cleanly!
+        let text = "你好世界！这是一段超过十五个事件上限的中文长文本测试，确保直输永不失败。";
+        let mut ops = Vec::new();
+        for ch in text.chars() {
+            ops.push(Operation::UnicodeKeyPressed(ch));
+            ops.push(Operation::UnicodeKeyReleased(ch));
+        }
+        let mut db = Database::new();
+        let fp_events: Vec<_> = db.apply(ops).into_iter().collect();
+        assert!(fp_events.len() > 60);
+        for chunk in fp_events.chunks(15) {
+            let encoded = ironrdp::core::encode_vec(&FastPathInput(chunk.to_vec()))
+                .expect("every <=15-event FastPathInput chunk must encode cleanly");
+            assert!(!encoded.is_empty());
+        }
+
+        // Verify newly added system/lock keys map cleanly
+        assert_eq!(logical_key_to_scancode("capslock"), Some((scancodes::CAPSLOCK, false)));
+        assert_eq!(logical_key_to_scancode("numlock"), Some((scancodes::NUMLOCK, false)));
+        assert_eq!(
+            logical_key_to_scancode("printscreen"),
+            Some((scancodes::PRINTSCREEN_EXT, true))
+        );
+        assert_eq!(
+            logical_key_to_scancode("contextmenu"),
+            Some((scancodes::CONTEXTMENU_EXT, true))
+        );
+
+        // Verify ReleaseAllKeys cleanly releases held modifiers
+        let _ = db.apply([Operation::KeyPressed(ironrdp::input::Scancode::from_u8(
+            false,
+            scancodes::LALT,
+        ))]);
+        let released = db.release_all();
+        assert_eq!(released.len(), 1);
+    }
 }

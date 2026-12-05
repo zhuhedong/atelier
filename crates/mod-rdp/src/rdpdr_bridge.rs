@@ -6,18 +6,19 @@ use ironrdp::rdpdr::pdu::RdpdrPdu;
 use ironrdp::rdpdr::pdu::efs::{
     Boolean, Characteristics, ClientDriveQueryDirectoryResponse,
     ClientDriveQueryInformationResponse, ClientDriveQueryVolumeInformationResponse,
-    ClientDriveSetInformationResponse, CreateDisposition, DeviceCloseRequest, DeviceCloseResponse,
-    DeviceControlRequest, DeviceControlResponse, DeviceCreateRequest, DeviceCreateResponse,
-    DeviceIoRequest, DeviceIoResponse, DeviceReadRequest, DeviceReadResponse, DeviceWriteRequest,
-    DeviceWriteResponse, FileAttributeTagInformation, FileAttributes, FileBasicInformation,
-    FileBothDirectoryInformation, FileDirectoryInformation, FileFsAttributeInformation,
-    FileFsDeviceInformation, FileFsFullSizeInformation, FileFsSizeInformation,
-    FileFsVolumeInformation, FileFullDirectoryInformation, FileInformationClass,
-    FileInformationClassLevel, FileNamesInformation, FileStandardInformation,
-    FileSystemAttributes, FileSystemInformationClass, FileSystemInformationClassLevel, Information,
-    NtStatus, ServerDeviceAnnounceResponse, ServerDriveIoRequest, ServerDriveLockControlRequest,
-    ServerDriveNotifyChangeDirectoryRequest, ServerDriveQueryDirectoryRequest,
-    ServerDriveQueryInformationRequest, ServerDriveQueryVolumeInformationRequest,
+    ClientDriveSetInformationResponse, CreateDisposition, CreateOptions, DeviceCloseRequest,
+    DeviceCloseResponse, DeviceControlRequest, DeviceControlResponse, DeviceCreateRequest,
+    DeviceCreateResponse, DeviceIoRequest, DeviceIoResponse, DeviceReadRequest, DeviceReadResponse,
+    DeviceWriteRequest, DeviceWriteResponse, FileAttributeTagInformation, FileAttributes,
+    FileBasicInformation, FileBothDirectoryInformation, FileDirectoryInformation,
+    FileFsAttributeInformation, FileFsDeviceInformation, FileFsFullSizeInformation,
+    FileFsSizeInformation, FileFsVolumeInformation, FileFullDirectoryInformation,
+    FileInformationClass, FileInformationClassLevel, FileNamesInformation,
+    FileStandardInformation, FileSystemAttributes, FileSystemInformationClass,
+    FileSystemInformationClassLevel, Information, NtStatus, ServerDeviceAnnounceResponse,
+    ServerDriveIoRequest, ServerDriveLockControlRequest, ServerDriveNotifyChangeDirectoryRequest,
+    ServerDriveQueryDirectoryRequest, ServerDriveQueryInformationRequest,
+    ServerDriveQueryVolumeInformationRequest,
 };
 use ironrdp::rdpdr::pdu::esc::{ScardCall, ScardIoCtlCode};
 use ironrdp::svc::{ChannelFlags, SvcMessage};
@@ -73,7 +74,9 @@ impl AtelierRdpdrBackend {
                 | CreateDisposition::FILE_OVERWRITE_IF
                 | CreateDisposition::FILE_SUPERSEDE
         );
-        let rel = req.path.trim_start_matches(['\\', '/']);
+        // Strip NUL terminators from Windows UTF-16LE RDPDR paths so `\` / `\0` open root cleanly!
+        let cleaned = req.path.trim_matches('\0');
+        let rel = cleaned.trim_start_matches(['\\', '/']);
         let resolved = match self.policy.resolve_access(rel, wants_write) {
             Ok(p) => p,
             Err(_) => {
@@ -88,9 +91,19 @@ impl AtelierRdpdrBackend {
             }
         };
 
+        let wants_dir = req
+            .create_options
+            .contains(CreateOptions::FILE_DIRECTORY_FILE);
+        let mut info_flag = Information::FILE_OPENED;
+
         if !resolved.exists() {
             if wants_write {
-                if File::create(&resolved).is_err() {
+                let created = if wants_dir {
+                    std::fs::create_dir_all(&resolved).map(|_| ())
+                } else {
+                    File::create(&resolved).map(|_| ())
+                };
+                if created.is_err() {
                     return Self::svc_msg(RdpdrPdu::DeviceCreateResponse(DeviceCreateResponse {
                         device_io_reply: DeviceIoResponse::new(
                             req.device_io_request,
@@ -100,6 +113,7 @@ impl AtelierRdpdrBackend {
                         information: Information::empty(),
                     }));
                 }
+                info_flag = Information::FILE_SUPERSEDED;
             } else {
                 return Self::svc_msg(RdpdrPdu::DeviceCreateResponse(DeviceCreateResponse {
                     device_io_reply: DeviceIoResponse::new(
@@ -110,6 +124,26 @@ impl AtelierRdpdrBackend {
                     information: Information::empty(),
                 }));
             }
+        } else if wants_write
+            && !resolved.is_dir()
+            && matches!(
+                req.create_disposition,
+                CreateDisposition::FILE_OVERWRITE
+                    | CreateDisposition::FILE_OVERWRITE_IF
+                    | CreateDisposition::FILE_SUPERSEDE
+            )
+        {
+            if File::create(&resolved).is_err() {
+                return Self::svc_msg(RdpdrPdu::DeviceCreateResponse(DeviceCreateResponse {
+                    device_io_reply: DeviceIoResponse::new(
+                        req.device_io_request,
+                        NtStatus::ACCESS_DENIED,
+                    ),
+                    file_id: 0,
+                    information: Information::empty(),
+                }));
+            }
+            info_flag = Information::FILE_OVERWRITTEN;
         }
 
         let is_dir = resolved.is_dir();
@@ -128,7 +162,7 @@ impl AtelierRdpdrBackend {
         Self::svc_msg(RdpdrPdu::DeviceCreateResponse(DeviceCreateResponse {
             device_io_reply: DeviceIoResponse::new(req.device_io_request, NtStatus::SUCCESS),
             file_id,
-            information: Information::FILE_OPENED,
+            information: info_flag,
         }))
     }
 
@@ -326,9 +360,10 @@ impl AtelierRdpdrBackend {
             ));
         };
 
-        if req.initial_query > 0 || h.dir_entries.is_none() {
-            let pattern = req
-                .path
+        let is_initial = req.initial_query > 0 || h.dir_entries.is_none();
+        if is_initial {
+            let cleaned = req.path.trim_matches('\0');
+            let pattern = cleaned
                 .rsplit(['\\', '/'])
                 .next()
                 .unwrap_or("*")
@@ -348,12 +383,16 @@ impl AtelierRdpdrBackend {
 
         let entries = h.dir_entries.as_ref().expect("initialized");
         if h.dir_cursor >= entries.len() {
+            // Per MS-RDPEFS / Windows Explorer: initial query with 0 matches returns NO_SUCH_FILE,
+            // subsequent queries after exhausting results return NO_MORE_FILES.
+            let status = if is_initial && entries.is_empty() {
+                NtStatus::NO_SUCH_FILE
+            } else {
+                NtStatus::NO_MORE_FILES
+            };
             return Self::svc_msg(RdpdrPdu::ClientDriveQueryDirectoryResponse(
                 ClientDriveQueryDirectoryResponse {
-                    device_io_reply: DeviceIoResponse::new(
-                        req.device_io_request,
-                        NtStatus::NO_MORE_FILES,
-                    ),
+                    device_io_reply: DeviceIoResponse::new(req.device_io_request, status),
                     buffer: None,
                 },
             ));

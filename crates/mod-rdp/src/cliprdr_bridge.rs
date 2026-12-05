@@ -28,6 +28,26 @@ struct ClipboardSharedState {
     last_local_image: Option<(usize, usize, Vec<u8>)>, // (w, h, rgba)
     last_local_hash: Option<[u8; 32]>,
     last_remote_written_hash: Option<[u8; 32]>,
+    last_os_seq: Option<u32>,
+}
+
+/// Windows `CF_DIBV5` format ID (17), commonly used by Snipping Tool / Edge / Office screenshots.
+const CF_DIBV5: ClipboardFormatId = ClipboardFormatId(17);
+
+/// Fast OS clipboard change sequence counter on Windows (O(1), zero allocations).
+#[cfg(target_os = "windows")]
+fn os_clipboard_sequence() -> Option<u32> {
+    unsafe extern "system" {
+        fn GetClipboardSequenceNumber() -> u32;
+    }
+    // SAFETY: Win32 `GetClipboardSequenceNumber` is a thread-safe kernel read with no pointer args.
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    if seq != 0 { Some(seq) } else { None }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn os_clipboard_sequence() -> Option<u32> {
+    None
 }
 
 /// Thread-safe handle shared between `AtelierCliprdrBackend` and the session's local clipboard poller.
@@ -58,23 +78,31 @@ impl ClipboardBridgeHandle {
     }
 
     /// Poll the local OS clipboard (via `arboard`) for changes and announce new formats to remote Windows.
-    /// Safe to call periodically (e.g., every 350ms); uses SHA-256 hashing to guarantee zero echo loops.
-    pub fn poll_local_os_clipboard(&self) {
-        let (enabled, allow_text, allow_images, ready) = match self.state.lock() {
+    /// Returns `true` if a brand-new local clipboard item was just announced to remote Windows.
+    /// On Windows uses `GetClipboardSequenceNumber()` so idle polling costs 0 CPU / 0 allocations even with 4K screenshots!
+    pub fn poll_local_os_clipboard(&self) -> bool {
+        let cur_seq = os_clipboard_sequence();
+        let (enabled, allow_text, allow_images, ready, unchanged) = match self.state.lock() {
             Ok(s) => (
                 s.policy.enabled,
                 s.policy.allow_text,
                 s.policy.allow_images,
                 s.channel_ready,
+                cur_seq.is_some() && s.last_os_seq == cur_seq,
             ),
-            Err(_) => return,
+            Err(_) => return false,
         };
-        if !enabled || !ready {
-            return;
+        if !enabled || !ready || unchanged {
+            return false;
+        }
+        if let Some(seq) = cur_seq
+            && let Ok(mut s) = self.state.lock()
+        {
+            s.last_os_seq = Some(seq);
         }
 
         let Ok(mut cb) = arboard::Clipboard::new() else {
-            return;
+            return false;
         };
 
         // 1. Check UTF-8 text first
@@ -101,8 +129,9 @@ impl ClipboardBridgeHandle {
                     ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT),
                     ClipboardFormat::new(ClipboardFormatId::CF_TEXT),
                 ]));
+                return true;
             }
-            return;
+            return false;
         }
 
         // 2. Fallback to RGBA image (screenshots copied on Host -> pasted into Remote!)
@@ -130,8 +159,10 @@ impl ClipboardBridgeHandle {
                 let _ = self.cmd_tx.send(CliprdrCommand::InitiateCopy(vec![
                     ClipboardFormat::new(ClipboardFormatId::CF_DIB),
                 ]));
+                return true;
             }
         }
+        false
     }
 
     fn announce_initial_formats(&self) {
@@ -227,6 +258,10 @@ impl CliprdrBackend for AtelierCliprdrBackend {
                 .any(|f| f.id == ClipboardFormatId::CF_DIB)
         {
             Some(ClipboardFormatId::CF_DIB)
+        } else if allow_images
+            && available_formats.iter().any(|f| f.id == CF_DIBV5)
+        {
+            Some(CF_DIBV5)
         } else {
             None
         };
@@ -325,6 +360,11 @@ impl CliprdrBackend for AtelierCliprdrBackend {
                 if let Ok(mut cb) = arboard::Clipboard::new() {
                     let _ = cb.set_text(text);
                 }
+                if let Some(seq) = os_clipboard_sequence()
+                    && let Ok(mut s) = self.bridge.state.lock()
+                {
+                    s.last_os_seq = Some(seq);
+                }
             }
             ClipboardFormatId::CF_TEXT => {
                 if policy
@@ -343,8 +383,13 @@ impl CliprdrBackend for AtelierCliprdrBackend {
                 if let Ok(mut cb) = arboard::Clipboard::new() {
                     let _ = cb.set_text(text);
                 }
+                if let Some(seq) = os_clipboard_sequence()
+                    && let Ok(mut s) = self.bridge.state.lock()
+                {
+                    s.last_os_seq = Some(seq);
+                }
             }
-            ClipboardFormatId::CF_DIB => {
+            ClipboardFormatId::CF_DIB | CF_DIBV5 => {
                 if policy
                     .validate_transfer(ClipboardPayloadKind::PngImage, data.len())
                     .is_err()
@@ -363,6 +408,11 @@ impl CliprdrBackend for AtelierCliprdrBackend {
                             height: h,
                             bytes: Cow::Owned(rgba),
                         });
+                    }
+                    if let Some(seq) = os_clipboard_sequence()
+                        && let Ok(mut s) = self.bridge.state.lock()
+                    {
+                        s.last_os_seq = Some(seq);
                     }
                 }
             }
