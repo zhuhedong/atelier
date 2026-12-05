@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 use zeroize::Zeroizing;
 
 #[derive(Debug, Clone)]
@@ -71,6 +71,7 @@ pub struct RdpWorkspaceState {
 
     // Active background session control (either IronRDP live or SHM preview)
     pub stop_flag: Option<Arc<AtomicBool>>,
+    pub stop_tx: Option<watch::Sender<bool>>,
     pub input_tx: Option<mpsc::UnboundedSender<RdpInputEvent>>,
     pub telemetry: Arc<Mutex<RdpFrameTelemetry>>,
 
@@ -78,13 +79,13 @@ pub struct RdpWorkspaceState {
     pub canvas_focus: FocusHandle,
     pub canvas_bounds: Arc<Mutex<Bounds<Pixels>>>,
 
-    // GPUI VRAM-safe RenderImage cache (always calls `window.drop_image` on replace!)
+    // GPUI VRAM-safe RenderImage cache (always calls `window.drop_image` on replace/disconnect!)
     cached_frame_seq: u64,
     cached_shm_path: Option<PathBuf>,
     shm_reader: Option<ShmFrameBuffer>,
     scratch_rgba: Vec<u8>,
     pub current_render_image: Option<Arc<RenderImage>>,
-    pending_drop_image: Option<Arc<RenderImage>>,
+    pending_drop_images: Vec<Arc<RenderImage>>,
 
     pub feedback: String,
 }
@@ -144,6 +145,7 @@ impl RdpWorkspaceState {
             portal_import_input,
             rdpdr_dir_input,
             stop_flag: None,
+            stop_tx: None,
             input_tx: None,
             telemetry: Arc::new(Mutex::new(RdpFrameTelemetry::default())),
             canvas_focus: cx.focus_handle(),
@@ -153,7 +155,7 @@ impl RdpWorkspaceState {
             shm_reader: None,
             scratch_rgba: Vec::new(),
             current_render_image: None,
-            pending_drop_image: None,
+            pending_drop_images: Vec::new(),
             feedback: "就绪：可输入真实 Windows IP/账号密码用纯 Rust IronRDP 直连，或点击「SHM 预览帧流」/「本机 mstsc」测试".into(),
         }
     }
@@ -174,16 +176,28 @@ impl RdpWorkspaceState {
         window: &mut Window,
         cx: &mut Context<AtelierApp>,
     ) {
+        let switched = self.selected_host_id.as_deref() != Some(host_id);
+        if switched {
+            // Stop any running/stale session & clear previous host's canvas image immediately!
+            self.stop_active_session();
+        }
         self.selected_host_id = Some(host_id.to_string());
         if let Some(h) = self.selected_asset().cloned() {
             let hp = format!("{}:{}", h.hostname, h.port);
             let usr = h.display_user();
             self.host_input
-                .update(cx, |inp, cx| inp.set_value(hp, window, cx));
+                .update(cx, |inp, cx| inp.set_value(hp.clone(), window, cx));
             self.user_input
-                .update(cx, |inp, cx| inp.set_value(usr, window, cx));
+                .update(cx, |inp, cx| inp.set_value(usr.clone(), window, cx));
             self.clipboard_policy.enabled = h.enable_clipboard;
-            self.feedback = format!("已选中 RDP 主机：{} ({}:{})", h.name, h.hostname, h.port);
+            if let Ok(mut t) = self.telemetry.lock() {
+                t.mode_label = "未连接".into();
+                t.status_text = format!(
+                    "已切换到 {} ({hp} · 账号 {usr})，输入密码后点「IronRDP 直连」或「SHM 预览帧流」",
+                    h.name
+                );
+            }
+            self.feedback = format!("已切换 RDP 主机：{} ({hp})", h.name);
         }
     }
 
@@ -191,10 +205,28 @@ impl RdpWorkspaceState {
         if let Some(flag) = self.stop_flag.take() {
             flag.store(true, Ordering::Relaxed);
         }
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(true);
+        }
         self.input_tx = None;
+
+        // Immediately release current GPU frame (queued for `window.drop_image`) & close SHM reader
+        if let Some(old_img) = self.current_render_image.take() {
+            self.pending_drop_images.push(old_img);
+        }
+        self.shm_reader = None;
+        self.cached_shm_path = None;
+        self.cached_frame_seq = 0;
+
         if let Ok(mut t) = self.telemetry.lock() {
             t.mode_label = "已断开".into();
-            t.status_text = "会话已停止，SHM 缓冲与连接已清理".into();
+            t.seq = 0;
+            t.width = 0;
+            t.height = 0;
+            t.dirty_rect_count = 0;
+            t.server_fingerprint = None;
+            t.shm_path = None;
+            t.status_text = "会话已断开，画布与 Shared Memory 缓冲已清空".into();
         }
     }
 
@@ -321,6 +353,9 @@ impl RdpWorkspaceState {
                     return;
                 };
 
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
                 if let Ok(mut t) = telemetry.lock() {
                     t.mode_label = format!("SHM 零拷贝预览 ({fps} FPS)");
                     t.shm_path = Some(shm_path.clone());
@@ -335,6 +370,7 @@ impl RdpWorkspaceState {
                 while !stop.load(Ordering::Relaxed) {
                     pub_fb.render_status_canvas(is_prod, tick);
                     if let Some(sig) = pub_fb.flush()
+                        && !stop.load(Ordering::Relaxed)
                         && let Ok(mut t) = telemetry.lock()
                     {
                         t.seq = sig.frame_seq;
@@ -368,8 +404,10 @@ impl RdpWorkspaceState {
             .temp_dir
             .join(format!("rdp_live_{}.shm", uuid::Uuid::new_v4()));
         let stop = Arc::new(AtomicBool::new(false));
+        let (stop_tx, mut stop_rx) = watch::channel(false);
         let (input_tx, mut input_rx) = mpsc::unbounded_channel::<RdpInputEvent>();
         self.stop_flag = Some(stop.clone());
+        self.stop_tx = Some(stop_tx);
         self.input_tx = Some(input_tx);
         self.cached_frame_seq = 0;
         self.cached_shm_path = None;
@@ -406,12 +444,17 @@ impl RdpWorkspaceState {
                     return;
                 };
                 rt.block_on(async move {
-                    match tokio::time::timeout(
-                        Duration::from_secs(12),
-                        LiveIronRdpSession::connect(&asset, &target, password, req_w, req_h),
-                    )
-                    .await
-                    {
+                    let connect_fut = tokio::select! {
+                        _ = stop_rx.changed() => return,
+                        res = tokio::time::timeout(
+                            Duration::from_secs(12),
+                            LiveIronRdpSession::connect(&asset, &target, password, req_w, req_h),
+                        ) => res,
+                    };
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match connect_fut {
                         Ok(Ok(mut session)) => {
                             let w = session.desktop_width as u32;
                             let h = session.desktop_height as u32;
@@ -427,6 +470,9 @@ impl RdpWorkspaceState {
                                 return;
                             };
 
+                            if stop.load(Ordering::Relaxed) {
+                                return;
+                            }
                             if let Ok(mut t) = telemetry.lock() {
                                 t.mode_label = "IronRDP 已连接".into();
                                 t.shm_path = Some(shm_path.clone());
@@ -444,10 +490,16 @@ impl RdpWorkspaceState {
                             let mut cur_h = h;
                             while !stop.load(Ordering::Relaxed) {
                                 tokio::select! {
+                                    biased;
+                                    _ = stop_rx.changed() => {
+                                        break;
+                                    }
                                     Some(evt) = input_rx.recv() => {
                                         match session.send_input_event(evt, &mut publisher).await {
                                             Ok(Some(sig)) => {
-                                                if let Ok(mut t) = telemetry.lock() {
+                                                if !stop.load(Ordering::Relaxed)
+                                                    && let Ok(mut t) = telemetry.lock()
+                                                {
                                                     t.seq = sig.frame_seq;
                                                     t.dirty_rect_count = sig.dirty_rects.len();
                                                 }
@@ -455,7 +507,9 @@ impl RdpWorkspaceState {
                                             }
                                             Ok(None) => {}
                                             Err(err) => {
-                                                if let Ok(mut t) = telemetry.lock() {
+                                                if !stop.load(Ordering::Relaxed)
+                                                    && let Ok(mut t) = telemetry.lock()
+                                                {
                                                     t.status_text = format!("键鼠发送异常：{err}");
                                                 }
                                                 wake.notify_waiters();
@@ -465,7 +519,9 @@ impl RdpWorkspaceState {
                                     res = session.step_and_publish(&mut publisher) => {
                                         match res {
                                             Ok(Some(sig)) => {
-                                                if let Ok(mut t) = telemetry.lock() {
+                                                if !stop.load(Ordering::Relaxed)
+                                                    && let Ok(mut t) = telemetry.lock()
+                                                {
                                                     t.seq = sig.frame_seq;
                                                     t.width = sig.width;
                                                     t.height = sig.height;
@@ -488,7 +544,9 @@ impl RdpWorkspaceState {
                                                         publisher = new_pub;
                                                         cur_w = sw;
                                                         cur_h = sh;
-                                                        if let Ok(mut t) = telemetry.lock() {
+                                                        if !stop.load(Ordering::Relaxed)
+                                                            && let Ok(mut t) = telemetry.lock()
+                                                        {
                                                             t.shm_path = Some(new_shm);
                                                             t.width = sw;
                                                             t.height = sh;
@@ -498,8 +556,11 @@ impl RdpWorkspaceState {
                                                 }
                                             }
                                             Err(err) => {
-                                                if let Ok(mut t) = telemetry.lock() {
+                                                if !stop.load(Ordering::Relaxed)
+                                                    && let Ok(mut t) = telemetry.lock()
+                                                {
                                                     t.mode_label = "连接中断".into();
+                                                    t.shm_path = None;
                                                     t.status_text = format!("IronRDP 会话结束：{err}");
                                                 }
                                                 wake.notify_waiters();
@@ -511,8 +572,11 @@ impl RdpWorkspaceState {
                             }
                         }
                         Ok(Err(err)) => {
-                            if let Ok(mut t) = telemetry.lock() {
+                            if !stop.load(Ordering::Relaxed)
+                                && let Ok(mut t) = telemetry.lock()
+                            {
                                 t.mode_label = "IronRDP 连接失败".into();
+                                t.shm_path = None;
                                 t.status_text = format!(
                                     "连接 {}:{} 失败：{err:#}（可检查网络/NLA 或点「本机 mstsc 兜底」）",
                                     target.tcp_host, target.tcp_port
@@ -521,8 +585,11 @@ impl RdpWorkspaceState {
                             wake.notify_waiters();
                         }
                         Err(_) => {
-                            if let Ok(mut t) = telemetry.lock() {
+                            if !stop.load(Ordering::Relaxed)
+                                && let Ok(mut t) = telemetry.lock()
+                            {
                                 t.mode_label = "连接超时".into();
+                                t.shm_path = None;
                                 t.status_text = format!(
                                     "连接 {}:{} 超时（12s）。确认目标 3389 可达，或点「SHM 预览帧流」测试本地渲染管线",
                                     target.tcp_host, target.tcp_port
@@ -687,9 +754,9 @@ impl RdpWorkspaceState {
         }
     }
 
-    /// Pull latest SHM frame into GPUI `RenderImage` and explicitly call `window.drop_image` on old frame!
+    /// Pull latest SHM frame into GPUI `RenderImage` and explicitly call `window.drop_image` on old frames!
     pub fn refresh_gpu_frame(&mut self, window: &mut Window) {
-        if let Some(old) = self.pending_drop_image.take() {
+        for old in self.pending_drop_images.drain(..) {
             let _ = window.drop_image(old);
         }
         let shm_path = self
@@ -698,6 +765,12 @@ impl RdpWorkspaceState {
             .ok()
             .and_then(|t| t.shm_path.clone());
         let Some(path) = shm_path else {
+            self.shm_reader = None;
+            self.cached_shm_path = None;
+            self.cached_frame_seq = 0;
+            if let Some(old) = self.current_render_image.take() {
+                let _ = window.drop_image(old);
+            }
             return;
         };
 
@@ -714,7 +787,9 @@ impl RdpWorkspaceState {
         {
             let (w, h) = reader.dimensions();
             if let Some(img) = rgba_to_gpui_render_image(w, h, &self.scratch_rgba) {
-                self.pending_drop_image = self.current_render_image.replace(img);
+                if let Some(old) = self.current_render_image.replace(img) {
+                    self.pending_drop_images.push(old);
+                }
                 self.cached_frame_seq = new_seq;
             }
         }
@@ -1261,7 +1336,14 @@ pub fn render_rdp(app: &AtelierApp, cx: &mut Context<AtelierApp>) -> AnyElement 
                 .border_color(border)
                 .items_center()
                 .justify_between()
-                .child(div().text_xs().text_color(muted).truncate().child(rdp.feedback.clone()))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .text_color(muted)
+                        .truncate()
+                        .child(format!("{} · {}", telem.status_text, rdp.feedback)),
+                )
                 .when_some(telem.server_fingerprint.clone(), |el, fp| {
                     el.child(views::pill(fp, rgb(0x0F766E)))
                 }),
