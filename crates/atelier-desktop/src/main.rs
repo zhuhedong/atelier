@@ -16,6 +16,7 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 
 fn main() {
+    mod_rdp::ensure_rustls_crypto_provider();
     let paths = AppPaths::resolve();
     let _ = paths.ensure_dirs();
     let config = HostConfig::load_or_default(&paths.config_path);

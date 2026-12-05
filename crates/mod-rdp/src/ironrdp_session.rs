@@ -18,8 +18,18 @@ use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{ActiveStage, ActiveStageOutput};
 use ironrdp_tokio::{FramedWrite as _, TokioFramed};
 use sha2::{Digest, Sha256};
+use std::sync::Once;
 use tokio::net::TcpStream;
 use zeroize::Zeroizing;
+
+/// Ensure `rustls` has a process-level `CryptoProvider` (`ring`) installed.
+/// Required when workspace crates unify both `ring` and `aws-lc-rs` features on `rustls 0.23`.
+pub fn ensure_rustls_crypto_provider() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
 
 /// Compute OpenSSH-style `SHA256:...` fingerprint of an X.509 DER server certificate for TOFU.
 pub fn cert_der_fingerprint_sha256(cert_der: &[u8]) -> String {
@@ -203,6 +213,7 @@ impl LiveIronRdpSession {
         desktop_width: u16,
         desktop_height: u16,
     ) -> Result<Self> {
+        ensure_rustls_crypto_provider();
         let tcp_addr = format!("{}:{}", target.tcp_host, target.tcp_port);
         let tcp = TcpStream::connect(&tcp_addr)
             .await

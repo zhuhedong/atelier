@@ -29,8 +29,8 @@ pub use framebuffer::{
 };
 pub use ironrdp_session::{
     LiveIronRdpSession, RdpDialTarget, build_ironrdp_config, cert_der_fingerprint_sha256,
-    encode_key_actions_fastpath, key_actions_to_ironrdp_ops, preview_fastpath_event_count,
-    quality_to_performance_flags, verify_tofu_fingerprint,
+    encode_key_actions_fastpath, ensure_rustls_crypto_provider, key_actions_to_ironrdp_ops,
+    preview_fastpath_event_count, quality_to_performance_flags, verify_tofu_fingerprint,
 };
 pub use keymap::{
     HostKeyModifiers, KeyAction, RdpInputEvent, RdpKeymapConfig, RdpMouseButton,
@@ -356,6 +356,8 @@ mod tests {
         );
 
         // 4. IronRDP Config + TOFU fingerprint check + Native fallback .rdp
+        ensure_rustls_crypto_provider();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
         let store = RdpAssetStore::starter_assets();
         let prod_asset = &store.hosts[0];
         let cfg = build_ironrdp_config(

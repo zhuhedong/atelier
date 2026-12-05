@@ -31,4 +31,5 @@ hex.workspace = true
 ironrdp = { version = "0.13", features = ["connector", "session", "graphics", "input", "cliprdr", "displaycontrol", "dvc", "svc", "rdpdr"] }
 ironrdp-tokio = { version = "0.7", features = ["reqwest-rustls-ring"] }
 ironrdp-tls = { version = "0.3", features = ["rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 picky = "=7.0.0-rc.17"

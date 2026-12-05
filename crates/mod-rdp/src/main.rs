@@ -3,6 +3,7 @@ use atelier_ipc::{ENV_IPC_ENDPOINT, ENV_SESSION_TOKEN, LocalIpcClient};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    mod_rdp::ensure_rustls_crypto_provider();
     let Ok(endpoint) = std::env::var(ENV_IPC_ENDPOINT) else {
         let starter = mod_rdp::RdpAssetStore::starter_assets();
         println!(
