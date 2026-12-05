@@ -324,7 +324,7 @@ mod tests {
         );
         assert_eq!(
             sql,
-            "INSERT INTO `t` (`id`, `name`, `blob`, `email`) VALUES\n(1, 'a,\"b\"|c\nd', X'dead', 'x@y.io');\nINSERT INTO `t` (`id`, `name`, `blob`, `email`) VALUES\n(2, NULL, NULL, '{\"k\":1}');\n"
+            "INSERT INTO `t` (`id`, `name`, `blob`, `email`) VALUES\n(1, _utf8mb4 X'612c2262227c630a64', X'dead', 'x@y.io');\nINSERT INTO `t` (`id`, `name`, `blob`, `email`) VALUES\n(2, NULL, NULL, '{\"k\":1}');\n"
         );
         let one = export(
             ExportFormat::SqlInsert {
@@ -335,7 +335,7 @@ mod tests {
             None,
         );
         assert_eq!(one.matches("INSERT").count(), 1);
-        assert!(one.contains("'\\xdead'::bytea"));
+        assert!(one.contains("decode('dead', 'hex')"));
     }
 
     #[test]

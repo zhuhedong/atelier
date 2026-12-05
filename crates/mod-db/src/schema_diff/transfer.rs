@@ -2,7 +2,7 @@
 //! table (converted DDL, without FKs), and write dialect-literal multi-row INSERT batches
 //! bounded by statement size.
 
-use super::ddl::{create_table_sql, pk_columns};
+use super::ddl::{create_table_sql, pk_columns, validate_table_ddl};
 use super::types::convert_schema;
 use crate::dialect::Dialect;
 use crate::driver_hub::{DriverHub, Page, RequestOptions};
@@ -336,13 +336,14 @@ pub async fn run_transfer(
             first = false;
             if job.create_target {
                 let mut schema = match &source_schema {
-                    Some(s) => convert_schema(s, sd, td),
+                    Some(s) => convert_schema(s, sd, td)?,
                     None => convert_schema(
                         &schema_from_columns(&job.target_table, &page.columns),
                         sd,
                         td,
-                    ),
+                    )?,
                 };
+                validate_table_ddl(&schema, td).map_err(DbError::Invalid)?;
                 schema.name = job.target_table.clone();
                 schema.foreign_keys.clear();
                 if !source_schema
@@ -581,11 +582,11 @@ pub(crate) mod tests {
         assert!(inserts.len() > 3);
         assert!(inserts.iter().all(|s| s.len() <= 200));
         assert!(
-            inserts[0].contains("(0, '\\x00ff'::bytea, 0.50)"),
+            inserts[0].contains("(0, decode('00ff', 'hex'), 0.50)"),
             "{}",
             inserts[0]
         );
-        let tuples: usize = inserts.iter().map(|s| s.matches("::bytea").count()).sum();
+        let tuples: usize = inserts.iter().map(|s| s.matches("decode(").count()).sum();
         assert_eq!(tuples, 25);
     }
 
@@ -689,5 +690,23 @@ pub(crate) mod tests {
             (true, true)
         );
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn create_target_refuses_unconvertible_columns_before_writing() {
+        let (hub, writes) = transfer_hub(3);
+        let mut job = TransferJob::new(
+            config("s", "drv-sqlite", "dev"),
+            "items",
+            config("t", "drv-postgres", "dev"),
+            "copy",
+        );
+        job.create_target = true;
+        job.source_sql = Some("SELECT * FROM items".into());
+        let err = run_transfer(&hub, &job, &AtomicBool::new(false), |_| {})
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no Postgres equivalent"), "{err}");
+        assert!(writes.lock().unwrap().is_empty());
     }
 }

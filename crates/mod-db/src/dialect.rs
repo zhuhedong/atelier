@@ -72,23 +72,40 @@ impl Dialect {
         }
     }
 
-    /// String literal safe for execution. PG (`standard_conforming_strings=on`) and SQLite only
-    /// double `'`; MySQL doubles `'` and escapes `\` and NUL (safe with or without
-    /// `NO_BACKSLASH_ESCAPES`: quotes are doubled either way); ClickHouse escapes `\` and `'`.
+    /// String literal that keeps its value whatever the session settings are:
+    /// - SQLite: `'…'` with `'` doubled;
+    /// - PG: `'…'` with `'` doubled, or `E'…'` with `\` escaped when the text contains a
+    ///   backslash (independent of `standard_conforming_strings`);
+    /// - MySQL: `'…'` with `'` doubled, or `_utf8mb4 X'…'` when the text contains a backslash,
+    ///   NUL or another control character (independent of `NO_BACKSLASH_ESCAPES`);
+    /// - ClickHouse (always backslash-escaping): `\` and `'` escaped, NUL as `\0`.
     pub fn string_literal(self, s: &str) -> String {
-        let mut out = String::with_capacity(s.len() + 2);
-        out.push('\'');
-        for c in s.chars() {
-            match (self, c) {
-                (_, '\'') if self != Self::ClickHouse => out.push_str("''"),
-                (Self::ClickHouse, '\'') => out.push_str("\\'"),
-                (Self::MySql | Self::ClickHouse, '\\') => out.push_str("\\\\"),
-                (Self::MySql | Self::ClickHouse, '\0') => out.push_str("\\0"),
-                _ => out.push(c),
+        let doubled = || format!("'{}'", s.replace('\'', "''"));
+        match self {
+            Self::Sqlite => doubled(),
+            Self::Postgres if s.contains('\\') => {
+                format!("E'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
+            }
+            Self::Postgres => doubled(),
+            Self::MySql if s.chars().any(|c| c == '\\' || c.is_control()) => {
+                format!("_utf8mb4 X'{}'", hex_lower(s.as_bytes()))
+            }
+            Self::MySql => doubled(),
+            Self::ClickHouse => {
+                let mut out = String::with_capacity(s.len() + 2);
+                out.push('\'');
+                for c in s.chars() {
+                    match c {
+                        '\'' => out.push_str("\\'"),
+                        '\\' => out.push_str("\\\\"),
+                        '\0' => out.push_str("\\0"),
+                        c => out.push(c),
+                    }
+                }
+                out.push('\'');
+                out
             }
         }
-        out.push('\'');
-        out
     }
 
     /// Executable literal for `v`.
@@ -118,7 +135,7 @@ impl Dialect {
             DbValue::Bytes(b) => {
                 let hex = hex_lower(b);
                 match self {
-                    Self::Postgres => format!("'\\x{hex}'::bytea"),
+                    Self::Postgres => format!("decode('{hex}', 'hex')"),
                     Self::MySql | Self::Sqlite => format!("X'{hex}'"),
                     Self::ClickHouse => format!("unhex('{hex}')"),
                 }
@@ -223,19 +240,31 @@ mod tests {
     }
 
     #[test]
-    fn string_literals_escape_backslashes_for_mysql_and_clickhouse() {
+    fn string_literals_do_not_depend_on_session_escaping() {
         let s = r"it's a \' trap";
-        assert_eq!(Postgres.string_literal(s), r"'it''s a \'' trap'");
+        assert_eq!(Postgres.string_literal(s), r"E'it''s a \\'' trap'");
         assert_eq!(Sqlite.string_literal(s), r"'it''s a \'' trap'");
-        assert_eq!(MySql.string_literal(s), r"'it''s a \\'' trap'");
+        assert_eq!(
+            MySql.string_literal(s),
+            format!("_utf8mb4 X'{}'", hex_lower(s.as_bytes()))
+        );
+        assert_eq!(MySql.string_literal("a\0b"), "_utf8mb4 X'610062'");
+        assert_eq!(
+            MySql.string_literal("line\nnext"),
+            "_utf8mb4 X'6c696e650a6e657874'"
+        );
         assert_eq!(ClickHouse.string_literal(s), r"'it\'s a \\\' trap'");
-        assert_eq!(MySql.string_literal("a\0b"), r"'a\0b'");
+        assert_eq!(ClickHouse.string_literal("a\0b"), r"'a\0b'");
+        for d in [Postgres, MySql, Sqlite] {
+            assert_eq!(d.string_literal("it's é"), "'it''s é'", "{d:?}");
+        }
+        assert_eq!(Postgres.string_literal(r"C:\x"), r"E'C:\\x'");
     }
 
     #[test]
     fn bytes_and_bool_literals_per_dialect() {
         let b = DbValue::Bytes(vec![0x00, 0xab, 0x10]);
-        assert_eq!(Postgres.literal(&b), r"'\x00ab10'::bytea");
+        assert_eq!(Postgres.literal(&b), "decode('00ab10', 'hex')");
         assert_eq!(MySql.literal(&b), "X'00ab10'");
         assert_eq!(Sqlite.literal(&b), "X'00ab10'");
         assert_eq!(ClickHouse.literal(&b), "unhex('00ab10')");

@@ -763,6 +763,12 @@ impl DbWorkbench {
         confirmed: bool,
     ) -> Result<ScriptRun, DbError> {
         let entry = self.entry(conn_id)?;
+        if !plan.errors.is_empty() {
+            return Err(DbError::Invalid(format!(
+                "the sync plan has errors and is not applied: {}",
+                plan.errors.join("; ")
+            )));
+        }
         let res = if engine_of(&entry.config)? == Engine::Sql(Dialect::Sqlite)
             && is_sqlite_rebuild_plan(plan)
         {
@@ -1548,6 +1554,7 @@ pub(crate) mod tests {
             warnings: vec![],
             destructive: true,
             rebuilt_tables: vec!["t".into()],
+            errors: vec![],
         }
     }
 
@@ -1614,6 +1621,20 @@ pub(crate) mod tests {
         assert_eq!(tail(&s), restore);
         assert!(!s.contains(&"DROP TABLE \"t\"".to_string()));
         assert!(!s.contains(&"COMMIT".to_string()));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn plans_with_errors_are_not_applied() {
+        let (wb, rec, dir) = workbench();
+        let plan = SyncPlan {
+            statements: vec!["CREATE TABLE x (a INT)".into()],
+            errors: vec!["column `x`.`a`: bad".into()],
+            ..SyncPlan::default()
+        };
+        let err = wb.apply_sync_plan("dev", &plan, true).await.unwrap_err();
+        assert!(err.to_string().contains("not applied"), "{err}");
+        assert!(executed(&rec).is_empty());
         std::fs::remove_dir_all(dir).ok();
     }
 }

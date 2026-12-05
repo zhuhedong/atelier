@@ -2,8 +2,10 @@
 //! and convert whole table schemas across engines.
 
 use crate::dialect::Dialect;
-use atelier_db_proto::{ColumnDef, TableSchema};
+use crate::error::DbError;
+use atelier_db_proto::{ColumnDef, DbValue, TableSchema};
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "args", rename_all = "snake_case")]
@@ -324,42 +326,182 @@ pub fn column_nullable(d: Dialect, c: &ColumnDef) -> bool {
     c.nullable || (d == Dialect::ClickHouse && strip_clickhouse_wrappers(&c.data_type).1)
 }
 
-fn portable_default(expr: &str) -> Option<String> {
-    let e = expr.trim();
-    let upper = e.to_ascii_uppercase();
-    let numeric = e.parse::<f64>().is_ok();
-    let quoted = e.len() >= 2
-        && e.starts_with('\'')
-        && e.ends_with('\'')
-        && !e[1..e.len() - 1].contains('\\');
-    (numeric
-        || quoted
-        || matches!(
-            upper.as_str(),
-            "NULL" | "TRUE" | "FALSE" | "CURRENT_TIMESTAMP"
-        ))
-    .then(|| e.to_string())
+static NUMBER_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$").expect("number regex")
+});
+static PG_CAST_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i)::\s*[a-z_][a-z0-9_ ]*(\(\s*\d+(\s*,\s*\d+)?\s*\))?(\[\])?\s*$")
+        .expect("cast regex")
+});
+static NOW_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)^(current_timestamp|localtimestamp|now|now64)(\(\s*\d*\s*\))?$|^datetime\('now'\)$",
+    )
+    .expect("now regex")
+});
+
+/// The first unknown (engine-specific) type inside `t`.
+fn unknown_type(t: &LogicalType) -> Option<&str> {
+    match t {
+        LogicalType::Other(s) => Some(s),
+        LogicalType::Array(inner) => unknown_type(inner),
+        _ => None,
+    }
 }
 
-/// Re-types every column for `to`; drops engine-specific defaults, engine and (for ClickHouse)
-/// foreign keys. Same dialect returns a clone.
-pub fn convert_schema(t: &TableSchema, from: Dialect, to: Dialect) -> TableSchema {
+/// `'…'` literal value: `''` doubling everywhere, plus the usual backslash escapes for MySQL /
+/// ClickHouse. `None` for anything else (prefixes, concatenation, unknown escapes).
+fn parse_quoted(e: &str, from: Dialect) -> Option<String> {
+    let inner = e.strip_prefix('\'')?.strip_suffix('\'')?;
+    let backslash = matches!(from, Dialect::MySql | Dialect::ClickHouse);
+    let mut out = String::with_capacity(inner.len());
+    let mut it = inner.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\'' if it.peek() == Some(&'\'') => {
+                it.next();
+                out.push('\'');
+            }
+            '\'' => return None,
+            '\\' if backslash => out.push(match it.next()? {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                '0' => '\0',
+                c @ ('\\' | '\'' | '"') => c,
+                _ => return None,
+            }),
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+fn unwrap_parens(e: &str) -> &str {
+    let mut e = e.trim();
+    while e.starts_with('(') && e.ends_with(')') {
+        let mut depth = 0i32;
+        let closes_last = e.char_indices().all(|(i, c)| {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            depth > 0 || i == e.len() - 1
+        });
+        if !closes_last {
+            break;
+        }
+        e = e[1..e.len() - 1].trim();
+    }
+    e
+}
+
+/// Converts a column default for another engine. Only understood defaults are carried over
+/// (NULL, numbers, booleans, string literals, the current timestamp); a PG sequence default
+/// (`nextval(…)`) is dropped because transfers and syncs write explicit key values. Anything
+/// else is an error instead of being copied verbatim into the target DDL.
+fn convert_default(
+    expr: &str,
+    from: Dialect,
+    to: Dialect,
+    lt: &LogicalType,
+) -> Result<Option<String>, String> {
+    let mut e = unwrap_parens(expr).to_string();
+    if e.is_empty() {
+        return Ok(None);
+    }
+    if from == Dialect::Postgres {
+        while PG_CAST_RE.is_match(&e) {
+            e = unwrap_parens(&PG_CAST_RE.replace(&e, "")).to_string();
+        }
+    }
+    let upper = e.to_ascii_uppercase();
+    let boolean = |b: bool| to.literal(&DbValue::Bool(b));
+    if upper == "NULL" {
+        return Ok(Some("NULL".into()));
+    }
+    if from == Dialect::Postgres && upper.starts_with("NEXTVAL(") {
+        return Ok(None);
+    }
+    if NOW_RE.is_match(&e) {
+        return match lt {
+            LogicalType::Timestamp { .. } => Ok(Some(
+                match to {
+                    Dialect::Postgres | Dialect::Sqlite => "CURRENT_TIMESTAMP",
+                    Dialect::MySql => "CURRENT_TIMESTAMP(6)",
+                    Dialect::ClickHouse => "now64(6)",
+                }
+                .into(),
+            )),
+            _ => Err(format!("default `{expr}` needs a timestamp column")),
+        };
+    }
+    if matches!(upper.as_str(), "TRUE" | "FALSE") {
+        return Ok(Some(boolean(upper == "TRUE")));
+    }
+    let quoted = parse_quoted(&e, from);
+    let number = if NUMBER_RE.is_match(&e) {
+        Some(e.clone())
+    } else {
+        quoted
+            .as_deref()
+            .filter(|q| lt.is_numeric() && NUMBER_RE.is_match(q))
+            .map(String::from)
+    };
+    if let Some(n) = number {
+        return Ok(Some(match lt {
+            LogicalType::Bool if matches!(n.as_str(), "0" | "1") => boolean(n == "1"),
+            _ => n,
+        }));
+    }
+    let text_like = matches!(
+        lt,
+        LogicalType::Char(_)
+            | LogicalType::Varchar(_)
+            | LogicalType::Text
+            | LogicalType::Uuid
+            | LogicalType::Json
+            | LogicalType::Date
+            | LogicalType::Time
+            | LogicalType::Timestamp { .. }
+    );
+    if let Some(v) = quoted.filter(|_| text_like) {
+        return Ok(Some(to.string_literal(&v)));
+    }
+    if from == Dialect::MySql && text_like && !e.contains('(') {
+        return Ok(Some(to.string_literal(&e)));
+    }
+    Err(format!("default `{expr}` cannot be converted to {to:?}"))
+}
+
+/// Re-types every column for `to`, converts defaults and drops engine and (for ClickHouse)
+/// foreign keys. Same dialect returns a clone. Engine-specific types and defaults that have
+/// no equivalent are an error rather than being copied into the target DDL.
+pub fn convert_schema(t: &TableSchema, from: Dialect, to: Dialect) -> Result<TableSchema, DbError> {
     if from == to {
-        return t.clone();
+        return Ok(t.clone());
     }
     let mut out = t.clone();
     out.engine = None;
     for c in &mut out.columns {
+        let fail = |m: String| DbError::Invalid(format!("column `{}`.`{}`: {m}", t.name, c.name));
         let nullable = column_nullable(from, c);
         let lt = parse_type(from, &c.data_type);
+        if let Some(raw) = unknown_type(&lt) {
+            return Err(fail(format!("type `{raw}` has no {to:?} equivalent")));
+        }
         c.data_type = render_type(to, &lt, nullable && !c.primary_key);
         c.nullable = nullable && !c.primary_key;
-        c.default_expr = c.default_expr.as_deref().and_then(portable_default);
+        c.default_expr = match c.default_expr.as_deref() {
+            None => None,
+            Some(e) => convert_default(e, from, to, &lt).map_err(fail)?,
+        };
     }
     if to == Dialect::ClickHouse {
         out.foreign_keys.clear();
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -545,17 +687,131 @@ mod tests {
                 ref_column: "id".into(),
             }],
         };
-        let my = convert_schema(&t, Dialect::Postgres, Dialect::MySql);
+        let my = convert_schema(&t, Dialect::Postgres, Dialect::MySql).unwrap();
         assert_eq!(my.columns[0].data_type, "bigint");
         assert_eq!(my.columns[0].default_expr, None);
         assert_eq!(my.columns[1].data_type, "decimal(10,2)");
         assert_eq!(my.columns[1].default_expr.as_deref(), Some("0"));
         assert_eq!(my.columns[2].data_type, "json");
         assert_eq!(my.engine, None);
-        let ch = convert_schema(&t, Dialect::Postgres, Dialect::ClickHouse);
+        let ch = convert_schema(&t, Dialect::Postgres, Dialect::ClickHouse).unwrap();
         assert_eq!(ch.columns[1].data_type, "Nullable(Decimal(10,2))");
         assert_eq!(ch.columns[0].data_type, "Int64");
         assert!(ch.foreign_keys.is_empty());
-        assert_eq!(convert_schema(&t, Dialect::Postgres, Dialect::Postgres), t);
+        assert_eq!(
+            convert_schema(&t, Dialect::Postgres, Dialect::Postgres).unwrap(),
+            t
+        );
+    }
+
+    #[test]
+    fn cross_engine_conversion_rejects_unknown_types_and_defaults() {
+        use Dialect::*;
+        let column = |ty: &str, def: Option<&str>| ColumnDef {
+            name: "c".into(),
+            data_type: ty.into(),
+            nullable: true,
+            primary_key: false,
+            default_expr: def.map(Into::into),
+            comment: None,
+        };
+        let table = |c: ColumnDef| TableSchema {
+            database: "public".into(),
+            name: "t".into(),
+            engine: None,
+            row_estimate: None,
+            comment: None,
+            columns: vec![c],
+            indexes: vec![],
+            foreign_keys: vec![],
+        };
+        let conv = |from, ty: &str, def: Option<&str>, to| {
+            convert_schema(&table(column(ty, def)), from, to).map(|t| t.columns[0].clone())
+        };
+        for (from, ty, def, to) in [
+            (MySql, "enum('a','b')", None, Postgres),
+            (Postgres, "tsvector", None, MySql),
+            (Sqlite, "", None, Postgres),
+            (Postgres, "geometry[]", None, ClickHouse),
+            (Postgres, "text", Some("'a' || 'b'"), MySql),
+            (Postgres, "text", Some("lower('X')"), Sqlite),
+            (Postgres, "text", Some("'x'); DROP TABLE u; --"), MySql),
+            (Postgres, "integer", Some("1; DROP TABLE u"), MySql),
+            (Postgres, "integer", Some("'Infinity'::integer"), MySql),
+            (MySql, "int", Some("(rand())"), Postgres),
+            (
+                ClickHouse,
+                "String",
+                Some("MATERIALIZED lower(x)"),
+                Postgres,
+            ),
+            (Postgres, "date", Some("now()"), MySql),
+        ] {
+            assert!(
+                conv(from, ty, def, to).is_err(),
+                "{from:?} {ty} {def:?} -> {to:?}"
+            );
+        }
+        let ok =
+            |from, ty: &str, def: &str, to| conv(from, ty, Some(def), to).unwrap().default_expr;
+        assert_eq!(
+            ok(
+                Postgres,
+                "character varying(20)",
+                "'it''s'::character varying",
+                MySql
+            )
+            .as_deref(),
+            Some("'it''s'")
+        );
+        assert_eq!(
+            ok(Postgres, "text", r"'C:\dir'::text", MySql).as_deref(),
+            Some(r"_utf8mb4 X'433a5c646972'")
+        );
+        assert_eq!(
+            ok(Postgres, "integer", "'-1'::integer", Sqlite).as_deref(),
+            Some("-1")
+        );
+        assert_eq!(
+            ok(Postgres, "numeric(10,2)", "(0)::numeric", MySql).as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            ok(Postgres, "integer", "nextval('s'::regclass)", MySql),
+            None
+        );
+        assert_eq!(
+            ok(Postgres, "boolean", "true", Sqlite).as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            ok(MySql, "tinyint(1)", "1", Postgres).as_deref(),
+            Some("TRUE")
+        );
+        assert_eq!(
+            ok(MySql, "varchar(10)", "pending", Postgres).as_deref(),
+            Some("'pending'")
+        );
+        assert_eq!(
+            ok(MySql, "varchar(10)", r"it's", ClickHouse).as_deref(),
+            Some(r"'it\'s'")
+        );
+        assert_eq!(
+            ok(MySql, "datetime", "CURRENT_TIMESTAMP", Postgres).as_deref(),
+            Some("CURRENT_TIMESTAMP")
+        );
+        assert_eq!(
+            ok(Postgres, "timestamp without time zone", "now()", MySql).as_deref(),
+            Some("CURRENT_TIMESTAMP(6)")
+        );
+        assert_eq!(
+            ok(Sqlite, "DATETIME", "CURRENT_TIMESTAMP", ClickHouse).as_deref(),
+            Some("now64(6)")
+        );
+        assert_eq!(
+            ok(ClickHouse, "String", "''", Postgres).as_deref(),
+            Some("''")
+        );
+        assert_eq!(ok(Sqlite, "TEXT", "NULL", MySql).as_deref(), Some("NULL"));
     }
 }

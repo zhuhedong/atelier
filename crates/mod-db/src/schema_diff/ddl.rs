@@ -3,6 +3,7 @@
 
 use super::types::parse_type;
 use crate::dialect::Dialect;
+use crate::safety::splitter::{Tok, tokens};
 use atelier_db_proto::{ColumnDef, IndexDef, TableSchema};
 use serde::{Deserialize, Serialize};
 
@@ -74,6 +75,52 @@ fn ident_list(d: Dialect, cols: &[String]) -> String {
         .map(|c| d.quote_ident(c))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Column types and default expressions come from introspection and are rendered verbatim;
+/// they must lex as one self-contained fragment: no `;`, no comments or executable comments,
+/// nothing unclosed and balanced parentheses.
+pub fn check_fragment(s: &str, d: Dialect) -> Result<(), String> {
+    let bad = |why: &str| Err(format!("`{s}` is not a plain DDL fragment ({why})"));
+    let (toks, unclosed) = tokens(s, d);
+    if unclosed {
+        return bad("unclosed quote or comment");
+    }
+    let (mut prev, mut depth) = (0usize, 0i32);
+    for t in &toks {
+        if !s[prev..t.start].trim().is_empty() {
+            return bad("comment");
+        }
+        match t.kind {
+            Tok::Punct(b';') => return bad("statement separator"),
+            Tok::ExecMarker => return bad("executable comment"),
+            Tok::Punct(b'(') => depth += 1,
+            Tok::Punct(b')') => depth -= 1,
+            _ => {}
+        }
+        if depth < 0 {
+            return bad("unbalanced parentheses");
+        }
+        prev = t.end;
+    }
+    if !s[prev..].trim().is_empty() {
+        return bad("comment");
+    }
+    if depth != 0 {
+        return bad("unbalanced parentheses");
+    }
+    Ok(())
+}
+
+/// [`check_fragment`] for every column type and default of `t`.
+pub fn validate_table_ddl(t: &TableSchema, d: Dialect) -> Result<(), String> {
+    for c in &t.columns {
+        for frag in std::iter::once(c.data_type.as_str()).chain(c.default_expr.as_deref()) {
+            check_fragment(frag, d)
+                .map_err(|e| format!("column `{}`.`{}`: {e}", t.name, c.name))?;
+        }
+    }
+    Ok(())
 }
 
 /// `"col" type [NOT NULL] [DEFAULT x] [COMMENT '..']`.
@@ -384,5 +431,38 @@ pub(crate) mod tests {
             "ALTER TABLE `order_items` DROP FOREIGN KEY `fk_items_order`"
         );
         assert!(add_fk_sql("x", g, Dialect::Sqlite).is_none());
+    }
+
+    #[test]
+    fn ddl_fragments_must_be_self_contained() {
+        for (frag, d) in [
+            ("INTEGER", Dialect::Sqlite),
+            ("numeric(10,2)", Dialect::Postgres),
+            ("character varying(255)", Dialect::Postgres),
+            ("integer[]", Dialect::Postgres),
+            ("enum('a','b;c')", Dialect::MySql),
+            ("DateTime64(3, 'Asia/Shanghai')", Dialect::ClickHouse),
+            ("nextval('s'::regclass)", Dialect::Postgres),
+            ("'it''s'", Dialect::Sqlite),
+            ("", Dialect::Sqlite),
+        ] {
+            assert!(check_fragment(frag, d).is_ok(), "{frag}");
+        }
+        for (frag, d) in [
+            ("INT); DROP TABLE users; --", Dialect::Sqlite),
+            ("text -- trailing", Dialect::Postgres),
+            ("int /* c */", Dialect::MySql),
+            ("int /*!50000 , x int */", Dialect::MySql),
+            ("varchar(10", Dialect::MySql),
+            ("int)", Dialect::Postgres),
+            ("'open", Dialect::Postgres),
+            ("0; DELETE FROM t", Dialect::Postgres),
+        ] {
+            assert!(check_fragment(frag, d).is_err(), "{frag}");
+        }
+        let mut t = table("t", vec![col("a", "INTEGER", true, false)]);
+        assert!(validate_table_ddl(&t, Dialect::Sqlite).is_ok());
+        t.columns[0].default_expr = Some("1); DROP TABLE x; --".into());
+        assert!(validate_table_ddl(&t, Dialect::Sqlite).is_err());
     }
 }

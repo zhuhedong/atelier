@@ -10,7 +10,7 @@ use crate::dialect::Dialect;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Tok {
+pub enum Tok {
     Word,
     QuotedIdent,
     Str,
@@ -22,7 +22,7 @@ pub(crate) enum Tok {
 
 /// `depth` is the parenthesis depth outside the token (a top-level `(` / `)` pair has depth 0).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Token {
+pub struct Token {
     pub kind: Tok,
     pub start: usize,
     pub end: usize,

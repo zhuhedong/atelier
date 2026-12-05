@@ -3,7 +3,7 @@
 
 use super::ddl::{
     FkGroup, add_fk_sql, bare_name, column_sql, create_index_sql, create_table_sql, drop_fk_sql,
-    drop_index_sql, drop_table_sql, group_foreign_keys, pk_columns,
+    drop_index_sql, drop_table_sql, group_foreign_keys, pk_columns, validate_table_ddl,
 };
 use super::types::{column_nullable, convert_schema, parse_type};
 use crate::dialect::Dialect;
@@ -107,11 +107,14 @@ impl TableDiff {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaDiff {
     pub tables: Vec<TableDiff>,
+    /// Source tables that could not be converted to the target engine (skipped above).
+    #[serde(default)]
+    pub errors: Vec<String>,
 }
 
 impl SchemaDiff {
     pub fn is_empty(&self) -> bool {
-        self.tables.is_empty()
+        self.tables.is_empty() && self.errors.is_empty()
     }
 }
 
@@ -273,11 +276,18 @@ pub fn diff_schemas(source: &[TableSchema], target: &[TableSchema], o: &DiffOpti
     };
     let convert = |t: &TableSchema| match (o.source_dialect, o.target_dialect) {
         (Some(f), Some(to)) => convert_schema(t, f, to),
-        _ => t.clone(),
+        _ => Ok(t.clone()),
     };
     let mut tables = Vec::new();
+    let mut errors = Vec::new();
     for s in source.iter().filter(|t| wanted(&t.name)) {
-        let s = convert(s);
+        let s = match convert(s) {
+            Ok(s) => s,
+            Err(e) => {
+                errors.push(e.to_string());
+                continue;
+            }
+        };
         match target.iter().find(|t| cmp.key(&t.name) == cmp.key(&s.name)) {
             None => tables.push(TableDiff::Create(s)),
             Some(t) => {
@@ -295,7 +305,7 @@ pub fn diff_schemas(source: &[TableSchema], target: &[TableSchema], o: &DiffOpti
             }
         }
     }
-    SchemaDiff { tables }
+    SchemaDiff { tables, errors }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,6 +382,10 @@ pub struct SyncPlan {
     /// with `DbWorkbench::apply_sync_plan` (trigger check, rollback, `foreign_key_check`).
     #[serde(default)]
     pub rebuilt_tables: Vec<String>,
+    /// Problems that make the plan unsafe to apply (unconvertible or non-plain column types /
+    /// defaults); `DbWorkbench::apply_sync_plan` refuses plans with errors.
+    #[serde(default)]
+    pub errors: Vec<String>,
 }
 
 pub const SQLITE_FK_OFF: &str = "PRAGMA foreign_keys=OFF";
@@ -561,7 +575,20 @@ fn alter_columns(a: &TableAlter, d: Dialect, ph: &mut Phases, plan: &mut SyncPla
 /// alter columns / SQLite rebuilds → create indexes → add FKs (incl. cycle-deferred ones).
 pub fn plan_structure_sync(diff: &SchemaDiff, target: Dialect) -> SyncPlan {
     let d = target;
-    let mut plan = SyncPlan::default();
+    let mut plan = SyncPlan {
+        errors: diff.errors.clone(),
+        ..SyncPlan::default()
+    };
+    for td in &diff.tables {
+        let rendered = match td {
+            TableDiff::Create(t) => t,
+            TableDiff::Alter(a) => &a.source,
+            TableDiff::Drop(_) => continue,
+        };
+        if let Err(e) = validate_table_ddl(rendered, d) {
+            plan.errors.push(e);
+        }
+    }
     let mut ph = Phases::default();
 
     let dropped: Vec<TableSchema> = diff
@@ -930,5 +957,32 @@ mod tests {
                 "CREATE TABLE `t` (\n  `id` Int64,\n  `price` Nullable(Decimal(10,2))\n) ENGINE = MergeTree ORDER BY (`id`)"
             ]
         );
+    }
+
+    #[test]
+    fn unsafe_or_unconvertible_columns_become_plan_errors() {
+        let mut evil = customers();
+        evil.columns[1].data_type = "TEXT); DROP TABLE customers; --".into();
+        let diff = diff_schemas(
+            &[evil],
+            &[],
+            &DiffOptions::between(Dialect::Sqlite, Dialect::Sqlite),
+        );
+        let plan = plan_structure_sync(&diff, Dialect::Sqlite);
+        assert_eq!(plan.errors.len(), 1, "{plan:?}");
+        assert!(plan.errors[0].contains("email"));
+
+        let mut pg = customers();
+        pg.columns[1].data_type = "tsvector".into();
+        let diff = diff_schemas(
+            &[pg, orders()],
+            &[],
+            &DiffOptions::between(Dialect::Postgres, Dialect::MySql),
+        );
+        assert_eq!(diff.tables.len(), 1, "orders still diffs");
+        assert_eq!(diff.errors.len(), 1);
+        assert!(!diff.is_empty());
+        let plan = plan_structure_sync(&diff, Dialect::MySql);
+        assert!(plan.errors[0].contains("tsvector"), "{:?}", plan.errors);
     }
 }
