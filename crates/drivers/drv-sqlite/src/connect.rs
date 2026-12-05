@@ -5,6 +5,8 @@
 //!   the cache is flushed);
 //! - `create_if_missing` (default `false`): without it a missing file is `connection_failed`;
 //!   with it (or with `demo_seed`) missing parent directories are created too;
+//! - `demo_seed` (default `false`): seeds the demo database (see `demo`) when `main` is empty;
+//!   implies `create_if_missing`;
 //! - `busy_timeout_ms` (default 5000).
 //!
 //! Every connection runs `PRAGMA foreign_keys = ON`.
@@ -76,6 +78,9 @@ pub fn open(o: &OpenOptions) -> DriverResult<Connection> {
         r.get::<_, i64>(0)
     })
     .map_err(connection_failed)?;
+    if o.demo_seed {
+        crate::demo::seed_if_empty(&conn).map_err(query_failed)?;
+    }
     Ok(conn)
 }
 

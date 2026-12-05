@@ -60,6 +60,11 @@ pub fn to_db_value(v: ValueRef<'_>, kind: DeclKind) -> DbValue {
     }
 }
 
+/// `"ident"` with embedded quotes doubled.
+pub fn quote_ident(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
 fn all_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
@@ -213,5 +218,10 @@ mod tests {
             DbValue::Bytes(vec![0, 255])
         );
         assert_eq!(to_db_value(ValueRef::Null, Bool), DbValue::Null);
+    }
+
+    #[test]
+    fn quoting() {
+        assert_eq!(quote_ident("a\"b"), "\"a\"\"b\"");
     }
 }

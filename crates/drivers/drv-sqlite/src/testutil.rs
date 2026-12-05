@@ -1,7 +1,9 @@
 //! Shared helpers for the in-process driver tests (`drv_common::testkit` over duplex).
 
 use crate::{DRIVER_ID, SqliteDriver};
-use atelier_db_proto::{ConnectionConfig, DbDriverRequest, DbDriverResponse, QueryResultPage};
+use atelier_db_proto::{
+    ConnectionConfig, DbDriverRequest, DbDriverResponse, QueryResultPage, TableSchema,
+};
 use drv_common::testkit::{self, DriverClient};
 use std::future::Future;
 use std::path::PathBuf;
@@ -68,6 +70,13 @@ pub fn exec_page(
     }
 }
 
+pub fn describe(config: &ConnectionConfig, table: &str) -> DbDriverRequest {
+    DbDriverRequest::DescribeTable {
+        config: config.clone(),
+        table: table.into(),
+    }
+}
+
 pub fn err_code(resp: &DbDriverResponse) -> &str {
     match resp {
         DbDriverResponse::Error { code, .. } => code,
@@ -79,6 +88,13 @@ pub fn page(resp: DbDriverResponse) -> QueryResultPage {
     match resp {
         DbDriverResponse::QueryResult(p) => p,
         other => panic!("expected a query result, got {other:?}"),
+    }
+}
+
+pub fn table(resp: DbDriverResponse) -> TableSchema {
+    match resp {
+        DbDriverResponse::TableDetail(t) => t,
+        other => panic!("expected table detail, got {other:?}"),
     }
 }
 

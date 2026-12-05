@@ -5,6 +5,8 @@
 //! Everything else answers `unsupported`.
 
 mod connect;
+pub mod demo;
+mod introspect;
 mod query;
 #[cfg(test)]
 mod testutil;
@@ -91,6 +93,15 @@ impl SqliteDriver {
     ) -> DriverResult<DbDriverResponse> {
         match req {
             DbDriverRequest::TestConnection { config } => self.test_connection(&config, started),
+            DbDriverRequest::ListSchemas { config } => {
+                introspect::list_schemas(self.conns.get(&config)?)
+            }
+            DbDriverRequest::DescribeTable { config, table } => {
+                let conn = self.conns.get(&config)?;
+                Ok(DbDriverResponse::TableDetail(introspect::describe(
+                    conn, &table,
+                )?))
+            }
             DbDriverRequest::ExecuteQuery {
                 config,
                 sql,
