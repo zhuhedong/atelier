@@ -10,6 +10,40 @@ use drv_common::codes;
 use drv_common::testkit::{self, DriverClient};
 use drv_mysql::{DRIVER_ID, MySqlDriver};
 
+/// Drops the temporary database even when an assertion panics.
+struct DropDatabase(String);
+
+impl Drop for DropDatabase {
+    fn drop(&mut self) {
+        let db = self.0.clone();
+        let _ = std::thread::spawn(move || {
+            let Ok(url) = std::env::var("ATELIER_TEST_MYSQL_URL") else {
+                return;
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                use mysql_async::prelude::Queryable;
+                if let Ok(mut c) =
+                    mysql_async::Conn::new(mysql_async::Opts::from_url(&url).unwrap()).await
+                {
+                    let _ = c
+                        .query_drop(format!("DROP DATABASE IF EXISTS `{db}`"))
+                        .await;
+                    let _ = c.disconnect().await;
+                }
+            });
+        })
+        .join();
+    }
+}
+
+/// Ten-row derived table without CTEs (MySQL 5.7 has no `WITH`).
+const DIGITS: &str = "(SELECT 0 d UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 \
+     UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9)";
+
 fn live_config() -> Option<ConnectionConfig> {
     let Ok(url) = std::env::var("ATELIER_TEST_MYSQL_URL") else {
         eprintln!("skipped: ATELIER_TEST_MYSQL_URL not set");
@@ -72,6 +106,7 @@ async fn live_mysql_end_to_end() {
         .unwrap()
         .as_nanos();
     let db = format!("atelier_t_{}_{nanos}", std::process::id());
+    let _cleanup = DropDatabase(db.clone());
     let (served, ()) = testkit::with_driver(MySqlDriver::new(), |mut c| async move {
         let ok = c.call(&DbDriverRequest::TestConnection { config: cfg.clone() }).await.unwrap();
         assert!(matches!(ok, DbDriverResponse::Ok { .. }), "{ok:?}");
@@ -87,8 +122,9 @@ async fn live_mysql_end_to_end() {
             ),
             format!(
                 "INSERT INTO `{db}`.items (id, name, price, raw, meta, born) \
-                 WITH RECURSIVE g(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM g WHERE n < 1200) \
-                 SELECT n, CONCAT('n', n), 10.50, X'00FF', JSON_OBJECT('k', 1), '2024-03-09 07:05:03.000120' FROM g"
+                 SELECT n, CONCAT('n', n), 10.50, X'00FF', JSON_OBJECT('k', 1), '2024-03-09 07:05:03.000120' FROM \
+                 (SELECT a.d + b.d * 10 + c.d * 100 + e.d * 1000 + 1 AS n FROM {DIGITS} a, {DIGITS} b, {DIGITS} c, {DIGITS} e) g \
+                 WHERE n <= 1200"
             ),
         ] {
             let p = page(exec(&mut c, &cfg, &sql, 0, 0, false).await);
@@ -100,7 +136,9 @@ async fn live_mysql_end_to_end() {
         assert_eq!(t.engine.as_deref(), Some("InnoDB"));
         assert_eq!(t.comment.as_deref(), Some("test items"));
         assert!(t.columns.iter().find(|c| c.name == "id").unwrap().primary_key);
-        assert_eq!(t.columns.iter().find(|c| c.name == "id").unwrap().data_type, "bigint unsigned");
+        // 8.0.19+ drops integer display widths: `bigint unsigned` vs 5.7 `bigint(20) unsigned`.
+        let id_type = &t.columns.iter().find(|c| c.name == "id").unwrap().data_type;
+        assert!(id_type.starts_with("bigint") && id_type.ends_with("unsigned"), "{id_type}");
         assert!(t.indexes.iter().any(|i| i.name == "items_name" && i.unique));
         let fks: Vec<_> = t.foreign_keys.iter().map(|f| (f.name.as_str(), f.column.as_str(), f.ref_column.as_str())).collect();
         assert_eq!(fks, [("fk_parent", "pa", "a"), ("fk_parent", "pb", "b")]);
@@ -150,6 +188,138 @@ async fn live_mysql_end_to_end() {
         // Last: needs the atelier-db-proto fix for `DbDriverResponse::Sessions` encoding.
         let r = c.call(&DbDriverRequest::InspectSessions { config: cfg.clone() }).await.unwrap();
         assert!(matches!(r, DbDriverResponse::Sessions(_)), "{r:?}");
+    })
+    .await;
+    served.unwrap();
+}
+
+/// Module-level (bypasses the wire encoding blocked on `DbDriverResponse::Sessions`): a real
+/// InnoDB lock wait shows up in `blocked_by`; `cancel:<id>` kills the query, `<id>` the connection.
+#[tokio::test]
+#[ignore = "needs ATELIER_TEST_MYSQL_URL"]
+async fn live_mysql_sessions_and_kill() {
+    use mysql_async::prelude::Queryable;
+    let Some(cfg) = live_config() else { return };
+    let url = std::env::var("ATELIER_TEST_MYSQL_URL").unwrap();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db = format!("atelier_t_lock_{}_{nanos}", std::process::id());
+    let _cleanup = DropDatabase(db.clone());
+    let open = || async {
+        mysql_async::Conn::new(mysql_async::Opts::from_url(&url).unwrap())
+            .await
+            .unwrap()
+    };
+    let mut holder = open().await;
+    let mut waiter = open().await;
+    holder
+        .query_drop(format!("CREATE DATABASE `{db}`"))
+        .await
+        .unwrap();
+    holder
+        .query_drop(format!(
+            "CREATE TABLE `{db}`.t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB"
+        ))
+        .await
+        .unwrap();
+    holder
+        .query_drop(format!("INSERT INTO `{db}`.t VALUES (1, 0)"))
+        .await
+        .unwrap();
+    holder.query_drop("START TRANSACTION").await.unwrap();
+    holder
+        .query_drop(format!("SELECT * FROM `{db}`.t WHERE id = 1 FOR UPDATE"))
+        .await
+        .unwrap();
+    let (holder_id, waiter_id) = (holder.id(), waiter.id());
+    let sql = format!("UPDATE `{db}`.t SET v = 1 WHERE id = 1");
+    let blocked = tokio::spawn(async move { waiter.query_drop(sql).await });
+
+    let mut pool = drv_mysql::connect::Pool::default();
+    let mut found = None;
+    for _ in 0..50 {
+        let s = pool.get(cfg.clone()).await.unwrap();
+        let sessions = drv_mysql::sessions::inspect(s).await.unwrap();
+        found = sessions
+            .into_iter()
+            .find(|p| p.id == waiter_id.to_string() && p.blocked_by.is_some());
+        if found.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let p = found.expect("waiting connection with blocked_by");
+    assert_eq!(
+        p.blocked_by.as_deref(),
+        Some(holder_id.to_string().as_str())
+    );
+    assert!(p.query_preview.starts_with("UPDATE"), "{}", p.query_preview);
+    assert!(p.state.starts_with("Query"), "{}", p.state);
+
+    let s = pool.get(cfg.clone()).await.unwrap();
+    drv_mysql::sessions::kill(s, &format!("cancel:{waiter_id}"))
+        .await
+        .unwrap();
+    match blocked.await.unwrap() {
+        Err(mysql_async::Error::Server(e)) => assert_eq!(e.code, 1317, "query interrupted: {e}"),
+        other => panic!("expected ER_QUERY_INTERRUPTED, got {other:?}"),
+    }
+    let msg = drv_mysql::sessions::kill(s, &holder_id.to_string())
+        .await
+        .unwrap();
+    assert!(msg.contains(&holder_id.to_string()));
+    assert!(
+        holder.query_drop("SELECT 1").await.is_err(),
+        "holder connection is gone"
+    );
+    let gone = drv_mysql::sessions::kill(s, "4294967295")
+        .await
+        .unwrap_err();
+    assert_eq!(gone.code, codes::NOT_FOUND);
+}
+
+/// `ssl_mode=required/preferred` go through mysql_async's rustls (ring) backend. `preferred` must
+/// always connect (encrypted when possible, else plaintext); `required` must either be encrypted or
+/// fail with the cipher-suite hint (servers offering only DHE/RSA, e.g. MySQL 5.7 + OpenSSL 1.0.x).
+#[tokio::test]
+#[ignore = "needs ATELIER_TEST_MYSQL_URL"]
+async fn live_mysql_tls_modes() {
+    let Some(base) = live_config() else { return };
+    let (served, ()) = testkit::with_driver(MySqlDriver::new(), |mut c| async move {
+        let cipher = |p: QueryResultPage| match p.rows.first().and_then(|r| r.get(1)) {
+            Some(DbValue::Text(s)) => s.clone(),
+            other => panic!("{other:?}"),
+        };
+        let status = "SHOW SESSION STATUS LIKE 'Ssl_cipher'";
+        let with_mode = |mode: &str| {
+            let mut cfg = base.clone();
+            cfg.params.insert("ssl_mode".into(), mode.into());
+            cfg
+        };
+
+        let required = with_mode("required");
+        let tls_ok = match c.call(&DbDriverRequest::TestConnection { config: required.clone() }).await.unwrap() {
+            DbDriverResponse::Ok { .. } => {
+                assert!(!cipher(page(exec(&mut c, &required, status, 0, 0, true).await)).is_empty());
+                true
+            }
+            DbDriverResponse::Error { code, message } => {
+                assert_eq!(code, codes::CONNECTION_FAILED);
+                assert!(message.starts_with("TLS handshake failed"), "{message}");
+                eprintln!("note: server offers no rustls-compatible cipher suite; required mode refused as expected");
+                false
+            }
+            other => panic!("{other:?}"),
+        };
+
+        let preferred = with_mode("preferred");
+        let p = page(exec(&mut c, &preferred, status, 0, 0, true).await);
+        assert_eq!(!cipher(p).is_empty(), tls_ok, "preferred encrypts exactly when TLS is possible");
+
+        let p = page(exec(&mut c, &base, status, 0, 0, true).await);
+        assert_eq!(cipher(p), "", "ssl_mode=disabled stays plaintext");
     })
     .await;
     served.unwrap();

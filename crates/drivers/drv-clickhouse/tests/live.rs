@@ -28,6 +28,33 @@ fn live_config() -> Option<ConnectionConfig> {
     ))
 }
 
+/// Drops the temporary database even when an assertion panics.
+struct DropDatabase(String, ConnectionConfig);
+
+impl Drop for DropDatabase {
+    fn drop(&mut self) {
+        let (db, cfg) = (self.0.clone(), self.1.clone());
+        let _ = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let mut pool = drv_clickhouse::http::Pool::default();
+                if let Ok(c) = pool.get(cfg) {
+                    let _ = c
+                        .query_rows(
+                            &format!("DROP DATABASE IF EXISTS {db}"),
+                            &Default::default(),
+                        )
+                        .await;
+                }
+            });
+        })
+        .join();
+    }
+}
+
 async fn exec(
     c: &mut DriverClient,
     cfg: &ConnectionConfig,
@@ -66,6 +93,7 @@ fn code(r: DbDriverResponse) -> String {
 async fn live_clickhouse_end_to_end() {
     let Some(cfg) = live_config() else { return };
     let db = format!("atelier_t_{}", uuid::Uuid::new_v4().simple());
+    let _cleanup = DropDatabase(db.clone(), cfg.clone());
     let (served, ()) = testkit::with_driver(ClickHouseDriver::new(), |mut c| async move {
         let ok = c.call(&DbDriverRequest::TestConnection { config: cfg.clone() }).await.unwrap();
         assert!(matches!(ok, DbDriverResponse::Ok { ref message, .. } if message.starts_with("ClickHouse")), "{ok:?}");
@@ -140,4 +168,50 @@ async fn live_clickhouse_end_to_end() {
     })
     .await;
     served.unwrap();
+}
+
+/// Module-level (bypasses the wire encoding blocked on `DbDriverResponse::Sessions`): a running
+/// query appears in `system.processes` and `KillSession` cancels it.
+#[tokio::test]
+#[ignore = "needs ATELIER_TEST_CLICKHOUSE_URL"]
+async fn live_clickhouse_sessions_and_kill() {
+    let Some(cfg) = live_config() else { return };
+    let mut pool = drv_clickhouse::http::Pool::default();
+    let client = pool.get(cfg.clone()).unwrap();
+    let qid = format!("atelier-live-{}", uuid::Uuid::new_v4().simple());
+    let long_sql = "SELECT count() FROM numbers(1000000000000) WHERE NOT ignore(sipHash64(number))";
+    let req = drv_clickhouse::http::Req {
+        read_only: true,
+        query_id: Some(&qid),
+        ..Default::default()
+    };
+    let long = client.query_rows(long_sql, &req);
+    let watcher = async {
+        let mut found = None;
+        for _ in 0..50 {
+            let sessions = drv_clickhouse::sessions::inspect(client).await.unwrap();
+            found = sessions.into_iter().find(|s| s.id == qid);
+            if found.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let s = found.expect("long query visible in system.processes");
+        assert_eq!(s.state, "running");
+        assert!(s.query_preview.contains("numbers(1000000000000)"));
+        let msg = drv_clickhouse::sessions::kill(client, &qid).await.unwrap();
+        assert!(msg.contains(&qid));
+    };
+    let (long_result, ()) = tokio::join!(long, watcher);
+    let err = long_result.unwrap_err();
+    assert_eq!(err.code, codes::QUERY_FAILED);
+    assert!(
+        err.message.contains("QUERY_WAS_CANCELLED") || err.message.contains("Code: 394"),
+        "{}",
+        err.message
+    );
+    let gone = drv_clickhouse::sessions::kill(client, &qid)
+        .await
+        .unwrap_err();
+    assert_eq!(gone.code, codes::NOT_FOUND);
 }

@@ -45,6 +45,33 @@ fn live_config() -> Option<ConnectionConfig> {
     ))
 }
 
+/// Drops a temporary schema / table even when an assertion panics.
+struct DropOnExit(String);
+
+impl Drop for DropOnExit {
+    fn drop(&mut self) {
+        let sql = self.0.clone();
+        let _ = std::thread::spawn(move || {
+            let Ok(url) = std::env::var("ATELIER_TEST_PG_URL") else {
+                return;
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                if let Ok((client, conn)) =
+                    tokio_postgres::connect(&url, tokio_postgres::NoTls).await
+                {
+                    tokio::spawn(conn);
+                    let _ = client.batch_execute(&sql).await;
+                }
+            });
+        })
+        .join();
+    }
+}
+
 async fn exec(
     c: &mut DriverClient,
     cfg: &ConnectionConfig,
@@ -83,6 +110,7 @@ fn code(r: DbDriverResponse) -> String {
 async fn live_postgres_end_to_end() {
     let Some(cfg) = live_config() else { return };
     let schema = format!("atelier_t_{}", uuid::Uuid::new_v4().simple());
+    let _cleanup = DropOnExit(format!("DROP SCHEMA IF EXISTS {schema} CASCADE"));
     let (served, ()) = testkit::with_driver(PostgresDriver::new(), |mut c| async move {
         let ok = c.call(&DbDriverRequest::TestConnection { config: cfg.clone() }).await.unwrap();
         assert!(matches!(ok, DbDriverResponse::Ok { ref message, .. } if message.contains("PostgreSQL")), "{ok:?}");
@@ -162,4 +190,96 @@ async fn live_postgres_end_to_end() {
     })
     .await;
     served.unwrap();
+}
+
+/// Module-level (bypasses the wire encoding blocked on `DbDriverResponse::Sessions`): a real lock
+/// wait shows up in `blocked_by`, and `cancel:<pid>` / `<pid>` reach the waiting backend.
+#[tokio::test]
+#[ignore = "needs ATELIER_TEST_PG_URL"]
+async fn live_postgres_sessions_and_kill() {
+    let Some(cfg) = live_config() else { return };
+    let url = std::env::var("ATELIER_TEST_PG_URL").unwrap();
+    let table = format!("atelier_lock_{}", uuid::Uuid::new_v4().simple());
+    let _cleanup = DropOnExit(format!("DROP TABLE IF EXISTS {table}"));
+    let open = || async {
+        let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(conn);
+        client
+    };
+    let holder = open().await;
+    let waiter = open().await;
+    holder
+        .batch_execute(&format!("CREATE TABLE {table} (id int)"))
+        .await
+        .unwrap();
+    holder
+        .batch_execute(&format!(
+            "BEGIN; LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"
+        ))
+        .await
+        .unwrap();
+    let holder_pid: i32 = holder
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let waiter_pid: i32 = waiter
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let sql = format!("SELECT count(*) FROM {table}");
+    let blocked = tokio::spawn(async move { waiter.simple_query(&sql).await.map(|_| ()) });
+
+    let mut pool = drv_postgres::connect::Pool::default();
+    let mut found = None;
+    for _ in 0..50 {
+        let client = pool.get(cfg.clone()).await.unwrap();
+        let sessions = drv_postgres::sessions::inspect(client).await.unwrap();
+        found = sessions
+            .into_iter()
+            .find(|s| s.id == waiter_pid.to_string() && s.blocked_by.is_some());
+        if found.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let s = found.expect("waiting backend with blocked_by");
+    assert_eq!(
+        s.blocked_by.as_deref(),
+        Some(holder_pid.to_string().as_str())
+    );
+    assert!(s.query_preview.contains("count(*)"));
+    assert_eq!(s.state, "active");
+
+    let client = pool.get(cfg.clone()).await.unwrap();
+    let msg = drv_postgres::sessions::kill(client, &format!("cancel:{waiter_pid}"))
+        .await
+        .unwrap();
+    assert!(msg.contains(&waiter_pid.to_string()));
+    let err = blocked.await.unwrap().unwrap_err();
+    assert_eq!(
+        err.code(),
+        Some(&tokio_postgres::error::SqlState::QUERY_CANCELED)
+    );
+    let msg = drv_postgres::sessions::kill(client, &holder_pid.to_string())
+        .await
+        .unwrap();
+    assert!(msg.starts_with("terminated"));
+    assert!(
+        holder.simple_query("SELECT 1").await.is_err(),
+        "holder backend is gone"
+    );
+    let gone = drv_postgres::sessions::kill(client, &i32::MAX.to_string())
+        .await
+        .unwrap_err();
+    assert_eq!(gone.code, drv_common::codes::NOT_FOUND);
+
+    open()
+        .await
+        .batch_execute(&format!("DROP TABLE {table}"))
+        .await
+        .unwrap();
 }
