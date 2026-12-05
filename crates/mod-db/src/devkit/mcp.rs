@@ -78,11 +78,16 @@ fn tool_ok(structured: Value) -> Value {
     })
 }
 
+/// Compares both inputs zero-padded to a common length of at least 64 bytes, so the time
+/// spent does not depend on where they differ nor on a length mismatch (for tokens up to 64
+/// bytes).
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+    let n = a.len().max(b.len()).max(64);
+    let mut diff = u8::from(a.len() != b.len());
+    for i in 0..n {
+        diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
     }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    diff == 0
 }
 
 fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, (i64, String)> {
@@ -604,13 +609,52 @@ fn rpc_error(code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": Value::Null, "error": { "code": code, "message": message } })
 }
 
+/// `(host, port)` of an authority `host[:port]` / `[v6][:port]`; `None` when malformed or when
+/// it carries userinfo.
+fn parse_authority(a: &str) -> Option<(String, Option<u16>)> {
+    let a = a.trim();
+    if a.is_empty() || a.contains(['@', '/', '?', '#', ' ']) {
+        return None;
+    }
+    let (host, port) = if let Some(rest) = a.strip_prefix('[') {
+        let (h, tail) = rest.split_once(']')?;
+        (
+            h.to_string(),
+            tail.strip_prefix(':')
+                .map(str::to_string)
+                .or_else(|| (!tail.is_empty()).then(String::new)),
+        )
+    } else {
+        match a.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), Some(p.to_string())),
+            None => (a.to_string(), None),
+        }
+    };
+    let port = match port {
+        None => None,
+        Some(p) => Some(p.parse::<u16>().ok()?),
+    };
+    Some((host.to_ascii_lowercase(), port))
+}
+
+fn loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// `Host` must name this loopback listener (a DNS-rebinding page sends its own host name).
+fn local_host_header(host: &str, local_port: u16) -> bool {
+    parse_authority(host)
+        .is_some_and(|(h, p)| loopback_host(&h) && p.is_none_or(|p| p == local_port))
+}
+
+/// `Origin: scheme://authority` of a loopback page (`null` and other hosts are refused).
 fn local_origin(origin: &str) -> bool {
-    let rest = origin
-        .strip_prefix("http://")
-        .or_else(|| origin.strip_prefix("https://"))
-        .unwrap_or("");
-    let host = rest.split(['/', ':']).next().unwrap_or("");
-    matches!(host, "127.0.0.1" | "localhost")
+    let o = origin.trim();
+    let Some((scheme, rest)) = o.split_once("://") else {
+        return false;
+    };
+    matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
+        && parse_authority(rest.trim_end_matches('/')).is_some_and(|(h, _)| loopback_host(&h))
 }
 
 async fn serve_conn(h: Arc<DbMcpHandler>, mut stream: TcpStream) {
@@ -650,6 +694,15 @@ async fn serve_conn(h: Arc<DbMcpHandler>, mut stream: TcpStream) {
     }
     if method != "POST" {
         return respond(&mut stream, 405, None).await;
+    }
+    let local_port = stream.local_addr().map(|a| a.port()).unwrap_or(0);
+    if !header("host").is_some_and(|host| local_host_header(host, local_port)) {
+        return respond(
+            &mut stream,
+            403,
+            Some(&rpc_error(ERR_UNAUTHORIZED, "forbidden host")),
+        )
+        .await;
     }
     if header("origin").is_some_and(|o| !local_origin(o)) {
         return respond(
@@ -1009,8 +1062,8 @@ mod tests {
             405
         );
         assert_eq!(http(addr, format!("POST /other HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: 0\r\n\r\n")).await.0, 404);
-        assert_eq!(http(addr, format!("POST /mcp HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: {}\r\n\r\n", MAX_BODY_BYTES + 1)).await.0, 413);
-        assert_eq!(http(addr, format!("POST /mcp HTTP/1.1\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: 2\r\n\r\n{{}}")).await.0, 403);
+        assert_eq!(http(addr, format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: {}\r\n\r\n", MAX_BODY_BYTES + 1)).await.0, 413);
+        assert_eq!(http(addr, format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: 2\r\n\r\n{{}}")).await.0, 403);
         tx.send(true).unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
@@ -1114,6 +1167,88 @@ mod tests {
             assert!(!rows.is_empty(), "{sql}: {res}");
             assert!(rows.iter().all(|r| r[0] == "***"), "{sql}: {rows:?}");
         }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn host_origin_and_token_comparison() {
+        for ok in [
+            "127.0.0.1:8080",
+            "localhost:8080",
+            "LOCALHOST",
+            "[::1]:8080",
+            "127.0.0.1",
+        ] {
+            assert!(local_host_header(ok, 8080), "{ok}");
+        }
+        for bad in [
+            "evil.example:8080",
+            "127.0.0.1:9999",
+            "127.0.0.1.evil.example",
+            "user@127.0.0.1",
+            "",
+            "[::1]x",
+            "127.0.0.1:abc",
+        ] {
+            assert!(!local_host_header(bad, 8080), "{bad}");
+        }
+        for ok in [
+            "http://127.0.0.1:3000",
+            "https://localhost",
+            "http://[::1]:1/",
+            "HTTP://LOCALHOST:9",
+        ] {
+            assert!(local_origin(ok), "{ok}");
+        }
+        for bad in [
+            "null",
+            "http://localhost.evil.example",
+            "http://localhost@evil.example",
+            "file://",
+            "http://evil.example/127.0.0.1",
+            "chrome-extension://abc",
+        ] {
+            assert!(!local_origin(bad), "{bad}");
+        }
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+        assert!(!constant_time_eq(b"abc\0", b"abc"));
+        assert!(!constant_time_eq(b"", b"x"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    #[tokio::test]
+    async fn rebinding_host_is_refused() {
+        let (h, _, dir) = handler();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let addr = serve_mcp_http(h, rx).await.unwrap();
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let req = |host: &str| {
+            format!(
+                "POST /mcp HTTP/1.1\r\n{host}Authorization: Bearer {TOKEN}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        assert_eq!(
+            http(addr, req("Host: rebind.evil.example\r\n")).await.0,
+            403
+        );
+        assert_eq!(http(addr, req("")).await.0, 403);
+        assert_eq!(
+            http(addr, req(&format!("Host: 127.0.0.1:{}\r\n", addr.port())))
+                .await
+                .0,
+            200
+        );
+        assert_eq!(
+            http(
+                addr,
+                req(&format!("Host: localhost:{}\r\n", addr.port() ^ 1))
+            )
+            .await
+            .0,
+            403
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 }
