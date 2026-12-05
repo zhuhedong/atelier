@@ -792,6 +792,7 @@ version = "0.1.0"
 dependencies = [
  "atelier-ai",
  "atelier-host-core",
+ "atelier-ipc",
  "atelier-modman",
  "atelier-protocol",
  "atelier-vault",
@@ -799,9 +800,14 @@ dependencies = [
  "gpui",
  "gpui-component",
  "gpui-component-assets",
+ "image",
+ "mod-rdp",
+ "smallvec",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]

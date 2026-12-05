@@ -1,5 +1,6 @@
 pub mod devtools;
 pub mod launcher;
+pub mod rdp;
 pub mod settings;
 pub mod store;
 

@@ -149,6 +149,12 @@ pub fn encode_key_actions_fastpath(
     db.apply(ops).into_iter().collect()
 }
 
+/// Convenience helper for UI previews: returns how many IronRDP Fast-Path events `actions` produce.
+pub fn preview_fastpath_event_count(actions: &[KeyAction]) -> usize {
+    let mut db = InputDatabase::new();
+    encode_key_actions_fastpath(&mut db, actions).len()
+}
+
 /// Live IronRDP connection endpoint (supports direct connection or `mod-ssh` local tunnel `127.0.0.1:<port>`).
 #[derive(Debug, Clone)]
 pub struct RdpDialTarget {

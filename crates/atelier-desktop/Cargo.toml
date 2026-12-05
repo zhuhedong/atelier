@@ -7,13 +7,19 @@ license.workspace = true
 
 [dependencies]
 atelier-protocol.workspace = true
+atelier-ipc.workspace = true
 atelier-vault.workspace = true
 atelier-ai.workspace = true
 atelier-modman.workspace = true
 atelier-host-core.workspace = true
+mod-rdp.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
 gpui-component-assets.workspace = true
+image.workspace = true
+smallvec.workspace = true
+zeroize.workspace = true
+uuid.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

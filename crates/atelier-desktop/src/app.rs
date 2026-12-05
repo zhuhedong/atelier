@@ -22,6 +22,7 @@ pub enum MainSection {
     Launcher,
     KnowledgeSlot,
     SshSlot,
+    Rdp,
     DevTools,
     ModuleStore,
     Settings,
@@ -32,6 +33,7 @@ impl MainSection {
         (Self::Launcher, "总启动台", "HOME"),
         (Self::KnowledgeSlot, "知识聚合", "NOTE"),
         (Self::SshSlot, "SSH 终端", "SSH"),
+        (Self::Rdp, "RDP 桌面", "RDP"),
         (Self::DevTools, "开发微工具", "TOOL"),
         (Self::ModuleStore, "模块市场", "MOD"),
         (Self::Settings, "安全与系统", "SYS"),
@@ -126,6 +128,9 @@ pub struct AtelierApp {
 
     // Module Store mirror input
     pub mirror_input: Entity<InputState>,
+
+    // Real interactive RDP Desktop workspace (`mod-rdp`)
+    pub rdp: views::rdp::RdpWorkspaceState,
 
     _subscriptions: Vec<Subscription>,
     last_idle_check: Instant,
@@ -228,6 +233,7 @@ impl AtelierApp {
         let default_json_out =
             atelier_host_core::devtools::format_json(r#"{"workbench":"Atelier","arch":"microkernel","platforms":["macOS","Windows"]}"#, true)
                 .unwrap_or_default();
+        let rdp = views::rdp::RdpWorkspaceState::new(&paths.data_dir, window, cx);
 
         Self {
             engine,
@@ -274,6 +280,7 @@ impl AtelierApp {
             no_proxy_test_input,
             no_proxy_test_result: "ugate.corp.internal -> 命中 NO_PROXY 规则，走内网直连".into(),
             mirror_input,
+            rdp,
             _subscriptions: vec![sub_search],
             last_idle_check: Instant::now(),
         }
@@ -426,7 +433,10 @@ impl AtelierApp {
             CatalogKind::SshHost => {
                 self.active_section = MainSection::SshSlot;
             }
-            CatalogKind::Database | CatalogKind::RdpHost => {
+            CatalogKind::RdpHost => {
+                self.active_section = MainSection::Rdp;
+            }
+            CatalogKind::Database => {
                 self.active_section = MainSection::ModuleStore;
             }
             _ => {}
@@ -441,6 +451,7 @@ impl AtelierApp {
             self.active_section = match p.active_section.as_str() {
                 "knowledge" => MainSection::KnowledgeSlot,
                 "ssh" => MainSection::SshSlot,
+                "rdp" => MainSection::Rdp,
                 "devtools" => MainSection::DevTools,
                 "store" => MainSection::ModuleStore,
                 "settings" => MainSection::Settings,
@@ -785,11 +796,12 @@ impl Focusable for AtelierApp {
 }
 
 impl Render for AtelierApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.last_idle_check.elapsed() >= Duration::from_secs(5) {
             self.last_idle_check = Instant::now();
             self.sync_vault_state();
         }
+        self.rdp.refresh_gpu_frame(window);
 
         let metrics = self.engine.metrics();
         self.refresh_search_if_needed(metrics.catalog_count);
@@ -798,6 +810,7 @@ impl Render for AtelierApp {
             MainSection::Launcher => views::launcher::render_launcher(self, &metrics, cx),
             MainSection::KnowledgeSlot => views::launcher::render_knowledge_slot(self, cx),
             MainSection::SshSlot => views::launcher::render_ssh_slot(self, &metrics, cx),
+            MainSection::Rdp => views::rdp::render_rdp(self, cx),
             MainSection::DevTools => views::devtools::render_devtools(self, cx),
             MainSection::ModuleStore => views::store::render_module_store(self, cx),
             MainSection::Settings => views::settings::render_settings(self, &metrics, cx),
