@@ -383,8 +383,18 @@ pub(crate) fn mongo_statement_info(command_json: &str) -> StatementInfo {
 pub struct SafetyGuard;
 
 impl SafetyGuard {
-    /// Verdict for one classified SQL statement.
+    /// Verdict for one classified SQL statement: the strictest verdict over all its executable
+    /// sub-operations (`StatementInfo::operations`).
     pub fn evaluate_statement(&self, p: &SafetyPolicy, info: &StatementInfo) -> SafetyVerdict {
+        let verdicts: Vec<SafetyVerdict> = info
+            .operations()
+            .into_iter()
+            .map(|op| self.evaluate_operation(p, op))
+            .collect();
+        SafetyVerdict::combine(&verdicts)
+    }
+
+    fn evaluate_operation(&self, p: &SafetyPolicy, info: &StatementInfo) -> SafetyVerdict {
         if info.malformed {
             return SafetyVerdict::Block(vec![SafetyReason::MalformedStatement]);
         }
@@ -727,5 +737,43 @@ mod tests {
                 V::Block(vec![R::MalformedStatement])
             );
         }
+    }
+
+    #[test]
+    fn prod_uses_the_strictest_sub_operation() {
+        let prod = policy("prod", false);
+        for q in [
+            "WITH a AS (DELETE FROM t RETURNING *) UPDATE u SET x = 1 WHERE id = 1",
+            "WITH a AS (DELETE FROM t WHERE id = 1 RETURNING *), b AS (DELETE FROM u RETURNING *) SELECT 1",
+            "DELETE FROM t WHERE 1+1=2",
+            "UPDATE t SET a = 1 WHERE NOT 0",
+        ] {
+            assert!(sql(&prod, q).is_blocked(), "{q}");
+        }
+        let mysql = |q: &str| SafetyGuard.evaluate_sql(&prod, Dialect::MySql, q).overall;
+        assert!(mysql("DELETE FROM t WHERE id = 5 /*!50000 OR 1=1 */ ORDER BY id").is_blocked());
+        assert!(mysql("/*!40000 DROP TABLE t */").is_blocked());
+        let ch = SafetyGuard
+            .evaluate_sql(
+                &prod,
+                Dialect::ClickHouse,
+                "ALTER TABLE t UPDATE a = 1 WHERE id = 3, DELETE WHERE 1",
+            )
+            .overall;
+        assert_eq!(ch, V::Block(vec![R::UnboundedDelete]));
+        assert_eq!(
+            sql(
+                &prod,
+                "WITH a AS (DELETE FROM t WHERE id = 1 RETURNING *) SELECT * FROM a"
+            ),
+            V::RequireConfirm(vec![R::ProdWrite])
+        );
+        assert_eq!(
+            sql(
+                &policy("dev", false),
+                "WITH a AS (DELETE FROM t RETURNING *) UPDATE u SET x = 1 WHERE id = 1"
+            ),
+            V::RequireConfirm(vec![R::UnboundedDelete])
+        );
     }
 }

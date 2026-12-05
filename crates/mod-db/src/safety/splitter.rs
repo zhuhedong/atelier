@@ -16,6 +16,8 @@ pub(crate) enum Tok {
     Str,
     Num,
     Punct(u8),
+    /// MySQL `/*!NNNNN` (or MariaDB `/*M!`) opener / matching `*/`: the body is lexed as code.
+    ExecMarker,
 }
 
 /// `depth` is the parenthesis depth outside the token (a top-level `(` / `)` pair has depth 0).
@@ -45,6 +47,7 @@ pub(crate) struct Lexer<'a> {
     d: Dialect,
     /// A quote, identifier, dollar-quoted body or block comment ran to the end of the input.
     pub unclosed: bool,
+    exec_comment: bool,
 }
 
 fn is_word_start(c: u8) -> bool {
@@ -102,7 +105,25 @@ impl<'a> Lexer<'a> {
             depth: 0,
             d,
             unclosed: false,
+            exec_comment: false,
         }
+    }
+
+    fn exec_opener_len(&self, i: usize) -> Option<usize> {
+        let b = self.b;
+        if self.d != Dialect::MySql || self.exec_comment || !b[i..].starts_with(b"/*") {
+            return None;
+        }
+        let bang = match b.get(i + 2) {
+            Some(b'!') => i + 2,
+            Some(b'M') if b.get(i + 3) == Some(&b'!') => i + 3,
+            _ => return None,
+        };
+        let mut j = bang + 1;
+        while j < b.len() && j < bang + 7 && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        Some(j - i)
     }
 
     fn closed(&mut self, end: Option<usize>) -> usize {
@@ -119,6 +140,11 @@ impl<'a> Lexer<'a> {
             let i = self.pos;
             let Some(&c) = b.get(i) else { return };
             let next = b.get(i + 1).copied();
+            if (self.exec_comment && c == b'*' && next == Some(b'/'))
+                || self.exec_opener_len(i).is_some()
+            {
+                return;
+            }
             if c.is_ascii_whitespace() {
                 self.pos += 1;
             } else if c == b'-'
@@ -175,6 +201,14 @@ impl<'a> Lexer<'a> {
         let i = self.pos;
         let &c = b.get(i)?;
         let backslash = matches!(self.d, Dialect::MySql | Dialect::ClickHouse);
+        if self.exec_comment && c == b'*' && b.get(i + 1) == Some(&b'/') {
+            self.exec_comment = false;
+            return Some(self.tok(Tok::ExecMarker, i, i + 2));
+        }
+        if let Some(n) = self.exec_opener_len(i) {
+            self.exec_comment = true;
+            return Some(self.tok(Tok::ExecMarker, i, i + n));
+        }
         Some(match c {
             b'\'' => {
                 let end = self.closed(quoted_end(b, i, backslash));
@@ -465,6 +499,10 @@ pub struct StatementInfo {
     /// write and refused by the guard.
     #[serde(default)]
     pub malformed: bool,
+    /// Further executable sub-operations of the same statement (other data-modifying CTEs,
+    /// the main statement of a `WITH`, further ClickHouse mutations). The guard evaluates each.
+    #[serde(default)]
+    pub subops: Vec<StatementInfo>,
 }
 
 impl StatementInfo {
@@ -477,7 +515,30 @@ impl StatementInfo {
             trivial_where: false,
             targets: Vec::new(),
             malformed: false,
+            subops: Vec::new(),
         }
+    }
+
+    /// This operation and every sub-operation, depth first.
+    pub fn operations(&self) -> Vec<&StatementInfo> {
+        let mut out = vec![self];
+        for s in &self.subops {
+            out.extend(s.operations());
+        }
+        out
+    }
+
+    fn with_subops(mut self, ops: Vec<StatementInfo>) -> Self {
+        for op in &ops {
+            for t in &op.targets {
+                if !self.targets.contains(t) {
+                    self.targets.push(t.clone());
+                }
+            }
+        }
+        self.is_write |= ops.iter().any(|o| o.is_write);
+        self.subops.extend(ops);
+        self
     }
 }
 
@@ -725,14 +786,24 @@ impl Ctx<'_> {
                 let mut info = StatementInfo::simple(kind, true);
                 info.targets.extend(self.name_skipping(i + 1, end));
                 if kind == K::Alter && self.d == Dialect::ClickHouse {
-                    for (kw, eff) in [("DELETE", K::Delete), ("UPDATE", K::Update)] {
-                        if let Some(j) = self.find_word(i + 1, end, depth, kw) {
-                            let m = self.dml(eff, j, end, end);
-                            info.effective = eff;
-                            info.has_where = m.has_where;
-                            info.trivial_where = m.trivial_where;
-                            break;
-                        }
+                    let mut mutations = (i + 1..end).filter_map(|j| {
+                        let eff = match self.word(j).as_deref() {
+                            _ if self.toks[j].depth != depth => return None,
+                            Some("DELETE") => K::Delete,
+                            Some("UPDATE") => K::Update,
+                            _ => return None,
+                        };
+                        let m = self.dml(eff, j, end, end);
+                        Some(StatementInfo {
+                            effective: eff,
+                            has_where: m.has_where,
+                            trivial_where: m.trivial_where,
+                            ..info.clone()
+                        })
+                    });
+                    if let Some(first) = mutations.next() {
+                        let rest: Vec<_> = mutations.collect();
+                        return first.with_subops(rest);
                     }
                 }
                 info
@@ -774,27 +845,28 @@ impl Ctx<'_> {
             self.toks[j].depth == depth && self.word(j).is_some_and(|w| MAIN.contains(&w.as_str()))
         });
         let main_info = main.map(|m| self.classify_at(m));
-        if let Some(info) = &main_info
-            && info.effective != StatementKind::Select
-        {
-            return info.clone();
-        }
-        // Data-modifying CTE: `WITH d AS (DELETE … RETURNING *) SELECT …`.
-        let cte_dml = (i + 1..main.unwrap_or(end)).find(|&j| {
-            self.toks[j].depth > depth
-                && match self.word(j).as_deref() {
-                    Some("DELETE" | "INSERT" | "MERGE") => true,
-                    Some("UPDATE") => !j
-                        .checked_sub(1)
-                        .and_then(|p| self.word(p))
-                        .is_some_and(|w| matches!(w.as_str(), "FOR" | "DO" | "KEY" | "NO")),
-                    _ => false,
-                }
+        // CTE bodies `name AS [NOT] [MATERIALIZED] ( … )`, including data-modifying ones such as
+        // `WITH d AS (DELETE … RETURNING *) SELECT …` and nested `WITH`.
+        const BODY: [&str; 8] = [
+            "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE", "VALUES", "WITH",
+        ];
+        let ctes = (i + 1..main.unwrap_or(end)).filter(|&j| {
+            self.toks[j].depth == depth + 1
+                && self.punct(j - 1, b'(')
+                && self.word(j).is_some_and(|w| BODY.contains(&w.as_str()))
         });
-        if let Some(j) = cte_dml {
-            return self.classify_at(j);
+        let mut writes: Vec<StatementInfo> = ctes
+            .map(|j| self.classify_at(j))
+            .filter(|c| c.is_write)
+            .collect();
+        match main_info {
+            Some(m) if m.is_write => m.with_subops(writes),
+            _ if !writes.is_empty() => {
+                let first = writes.remove(0);
+                first.with_subops(writes)
+            }
+            m => m.unwrap_or_else(|| StatementInfo::simple(StatementKind::Select, false)),
         }
-        main_info.unwrap_or_else(|| StatementInfo::simple(StatementKind::Select, false))
     }
 
     fn classify_explain(&self, i: usize, end: usize, depth: u32) -> StatementInfo {
@@ -832,6 +904,7 @@ impl Ctx<'_> {
                 trivial_where: inner_info.trivial_where,
                 targets: inner_info.targets,
                 malformed: inner_info.malformed,
+                subops: Vec::new(),
             }
         }
     }
@@ -847,9 +920,10 @@ impl Ctx<'_> {
             let clause_end = (w + 1..seg_end)
                 .find(|&j| {
                     self.toks[j].depth == depth
-                        && self
-                            .word(j)
-                            .is_some_and(|x| CLAUSE_END.contains(&x.as_str()))
+                        && (self.punct(j, b',')
+                            || self
+                                .word(j)
+                                .is_some_and(|x| CLAUSE_END.contains(&x.as_str())))
                 })
                 .unwrap_or(seg_end);
             info.trivial_where = self.is_trivial(w + 1, clause_end);
@@ -886,6 +960,11 @@ impl Ctx<'_> {
             if closes_at_end {
                 return self.is_trivial(from + 1, to - 1);
             }
+        }
+        if !self.references_columns(from, to) {
+            // A condition without any column reference keeps all rows unless it is provably
+            // false; unrecognised constant expressions do not count as a row limit.
+            return const_eval::truth(self, from, to) != Some(false);
         }
         let t = &self.toks[from..to];
         let txt = |k: usize| t[k].text(self.sql);
@@ -940,6 +1019,296 @@ impl Ctx<'_> {
                     && a.text(self.sql).eq_ignore_ascii_case(b.text(self.sql))
             }
         }
+    }
+}
+
+const CONSTANT_WORDS: [&str; 20] = [
+    "TRUE",
+    "FALSE",
+    "NULL",
+    "NOT",
+    "AND",
+    "OR",
+    "XOR",
+    "IS",
+    "IN",
+    "BETWEEN",
+    "LIKE",
+    "DIV",
+    "MOD",
+    "SELECT",
+    "EXISTS",
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+    "LOCALTIME",
+    "LOCALTIMESTAMP",
+];
+
+impl Ctx<'_> {
+    /// Some identifier in `toks[from..to]` may name a column (function names do not count).
+    fn references_columns(&self, from: usize, to: usize) -> bool {
+        (from..to).any(|j| match self.toks[j].kind {
+            Tok::QuotedIdent => true,
+            Tok::Word => {
+                let w = upper_word(self.sql, &self.toks[j]);
+                !CONSTANT_WORDS.contains(&w.as_str()) && !self.punct(j + 1, b'(')
+            }
+            _ => false,
+        })
+    }
+}
+
+/// Tiny evaluator for column-free conditions (`2>1`, `1+1=2`, `NOT 0`, `NULL IS NULL`, …) with
+/// SQL three-valued logic. `None` = not understood.
+mod const_eval {
+    use super::{Ctx, Tok, upper_word};
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum V {
+        Num(f64),
+        Str(String),
+        Null,
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum Item {
+        Val(V),
+        Op(String),
+        Open,
+        Close,
+    }
+
+    fn items(c: &Ctx<'_>, from: usize, to: usize) -> Option<Vec<Item>> {
+        let mut out: Vec<Item> = Vec::new();
+        let mut last_punct_end = None;
+        for j in from..to {
+            let t = &c.toks[j];
+            let text = t.text(c.sql);
+            let item = match t.kind {
+                Tok::Num => Item::Val(V::Num(text.parse().ok()?)),
+                Tok::Str => {
+                    let inner = text.strip_prefix('\'')?.strip_suffix('\'')?;
+                    if inner.contains('\\') {
+                        return None;
+                    }
+                    Item::Val(V::Str(inner.replace("''", "'")))
+                }
+                Tok::Word => match upper_word(c.sql, t).as_str() {
+                    "TRUE" => Item::Val(V::Num(1.0)),
+                    "FALSE" => Item::Val(V::Num(0.0)),
+                    "NULL" => Item::Val(V::Null),
+                    w @ ("NOT" | "AND" | "OR" | "IS") => Item::Op(w.into()),
+                    _ => return None,
+                },
+                Tok::Punct(b'(') => Item::Open,
+                Tok::Punct(b')') => Item::Close,
+                Tok::Punct(p) => {
+                    if last_punct_end == Some(t.start)
+                        && let Some(Item::Op(prev)) = out.last_mut()
+                    {
+                        prev.push(p as char);
+                        last_punct_end = Some(t.end);
+                        continue;
+                    }
+                    last_punct_end = Some(t.end);
+                    Item::Op((p as char).to_string())
+                }
+                _ => return None,
+            };
+            if !matches!(t.kind, Tok::Punct(_)) {
+                last_punct_end = None;
+            }
+            out.push(item);
+        }
+        Some(out)
+    }
+
+    struct P {
+        it: Vec<Item>,
+        i: usize,
+    }
+
+    impl P {
+        fn op(&self, ops: &[&str]) -> Option<String> {
+            match self.it.get(self.i) {
+                Some(Item::Op(o)) if ops.contains(&o.as_str()) => Some(o.clone()),
+                _ => None,
+            }
+        }
+
+        fn or(&mut self) -> Option<V> {
+            let mut l = self.and()?;
+            while self.op(&["OR", "||"]).is_some() {
+                self.i += 1;
+                let r = self.and()?;
+                l = match (logic(&l)?, logic(&r)?) {
+                    (Some(true), _) | (_, Some(true)) => V::Num(1.0),
+                    (Some(false), Some(false)) => V::Num(0.0),
+                    _ => V::Null,
+                };
+            }
+            Some(l)
+        }
+
+        fn and(&mut self) -> Option<V> {
+            let mut l = self.not()?;
+            while self.op(&["AND", "&&"]).is_some() {
+                self.i += 1;
+                let r = self.not()?;
+                l = match (logic(&l)?, logic(&r)?) {
+                    (Some(false), _) | (_, Some(false)) => V::Num(0.0),
+                    (Some(true), Some(true)) => V::Num(1.0),
+                    _ => V::Null,
+                };
+            }
+            Some(l)
+        }
+
+        fn not(&mut self) -> Option<V> {
+            if self.op(&["NOT", "!"]).is_some() {
+                self.i += 1;
+                return Some(match logic(&self.not()?)? {
+                    Some(b) => V::Num(if b { 0.0 } else { 1.0 }),
+                    None => V::Null,
+                });
+            }
+            self.cmp()
+        }
+
+        fn cmp(&mut self) -> Option<V> {
+            let l = self.add()?;
+            if self.op(&["IS"]).is_some() {
+                self.i += 1;
+                let negate = self.op(&["NOT"]).is_some();
+                if negate {
+                    self.i += 1;
+                }
+                let r = match self.it.get(self.i) {
+                    Some(Item::Val(v)) => v.clone(),
+                    _ => return None,
+                };
+                self.i += 1;
+                let is = match r {
+                    V::Null => l == V::Null,
+                    V::Num(n) => logic(&l)? == Some(n != 0.0),
+                    V::Str(_) => return None,
+                };
+                return Some(V::Num(if is != negate { 1.0 } else { 0.0 }));
+            }
+            let Some(op) = self.op(&["=", "==", "<>", "!=", "<", ">", "<=", ">=", "<=>"]) else {
+                return Some(l);
+            };
+            self.i += 1;
+            let r = self.add()?;
+            let b = |x: bool| V::Num(if x { 1.0 } else { 0.0 });
+            Some(match (&l, &r) {
+                _ if op == "<=>" => match (&l, &r) {
+                    (V::Null, V::Null) => b(true),
+                    (V::Null, _) | (_, V::Null) => b(false),
+                    (V::Num(x), V::Num(y)) => b(x == y),
+                    (V::Str(x), V::Str(y)) => b(x == y),
+                    _ => return None,
+                },
+                (V::Null, _) | (_, V::Null) => V::Null,
+                (V::Num(x), V::Num(y)) => b(match op.as_str() {
+                    "=" | "==" => x == y,
+                    "<>" | "!=" => x != y,
+                    "<" => x < y,
+                    ">" => x > y,
+                    "<=" => x <= y,
+                    _ => x >= y,
+                }),
+                (V::Str(x), V::Str(y)) => match op.as_str() {
+                    "=" | "==" if x == y => b(true),
+                    "<>" | "!=" if x == y => b(false),
+                    _ => return None,
+                },
+                _ => return None,
+            })
+        }
+
+        fn add(&mut self) -> Option<V> {
+            let mut l = self.mul()?;
+            while let Some(op) = self.op(&["+", "-"]) {
+                self.i += 1;
+                let r = self.mul()?;
+                l = arith(&l, &r, |x, y| if op == "+" { x + y } else { x - y })?;
+            }
+            Some(l)
+        }
+
+        fn mul(&mut self) -> Option<V> {
+            let mut l = self.unary()?;
+            while let Some(op) = self.op(&["*", "/", "%"]) {
+                self.i += 1;
+                let r = self.unary()?;
+                if op != "*" && r == V::Num(0.0) {
+                    return None;
+                }
+                l = arith(&l, &r, |x, y| match op.as_str() {
+                    "*" => x * y,
+                    "/" => x / y,
+                    _ => x % y,
+                })?;
+            }
+            Some(l)
+        }
+
+        fn unary(&mut self) -> Option<V> {
+            if let Some(op) = self.op(&["-", "+"]) {
+                self.i += 1;
+                let v = self.unary()?;
+                return arith(&V::Num(0.0), &v, |_, y| if op == "-" { -y } else { y });
+            }
+            match self.it.get(self.i)?.clone() {
+                Item::Val(v) => {
+                    self.i += 1;
+                    Some(v)
+                }
+                Item::Open => {
+                    self.i += 1;
+                    let v = self.or()?;
+                    if self.it.get(self.i) != Some(&Item::Close) {
+                        return None;
+                    }
+                    self.i += 1;
+                    Some(v)
+                }
+                _ => None,
+            }
+        }
+    }
+
+    fn arith(l: &V, r: &V, f: impl Fn(f64, f64) -> f64) -> Option<V> {
+        match (l, r) {
+            (V::Null, _) | (_, V::Null) => Some(V::Null),
+            (V::Num(x), V::Num(y)) => Some(V::Num(f(*x, *y))),
+            _ => None,
+        }
+    }
+
+    /// `Some(None)` = SQL NULL; `None` = cannot tell (strings are engine-specific).
+    fn logic(v: &V) -> Option<Option<bool>> {
+        match v {
+            V::Num(n) => Some(Some(*n != 0.0)),
+            V::Null => Some(None),
+            V::Str(_) => None,
+        }
+    }
+
+    /// `Some(false)` when the condition selects no row (false or NULL), `Some(true)` when it
+    /// selects every row, `None` when it is not understood.
+    pub(super) fn truth(c: &Ctx<'_>, from: usize, to: usize) -> Option<bool> {
+        let mut p = P {
+            it: items(c, from, to)?,
+            i: 0,
+        };
+        let v = p.or()?;
+        if p.i != p.it.len() {
+            return None;
+        }
+        Some(logic(&v)?.unwrap_or(false))
     }
 }
 
@@ -1001,7 +1370,8 @@ fn split_at_word(
 
 /// Classifies one statement (as produced by [`split_sql`]).
 pub fn classify(stmt: &str, d: Dialect) -> StatementInfo {
-    let (toks, unclosed) = tokens(stmt, d);
+    let (mut toks, unclosed) = tokens(stmt, d);
+    toks.retain(|t| t.kind != Tok::ExecMarker);
     if unclosed {
         return StatementInfo {
             malformed: true,
@@ -1203,6 +1573,25 @@ mod tests {
             ("DELETE FROM t WHERE 1=1 AND id = 5", false),
             ("DELETE FROM t WHERE id = 5", false),
             ("DELETE FROM t WHERE 1=0", false),
+            ("DELETE FROM t WHERE 1+1=2", true),
+            ("DELETE FROM t WHERE -1 < 0", true),
+            ("DELETE FROM t WHERE NOT 0", true),
+            ("DELETE FROM t WHERE NULL IS NULL", true),
+            (
+                "DELETE FROM t WHERE (2 * 3) >= 6 AND 'x' <> 'y' OR id = 1",
+                true,
+            ),
+            ("DELETE FROM t WHERE 2 BETWEEN 1 AND 3", true),
+            ("DELETE FROM t WHERE 0x1", true),
+            ("DELETE FROM t WHERE abs(-1) > 0", true),
+            ("DELETE FROM t WHERE EXISTS (SELECT 1)", true),
+            ("DELETE FROM t WHERE 1+1=3", false),
+            ("DELETE FROM t WHERE NULL", false),
+            ("DELETE FROM t WHERE id = 5 AND 2 > 1", false),
+            (
+                "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.id = 1)",
+                false,
+            ),
             (
                 "UPDATE t SET a = (SELECT 1 FROM u WHERE 1=1) WHERE id = 2",
                 false,
@@ -1253,5 +1642,81 @@ mod tests {
             classify("UPDATE `订单` SET a = 1 WHERE id = 1", MySql).targets,
             ["订单"]
         );
+    }
+
+    #[test]
+    fn classify_collects_every_executable_sub_operation() {
+        let i = classify(
+            "WITH a AS (DELETE FROM t RETURNING *) UPDATE u SET x = 1 WHERE id = 1",
+            Postgres,
+        );
+        assert_eq!(i.effective, K::Update);
+        let ops = i.operations();
+        assert_eq!(ops.len(), 2);
+        assert!(ops.iter().any(|o| o.effective == K::Delete && !o.has_where));
+        assert_eq!(i.targets, ["u", "t"]);
+
+        let two = classify(
+            "WITH a AS (DELETE FROM t WHERE id = 1 RETURNING *), b AS MATERIALIZED (UPDATE u SET x = 1 RETURNING *) SELECT * FROM a, b",
+            Postgres,
+        );
+        let ops = two.operations();
+        assert_eq!(ops.len(), 2);
+        assert!(ops[0].has_where && ops[0].effective == K::Delete);
+        assert!(!ops[1].has_where && ops[1].effective == K::Update);
+
+        let nested = classify(
+            "WITH a AS (WITH b AS (DELETE FROM t RETURNING *) SELECT * FROM b) SELECT * FROM a",
+            Postgres,
+        );
+        assert!(nested.is_write);
+        assert_eq!(nested.effective, K::Delete);
+
+        let locking = classify(
+            "WITH a AS (SELECT * FROM t FOR UPDATE) SELECT * FROM a",
+            Postgres,
+        );
+        assert!(locking.is_write);
+
+        let ch = classify(
+            "ALTER TABLE t UPDATE a = 1 WHERE id = 3, DELETE WHERE 1",
+            ClickHouse,
+        );
+        let ops = ch.operations();
+        assert_eq!(ops.len(), 2);
+        assert!(ops[0].effective == K::Update && !ops[0].trivial_where);
+        assert!(ops[1].effective == K::Delete && ops[1].trivial_where);
+
+        let explain = classify(
+            "EXPLAIN WITH a AS (DELETE FROM t RETURNING *) SELECT 1",
+            Postgres,
+        );
+        assert!(!explain.is_write && explain.subops.is_empty());
+    }
+
+    #[test]
+    fn mysql_executable_comments_are_code() {
+        let i = classify(
+            "DELETE FROM t WHERE id = 5 /*!50000 OR 1=1 */ ORDER BY id",
+            MySql,
+        );
+        assert!(i.has_where && i.trivial_where);
+        let m = classify(
+            "DELETE FROM t WHERE id = 5 /*M!100100 OR 1=1 */ LIMIT 1",
+            MySql,
+        );
+        assert!(m.trivial_where);
+        assert!(classify("SELECT * FROM t /*!FOR UPDATE */", MySql).is_write);
+        assert!(classify("/*!40000 DROP TABLE t */", MySql).is_write);
+        assert!(!classify("SELECT 1 /* FOR UPDATE */", MySql).is_write);
+        assert!(!classify("DELETE FROM t WHERE id = 5 /* OR 1=1 */", MySql).trivial_where);
+        assert_eq!(
+            texts(
+                "/*!40101 SET NAMES utf8mb4 */;\nSELECT 1 /*!FOR UPDATE */; /* plain */",
+                MySql
+            ),
+            ["/*!40101 SET NAMES utf8mb4 */", "SELECT 1 /*!FOR UPDATE */"]
+        );
+        assert!(!classify("SELECT * FROM t /*!FOR UPDATE */", Postgres).is_write);
     }
 }
