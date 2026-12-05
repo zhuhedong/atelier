@@ -367,7 +367,15 @@ pub struct SyncPlan {
     pub warnings: Vec<String>,
     /// Drops tables / columns or rebuilds tables (data may be lost).
     pub destructive: bool,
+    /// SQLite tables rebuilt by this plan. Such a plan is
+    /// `PRAGMA foreign_keys=OFF; BEGIN; …; COMMIT; PRAGMA foreign_keys=ON` and must be applied
+    /// with `DbWorkbench::apply_sync_plan` (trigger check, rollback, `foreign_key_check`).
+    #[serde(default)]
+    pub rebuilt_tables: Vec<String>,
 }
+
+pub const SQLITE_FK_OFF: &str = "PRAGMA foreign_keys=OFF";
+pub const SQLITE_FK_ON: &str = "PRAGMA foreign_keys=ON";
 
 #[derive(Default)]
 struct Phases {
@@ -433,6 +441,7 @@ fn sqlite_rebuild(a: &TableAlter, ph: &mut Phases, plan: &mut SyncPlan) {
             .filter_map(|i| create_index_sql(&a.table, i, d)),
     );
     plan.destructive = true;
+    plan.rebuilt_tables.push(a.table.clone());
     plan.warnings.push(format!(
         "table `{}` is rebuilt (create copy, INSERT … SELECT, drop, rename)",
         a.table
@@ -637,21 +646,36 @@ pub fn plan_structure_sync(diff: &SchemaDiff, target: Dialect) -> SyncPlan {
         create_idx,
         add_fk,
     } = ph;
+    let wrap = !rebuild.is_empty();
     let mut statements: Vec<String> = Vec::new();
+    if wrap {
+        statements.push(SQLITE_FK_OFF.into());
+        statements.push("BEGIN".into());
+    }
     statements.extend(drop_fk);
     statements.extend(drop_idx);
     statements.extend(drop_tables);
     statements.extend(create);
     statements.extend(alter);
-    if !rebuild.is_empty() {
-        statements.push("PRAGMA foreign_keys=OFF".into());
-        statements.extend(rebuild);
-        statements.push("PRAGMA foreign_keys=ON".into());
-    }
+    statements.extend(rebuild);
     statements.extend(create_idx);
     statements.extend(add_fk);
+    if wrap {
+        statements.push("COMMIT".into());
+        statements.push(SQLITE_FK_ON.into());
+    }
     plan.statements = statements;
     plan
+}
+
+/// The plan is a wrapped SQLite rebuild (see [`SyncPlan::rebuilt_tables`]).
+pub fn is_sqlite_rebuild_plan(plan: &SyncPlan) -> bool {
+    let s = &plan.statements;
+    s.len() >= 4
+        && s[0] == SQLITE_FK_OFF
+        && s[1] == "BEGIN"
+        && s[s.len() - 2] == "COMMIT"
+        && s[s.len() - 1] == SQLITE_FK_ON
 }
 
 #[cfg(test)]
@@ -800,17 +824,21 @@ mod tests {
         let plan = plan_structure_sync(&diff, Dialect::Sqlite);
         let s = &plan.statements;
         assert!(plan.destructive);
-        assert!(s[0].starts_with("CREATE TABLE \"order_items\""), "{s:#?}");
+        assert!(s[2].starts_with("CREATE TABLE \"order_items\""), "{s:#?}");
         let pos = |p: &str| {
             s.iter()
                 .position(|x| x.starts_with(p))
                 .unwrap_or_else(|| panic!("{p} missing in {s:#?}"))
         };
+        assert_eq!(&s[..2], ["PRAGMA foreign_keys=OFF", "BEGIN"]);
+        assert_eq!(&s[s.len() - 2..], ["COMMIT", "PRAGMA foreign_keys=ON"]);
+        assert!(is_sqlite_rebuild_plan(&plan));
+        assert_eq!(plan.rebuilt_tables, ["orders"]);
         assert!(
             pos("ALTER TABLE \"customers\" ADD COLUMN \"email\" TEXT")
-                < pos("PRAGMA foreign_keys=OFF")
+                < pos("CREATE TABLE \"_atelier_new_orders\"")
         );
-        let off = pos("PRAGMA foreign_keys=OFF");
+        let off = pos("CREATE TABLE \"_atelier_new_orders\"") - 1;
         assert_eq!(&s[off + 1..off + 6], [
             "CREATE TABLE \"_atelier_new_orders\" (\n  \"id\" INTEGER NOT NULL,\n  \"line\" INTEGER,\n  \"customer_id\" INTEGER NOT NULL,\n  PRIMARY KEY (\"id\"),\n  CONSTRAINT \"fk_orders_customer\" FOREIGN KEY (\"customer_id\") REFERENCES \"customers\" (\"id\")\n)".to_string(),
             "INSERT INTO \"_atelier_new_orders\" (\"id\", \"line\", \"customer_id\") SELECT \"id\", \"line\", \"customer_id\" FROM \"orders\"".to_string(),
@@ -818,8 +846,8 @@ mod tests {
             "ALTER TABLE \"_atelier_new_orders\" RENAME TO \"orders\"".to_string(),
             "CREATE INDEX \"ix_orders_customer\" ON \"orders\" (\"customer_id\")".to_string(),
         ]);
-        assert_eq!(s[off + 6], "PRAGMA foreign_keys=ON");
-        assert!(pos("CREATE INDEX \"ix_items_product\"") > off + 6);
+        assert!(pos("CREATE INDEX \"ix_items_product\"") > off + 5);
+        assert!(pos("CREATE INDEX \"ix_items_product\"") < pos("COMMIT"));
     }
 
     #[test]

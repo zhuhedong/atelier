@@ -16,7 +16,7 @@ use crate::safety::inspector::{InspectorField, inspect_row};
 use crate::safety::masking::MaskingPolicy;
 use crate::safety::splitter::{SqlStatement, StatementInfo, classify, split_sql};
 use crate::schema_diff::ddl::pk_columns;
-use crate::schema_diff::structure::SyncPlan;
+use crate::schema_diff::structure::{SQLITE_FK_ON, SyncPlan, is_sqlite_rebuild_plan};
 use crate::schema_diff::transfer::{
     TransferJob, TransferMode, TransferProgress, TransferReport, run_transfer,
 };
@@ -752,29 +752,161 @@ impl DbWorkbench {
 
     /// Runs a structure / data sync plan through [`run_script`](Self::run_script) (same guard
     /// rails; destructive plans need `confirmed`) and drops the schema cache.
+    ///
+    /// SQLite table rebuilds run as one transaction with foreign keys off: tables with triggers
+    /// are refused before anything runs, `PRAGMA foreign_key_check` must be clean before
+    /// COMMIT, and every failure path rolls back and switches foreign keys back on.
     pub async fn apply_sync_plan(
         &self,
         conn_id: &str,
         plan: &SyncPlan,
         confirmed: bool,
     ) -> Result<ScriptRun, DbError> {
+        let entry = self.entry(conn_id)?;
+        let res = if engine_of(&entry.config)? == Engine::Sql(Dialect::Sqlite)
+            && is_sqlite_rebuild_plan(plan)
+        {
+            self.apply_sqlite_rebuild(&entry.config, plan, confirmed)
+                .await
+        } else {
+            self.run_script(conn_id, &plan.statements.join(";\n"), sync_opts(confirmed))
+                .await
+        };
+        wlock(&self.schema_cache).remove(conn_id);
+        res
+    }
+
+    async fn apply_sqlite_rebuild(
+        &self,
+        cfg: &ConnectionConfig,
+        plan: &SyncPlan,
+        confirmed: bool,
+    ) -> Result<ScriptRun, DbError> {
+        let d = Dialect::Sqlite;
+        let o = sync_opts(confirmed);
         let script = plan.statements.join(";\n");
-        let run = self
-            .run_script(
-                conn_id,
-                &script,
-                RunOptions {
-                    confirmed,
-                    page: Page {
+        let policy = SafetyPolicy::for_connection(cfg, self.toggles(&cfg.id).read_only_lock);
+        let verdict = self.evaluate(Engine::Sql(d), &policy, &script);
+        if verdict.overall.is_blocked()
+            || (matches!(verdict.overall, SafetyVerdict::RequireConfirm(_)) && !confirmed)
+        {
+            return self.run_script(&cfg.id, &script, o).await;
+        }
+        if !plan.rebuilt_tables.is_empty() {
+            let names = plan
+                .rebuilt_tables
+                .iter()
+                .map(|t| d.string_literal(&t.to_lowercase()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger' AND lower(tbl_name) IN ({names})"
+            );
+            let page = self
+                .hub
+                .execute(
+                    cfg,
+                    &sql,
+                    Page {
+                        limit: 100,
+                        offset: 0,
+                    },
+                    true,
+                    RequestOptions::default(),
+                )
+                .await?;
+            if !page.rows.is_empty() {
+                let found = page
+                    .rows
+                    .iter()
+                    .map(|r| {
+                        r.iter()
+                            .map(DbValue::to_display_string)
+                            .collect::<Vec<_>>()
+                            .join(" on ")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(DbError::Invalid(format!(
+                    "rebuilding would drop trigger(s) {found}; drop and recreate them manually, nothing was changed"
+                )));
+            }
+        }
+        let n = plan.statements.len();
+        let mut run = self
+            .run_script(&cfg.id, &plan.statements[..n - 2].join(";\n"), o)
+            .await?;
+        if !run.succeeded() {
+            self.sqlite_restore(cfg).await;
+            return Ok(run);
+        }
+        let check = self
+            .hub
+            .execute(
+                cfg,
+                "PRAGMA foreign_key_check",
+                Page {
+                    limit: 20,
+                    offset: 0,
+                },
+                false,
+                RequestOptions::default(),
+            )
+            .await;
+        match check {
+            Ok(p) if p.rows.is_empty() => {}
+            Ok(p) => {
+                self.sqlite_restore(cfg).await;
+                let sample = p
+                    .rows
+                    .iter()
+                    .map(|r| {
+                        r.iter()
+                            .map(DbValue::to_display_string)
+                            .collect::<Vec<_>>()
+                            .join("/")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(DbError::Invalid(format!(
+                    "foreign_key_check found violations ({sample}); the rebuild was rolled back"
+                )));
+            }
+            Err(e) => {
+                self.sqlite_restore(cfg).await;
+                return Err(e.into());
+            }
+        }
+        let tail = self
+            .run_script(&cfg.id, &plan.statements[n - 2..].join(";\n"), o)
+            .await?;
+        if !tail.succeeded() {
+            self.sqlite_restore(cfg).await;
+        }
+        run.runs.extend(tail.runs);
+        Ok(run)
+    }
+
+    /// Best effort: no transaction left open, foreign keys enforced again.
+    async fn sqlite_restore(&self, cfg: &ConnectionConfig) {
+        for sql in ["ROLLBACK", SQLITE_FK_ON] {
+            if let Err(e) = self
+                .hub
+                .execute(
+                    cfg,
+                    sql,
+                    Page {
                         limit: 1,
                         offset: 0,
                     },
-                    ..Default::default()
-                },
-            )
-            .await?;
-        wlock(&self.schema_cache).remove(conn_id);
-        Ok(run)
+                    false,
+                    RequestOptions::default(),
+                )
+                .await
+            {
+                tracing::debug!(code = e.code(), "sqlite restore step `{sql}` failed");
+            }
+        }
     }
 
     /// Target policy first: read-only → Block; Prod: `TruncateFirst` → Block, otherwise
@@ -899,6 +1031,17 @@ impl DbWorkbench {
             o,
         )
         .await
+    }
+}
+
+fn sync_opts(confirmed: bool) -> RunOptions {
+    RunOptions {
+        confirmed,
+        page: Page {
+            limit: 1,
+            offset: 0,
+        },
+        ..Default::default()
     }
 }
 
@@ -1303,5 +1446,174 @@ pub(crate) mod tests {
         assert!(single_read_statement(Engine::Redis, "DEL a").is_err());
         assert!(single_read_statement(Engine::Mongo, r#"{"find":"c"}"#).is_ok());
         assert!(single_read_statement(Engine::Mongo, r#"{"delete":"c","deletes":[]}"#).is_err());
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Rebuild {
+        Clean,
+        Trigger,
+        Violation,
+        CopyFails,
+    }
+
+    fn rebuild_workbench(
+        mode: Rebuild,
+    ) -> (DbWorkbench, Arc<std::sync::Mutex<Vec<String>>>, PathBuf) {
+        use crate::driver_hub::tests::{caps, test_cfg};
+        use crate::driver_hub::{InMemorySpawner, codes};
+        use atelier_db_proto::{
+            DbDriverResponse, DbValue, QueryResultPage, read_driver_msg, write_driver_msg,
+        };
+        let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let s2 = sent.clone();
+        let spawner = Arc::new(InMemorySpawner::new(move |id, stream| {
+            let caps = caps(id);
+            let sent = s2.clone();
+            tokio::spawn(async move {
+                let (mut r, mut w) = tokio::io::split(stream);
+                while let Ok(Some(req)) = read_driver_msg::<_, DbDriverRequest>(&mut r).await {
+                    let page = |rows: Vec<Vec<DbValue>>| {
+                        DbDriverResponse::QueryResult(QueryResultPage {
+                            columns: vec![],
+                            rows,
+                            affected_rows: 0,
+                            elapsed_ms: 0,
+                            has_more: false,
+                            executed_sql: String::new(),
+                        })
+                    };
+                    let resp = match req {
+                        DbDriverRequest::Capabilities => {
+                            DbDriverResponse::Capabilities(caps.clone())
+                        }
+                        DbDriverRequest::ExecuteQuery { sql, .. } => {
+                            sent.lock().unwrap().push(sql.clone());
+                            let row =
+                                || vec![vec![DbValue::Text("x".into()), DbValue::Text("t".into())]];
+                            if sql.contains("type = 'trigger'") {
+                                page(if mode == Rebuild::Trigger {
+                                    row()
+                                } else {
+                                    vec![]
+                                })
+                            } else if sql == "PRAGMA foreign_key_check" {
+                                page(if mode == Rebuild::Violation {
+                                    row()
+                                } else {
+                                    vec![]
+                                })
+                            } else if sql.starts_with("INSERT") && mode == Rebuild::CopyFails {
+                                DbDriverResponse::Error {
+                                    code: codes::QUERY_FAILED.into(),
+                                    message: "NOT NULL constraint failed".into(),
+                                }
+                            } else {
+                                page(vec![])
+                            }
+                        }
+                        _ => DbDriverResponse::Error {
+                            code: codes::UNSUPPORTED.into(),
+                            message: String::new(),
+                        },
+                    };
+                    if write_driver_msg(&mut w, &resp).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }));
+        let dir = temp_dir();
+        let hub =
+            DriverHub::new(test_cfg(), Arc::new(crate::secrets::NoSecrets)).with_spawner(spawner);
+        let wb = DbWorkbench::open(&dir, Arc::new(hub)).unwrap();
+        wb.upsert_connection(DbConnectionEntry::new(config("dev", "drv-sqlite", "dev")))
+            .unwrap();
+        (wb, sent, dir)
+    }
+
+    fn rebuild_plan() -> SyncPlan {
+        SyncPlan {
+            statements: [
+                "PRAGMA foreign_keys=OFF",
+                "BEGIN",
+                "CREATE TABLE \"_atelier_new_t\" (\"id\" INTEGER NOT NULL)",
+                "INSERT INTO \"_atelier_new_t\" (\"id\") SELECT \"id\" FROM \"t\"",
+                "DROP TABLE \"t\"",
+                "ALTER TABLE \"_atelier_new_t\" RENAME TO \"t\"",
+                "COMMIT",
+                "PRAGMA foreign_keys=ON",
+            ]
+            .map(String::from)
+            .to_vec(),
+            warnings: vec![],
+            destructive: true,
+            rebuilt_tables: vec!["t".into()],
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_rebuild_is_atomic_and_restores_foreign_keys() {
+        use crate::driver_hub::codes;
+        let tail = |sent: &[String]| sent[sent.len() - 2..].to_vec();
+        let restore = vec!["ROLLBACK".to_string(), "PRAGMA foreign_keys=ON".to_string()];
+
+        let (wb, sent, dir) = rebuild_workbench(Rebuild::Clean);
+        let halted = wb
+            .apply_sync_plan("dev", &rebuild_plan(), false)
+            .await
+            .unwrap();
+        assert!(!halted.succeeded());
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "unconfirmed plan sends nothing"
+        );
+        let run = wb
+            .apply_sync_plan("dev", &rebuild_plan(), true)
+            .await
+            .unwrap();
+        assert!(run.succeeded());
+        let s = sent.lock().unwrap().clone();
+        assert!(s[0].contains("type = 'trigger'"));
+        assert_eq!(s[1..3], ["PRAGMA foreign_keys=OFF", "BEGIN"]);
+        let check = s
+            .iter()
+            .position(|x| x == "PRAGMA foreign_key_check")
+            .unwrap();
+        assert_eq!(s[check + 1..], ["COMMIT", "PRAGMA foreign_keys=ON"]);
+        assert!(!s.contains(&"ROLLBACK".to_string()));
+        std::fs::remove_dir_all(dir).ok();
+
+        let (wb, sent, dir) = rebuild_workbench(Rebuild::Trigger);
+        let err = wb
+            .apply_sync_plan("dev", &rebuild_plan(), true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("trigger"), "{err}");
+        assert_eq!(sent.lock().unwrap().len(), 1, "only the trigger lookup ran");
+        std::fs::remove_dir_all(dir).ok();
+
+        let (wb, sent, dir) = rebuild_workbench(Rebuild::Violation);
+        let err = wb
+            .apply_sync_plan("dev", &rebuild_plan(), true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("foreign_key_check"), "{err}");
+        let s = sent.lock().unwrap().clone();
+        assert_eq!(tail(&s), restore);
+        assert!(!s.contains(&"COMMIT".to_string()));
+        std::fs::remove_dir_all(dir).ok();
+
+        let (wb, sent, dir) = rebuild_workbench(Rebuild::CopyFails);
+        let run = wb
+            .apply_sync_plan("dev", &rebuild_plan(), true)
+            .await
+            .unwrap();
+        assert!(!run.succeeded());
+        assert!(run.runs.iter().any(|r| matches!(&r.outcome, StatementOutcome::Failed { code, .. } if code == codes::QUERY_FAILED)));
+        let s = sent.lock().unwrap().clone();
+        assert_eq!(tail(&s), restore);
+        assert!(!s.contains(&"DROP TABLE \"t\"".to_string()));
+        assert!(!s.contains(&"COMMIT".to_string()));
+        std::fs::remove_dir_all(dir).ok();
     }
 }
