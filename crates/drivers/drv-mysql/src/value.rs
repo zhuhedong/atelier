@@ -41,7 +41,14 @@ pub fn to_db_value(col: &Column, v: Value) -> DbValue {
     let ct = col.column_type();
     match v {
         Value::NULL => DbValue::Null,
-        Value::Int(i) if ct == MYSQL_TYPE_BIT => DbValue::UInt64(i as u64),
+        // The binary protocol may deliver `BIGINT UNSIGNED` as `Int` (raw 64 bits).
+        Value::Int(i)
+            if ct == MYSQL_TYPE_BIT
+                || (ct == MYSQL_TYPE_LONGLONG
+                    && col.flags().contains(ColumnFlags::UNSIGNED_FLAG)) =>
+        {
+            DbValue::UInt64(i as u64)
+        }
         Value::Int(i) => DbValue::Int64(i),
         Value::UInt(u) if ct == MYSQL_TYPE_LONGLONG || ct == MYSQL_TYPE_BIT => DbValue::UInt64(u),
         Value::UInt(u) => i64::try_from(u).map_or(DbValue::UInt64(u), DbValue::Int64),
@@ -287,6 +294,21 @@ mod tests {
                 col(MYSQL_TYPE_LONGLONG, unsigned, 63),
                 Value::UInt(u64::MAX),
                 DbValue::UInt64(u64::MAX),
+            ),
+            (
+                col(MYSQL_TYPE_LONGLONG, unsigned, 63),
+                Value::Int(1001),
+                DbValue::UInt64(1001),
+            ),
+            (
+                col(MYSQL_TYPE_LONGLONG, unsigned, 63),
+                Value::Int(-1),
+                DbValue::UInt64(u64::MAX),
+            ),
+            (
+                col(MYSQL_TYPE_LONGLONG, ColumnFlags::empty(), 63),
+                Value::Int(-1),
+                DbValue::Int64(-1),
             ),
             (
                 plain(MYSQL_TYPE_FLOAT),

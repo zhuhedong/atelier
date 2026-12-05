@@ -178,11 +178,27 @@ impl Pool {
     }
 }
 
+/// rustls only negotiates ECDHE key exchange with AEAD ciphers; servers linked against old
+/// OpenSSL (typical MySQL 5.7 builds) offer only DHE / RSA and fail with `HandshakeFailure`.
+pub const TLS_HANDSHAKE_HINT: &str = "TLS handshake failed: the server offers no cipher suite \
+     supported by rustls (needs TLS 1.2+ with ECDHE and AES-GCM or ChaCha20; MySQL 5.7 builds \
+     linked against OpenSSL 1.0.x only offer DHE/RSA). Use ssl_mode=preferred or disabled, or \
+     upgrade the server's TLS stack";
+
+pub fn tls_error(e: DriverError) -> DriverError {
+    if e.message.contains("HandshakeFailure") || e.message.contains("handshake failure") {
+        DriverError::new(e.code, format!("{TLS_HANDSHAKE_HINT} ({})", e.message))
+    } else {
+        e
+    }
+}
+
 async fn open(p: &MyParams, password: Option<&str>, tls: bool) -> DriverResult<Conn> {
-    tokio::time::timeout(CONNECT_TIMEOUT, Conn::new(build_opts(p, password, tls)))
+    let r = tokio::time::timeout(CONNECT_TIMEOUT, Conn::new(build_opts(p, password, tls)))
         .await
         .map_err(|_| DriverError::new(codes::CONNECTION_FAILED, "connect timed out"))?
-        .map_err(|e| my_error(&e, codes::CONNECTION_FAILED))
+        .map_err(|e| my_error(&e, codes::CONNECTION_FAILED));
+    if tls { r.map_err(tls_error) } else { r }
 }
 
 async fn connect(p: &MyParams, password: Option<&str>) -> DriverResult<Session> {
@@ -274,6 +290,24 @@ mod tests {
         assert_eq!(o.db_name(), Some("app"));
         assert_eq!(o.pass(), Some("pw"));
         assert!(build_opts(&p, None, false).ssl_opts().is_none());
+    }
+
+    #[test]
+    fn tls_handshake_failure_gets_a_hint() {
+        let e = tls_error(DriverError::new(
+            codes::CONNECTION_FAILED,
+            "Input/output error: received fatal alert: HandshakeFailure",
+        ));
+        assert_eq!(e.code, codes::CONNECTION_FAILED);
+        assert!(
+            e.message.starts_with("TLS handshake failed")
+                && e.message.ends_with("HandshakeFailure)")
+        );
+        let other = tls_error(DriverError::new(
+            codes::CONNECTION_FAILED,
+            "Connection refused",
+        ));
+        assert_eq!(other.message, "Connection refused");
     }
 
     #[test]
