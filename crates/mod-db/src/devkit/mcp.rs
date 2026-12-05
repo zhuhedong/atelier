@@ -1,1 +1,821 @@
-//! Read-only local MCP server (127.0.0.1 + Bearer token, masked results, `ai_exclude` aware).
+//! Read-only local MCP server (JSON-RPC 2.0 over a minimal HTTP/1.1 `POST /mcp`): binds
+//! 127.0.0.1 only, requires `Authorization: Bearer <token>` (constant-time compare), hides
+//! `ai_exclude` connections, accepts a single SELECT / SHOW / EXPLAIN (no ANALYZE) per call,
+//! always sends `read_only = true`, caps rows and masks sensitive columns and values. Vault
+//! content is never exposed.
+
+use crate::driver_hub::{HubError, Page, RequestOptions};
+use crate::error::DbError;
+use crate::safety::audit::AuditOutcome;
+use crate::safety::guard::SafetyReason;
+use crate::safety::masking::{MASK, is_sensitive_column, mask_sensitive_values};
+use crate::safety::splitter::{StatementKind, classify, split_sql};
+use crate::workbench::{DbWorkbench, Engine, engine_of, single_read_statement};
+use serde_json::{Value, json};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+pub const PROTOCOL_VERSION: &str = "2025-06-18";
+pub const MAX_BODY_BYTES: usize = 1 << 20;
+const MAX_HEADER_BYTES: usize = 16 << 10;
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub const ERR_UNAUTHORIZED: i64 = -32001;
+pub const ERR_READ_ONLY: i64 = -32002;
+pub const ERR_AI_EXCLUDED: i64 = -32003;
+pub const ERR_NOT_FOUND: i64 = -32004;
+pub const ERR_INVALID_PARAMS: i64 = -32602;
+pub const ERR_METHOD_NOT_FOUND: i64 = -32601;
+pub const ERR_INTERNAL: i64 = -32000;
+
+#[derive(Clone)]
+pub struct McpConfig {
+    /// Must be `127.0.0.1` (port 0 picks a free port).
+    pub bind: SocketAddr,
+    pub token: String,
+    pub max_rows: usize,
+    pub timeout: Duration,
+}
+
+impl McpConfig {
+    pub fn new(token: impl Into<String>) -> Self {
+        Self {
+            bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            token: token.into(),
+            max_rows: 200,
+            timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+impl std::fmt::Debug for McpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpConfig")
+            .field("bind", &self.bind)
+            .field("token", &"***")
+            .field("max_rows", &self.max_rows)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
+pub struct DbMcpHandler {
+    wb: Arc<DbWorkbench>,
+    cfg: McpConfig,
+}
+
+type ToolResult = Result<Value, (i64, String)>;
+
+fn tool_ok(structured: Value) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": structured.to_string() }],
+        "structuredContent": structured,
+        "isError": false,
+    })
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, (i64, String)> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                ERR_INVALID_PARAMS,
+                format!("missing string argument `{key}`"),
+            )
+        })
+}
+
+fn hub_err(e: DbError) -> (i64, String) {
+    match e {
+        DbError::ConnectionNotFound(id) => (ERR_NOT_FOUND, format!("connection not found: {id}")),
+        DbError::Hub(HubError::Driver { code, message }) if code == "not_found" => {
+            (ERR_NOT_FOUND, message)
+        }
+        DbError::Blocked(r) => (ERR_READ_ONLY, format!("blocked by read-only policy: {r:?}")),
+        other => (ERR_INTERNAL, other.to_string()),
+    }
+}
+
+impl DbMcpHandler {
+    pub fn new(wb: Arc<DbWorkbench>, cfg: McpConfig) -> Result<Self, DbError> {
+        if cfg.bind.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) {
+            return Err(DbError::Invalid(format!(
+                "local MCP must bind 127.0.0.1, not {}",
+                cfg.bind.ip()
+            )));
+        }
+        if cfg.token.len() < 16 {
+            return Err(DbError::Invalid(
+                "MCP token must be at least 16 characters".into(),
+            ));
+        }
+        Ok(Self { wb, cfg })
+    }
+
+    pub fn config(&self) -> &McpConfig {
+        &self.cfg
+    }
+
+    /// `Authorization: Bearer <token>` with a constant-time comparison.
+    pub fn authorize(&self, authorization: Option<&str>) -> bool {
+        let Some(h) = authorization.map(str::trim) else {
+            return false;
+        };
+        let Some((scheme, token)) = h.split_once(' ') else {
+            return false;
+        };
+        scheme.eq_ignore_ascii_case("bearer")
+            && constant_time_eq(token.trim().as_bytes(), self.cfg.token.as_bytes())
+    }
+
+    fn tools() -> Value {
+        let conn =
+            json!({ "type": "string", "description": "Connection id from list_connections" });
+        json!([
+            {
+                "name": "list_connections",
+                "description": "List database connections available to AI agents (id, name, driver, env).",
+                "inputSchema": { "type": "object", "properties": {} },
+            },
+            {
+                "name": "list_tables",
+                "description": "List tables of a connection.",
+                "inputSchema": { "type": "object", "properties": { "connection_id": conn }, "required": ["connection_id"] },
+            },
+            {
+                "name": "describe_table",
+                "description": "Columns, indexes and foreign keys of a table.",
+                "inputSchema": { "type": "object", "properties": { "connection_id": conn, "table": { "type": "string" } }, "required": ["connection_id", "table"] },
+            },
+            {
+                "name": "run_readonly_query",
+                "description": "Run ONE read-only statement (SELECT / SHOW / EXPLAIN). Rows are capped and sensitive values masked.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "connection_id": conn, "sql": { "type": "string" }, "limit": { "type": "integer", "minimum": 1 } },
+                    "required": ["connection_id", "sql"],
+                },
+            },
+        ])
+    }
+
+    /// Visible (non-`ai_exclude`) connection config.
+    fn visible(&self, args: &Value) -> Result<atelier_db_proto::ConnectionConfig, (i64, String)> {
+        let id = str_arg(args, "connection_id")?;
+        let entry = self
+            .wb
+            .connection(id)
+            .ok_or_else(|| (ERR_NOT_FOUND, format!("connection not found: {id}")))?;
+        if entry.config.ai_exclude {
+            return Err((
+                ERR_AI_EXCLUDED,
+                format!("connection `{id}` is marked ai_exclude"),
+            ));
+        }
+        Ok(entry.config)
+    }
+
+    async fn call_tool(&self, name: &str, args: &Value) -> ToolResult {
+        match name {
+            "list_connections" => {
+                let list: Vec<Value> = self
+                    .wb
+                    .connections()
+                    .into_iter()
+                    .filter(|e| !e.config.ai_exclude)
+                    .map(|e| json!({ "id": e.config.id, "name": e.config.name, "driver": e.config.driver_id, "env": e.config.env }))
+                    .collect();
+                Ok(tool_ok(json!({ "connections": list })))
+            }
+            "list_tables" => {
+                let c = self.visible(args)?;
+                let snap = self.wb.schema(&c.id, false).await.map_err(hub_err)?;
+                let tables: Vec<Value> = snap
+                    .tables
+                    .iter()
+                    .map(|t| json!({ "database": t.database, "name": t.name, "engine": t.engine, "row_estimate": t.row_estimate, "comment": t.comment }))
+                    .collect();
+                Ok(tool_ok(
+                    json!({ "databases": snap.databases, "tables": tables }),
+                ))
+            }
+            "describe_table" => {
+                let c = self.visible(args)?;
+                let table = str_arg(args, "table")?;
+                let t = self.wb.describe(&c.id, table).await.map_err(hub_err)?;
+                Ok(tool_ok(serde_json::to_value(t).unwrap_or(Value::Null)))
+            }
+            "run_readonly_query" => self.run_readonly_query(args).await,
+            other => Err((ERR_INVALID_PARAMS, format!("unknown tool: {other}"))),
+        }
+    }
+
+    async fn run_readonly_query(&self, args: &Value) -> ToolResult {
+        let c = self.visible(args)?;
+        let sql = str_arg(args, "sql")?;
+        let engine = engine_of(&c).map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
+        let reject = |reason: SafetyReason, msg: String| {
+            self.wb.record(
+                &c,
+                sql,
+                true,
+                "block",
+                AuditOutcome::Blocked {
+                    reasons: vec![reason],
+                },
+                0,
+            );
+            Err((ERR_READ_ONLY, msg))
+        };
+        if let Engine::Sql(d) = engine {
+            let stmts = split_sql(sql, d);
+            if stmts.len() != 1 {
+                return reject(
+                    SafetyReason::MultiStatementInMcp,
+                    "exactly one statement is allowed".into(),
+                );
+            }
+            let info = classify(&stmts[0].text, d);
+            let readable = |k: StatementKind| {
+                matches!(
+                    k,
+                    StatementKind::Select
+                        | StatementKind::Show
+                        | StatementKind::Explain { analyze: false }
+                )
+            };
+            if info.is_write || !readable(info.kind) || !readable(info.effective) {
+                return reject(
+                    SafetyReason::ReadOnlyLocked,
+                    "only SELECT / SHOW / EXPLAIN (without ANALYZE) is allowed".into(),
+                );
+            }
+        }
+        let text = match single_read_statement(engine, sql) {
+            Ok(t) => t,
+            Err(_) => {
+                return reject(
+                    SafetyReason::ReadOnlyLocked,
+                    "only read-only commands are allowed".into(),
+                );
+            }
+        };
+        let max = self.cfg.max_rows.max(1);
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map_or(max, |l| (l as usize).clamp(1, max));
+        let started = std::time::Instant::now();
+        let res = self
+            .wb
+            .hub()
+            .execute(
+                &c,
+                &text,
+                Page { limit, offset: 0 },
+                true,
+                RequestOptions {
+                    timeout: Some(self.cfg.timeout),
+                },
+            )
+            .await;
+        let elapsed = started.elapsed().as_millis() as u64;
+        let mut page = match res {
+            Ok(p) => p,
+            Err(e) => {
+                let (code, message) = crate::workbench::hub_error_parts(&e);
+                self.wb.record(
+                    &c,
+                    &text,
+                    true,
+                    "allow",
+                    AuditOutcome::Error {
+                        code,
+                        message: message.clone(),
+                    },
+                    elapsed,
+                );
+                return Err((ERR_INTERNAL, message));
+            }
+        };
+        let truncated = page.rows.len() > limit;
+        page.rows.truncate(limit);
+        self.wb.record(
+            &c,
+            &text,
+            true,
+            "allow",
+            AuditOutcome::Ok {
+                affected_rows: 0,
+                rows_returned: page.rows.len() as u64,
+            },
+            elapsed,
+        );
+        let sensitive: Vec<bool> = page
+            .columns
+            .iter()
+            .map(|col| is_sensitive_column(&col.name))
+            .collect();
+        let rows: Vec<Value> = page
+            .rows
+            .iter()
+            .map(|r| {
+                Value::Array(
+                    r.iter()
+                        .enumerate()
+                        .map(|(i, v)| {
+                            if sensitive.get(i).copied().unwrap_or(false)
+                                && !matches!(v, atelier_db_proto::DbValue::Null)
+                            {
+                                Value::String(MASK.into())
+                            } else {
+                                match mask_sensitive_values(v) {
+                                    atelier_db_proto::DbValue::Bytes(b) => {
+                                        Value::String(format!("<{} bytes>", b.len()))
+                                    }
+                                    m => m.to_json_value(),
+                                }
+                            }
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        Ok(tool_ok(json!({
+            "columns": page.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
+            "rows": rows,
+            "row_count": page.rows.len(),
+            "has_more": page.has_more || truncated,
+            "limit": limit,
+        })))
+    }
+
+    /// One JSON-RPC message; `None` for notifications (no `id`).
+    pub async fn handle_jsonrpc(&self, req: &Value) -> Option<Value> {
+        let id = req.get("id").cloned()?;
+        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or(Value::Null);
+        let result: ToolResult = match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL_VERSION),
+                "serverInfo": { "name": "atelier-mod-db", "version": env!("CARGO_PKG_VERSION") },
+                "capabilities": { "tools": { "listChanged": false } },
+                "instructions": "Read-only access to Atelier database connections. Results are row-capped and masked.",
+            })),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": Self::tools() })),
+            "tools/call" => {
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                self.call_tool(name, &args).await
+            }
+            other => Err((ERR_METHOD_NOT_FOUND, format!("unsupported method: {other}"))),
+        };
+        Some(match result {
+            Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
+            Err((code, message)) => {
+                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+            }
+        })
+    }
+}
+
+async fn respond(stream: &mut TcpStream, status: u16, body: Option<&Value>) {
+    let reason = match status {
+        200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        _ => "Error",
+    };
+    let body = body.map(Value::to_string).unwrap_or_default();
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    if !body.is_empty() {
+        head.push_str("Content-Type: application/json\r\n");
+    }
+    if status == 401 {
+        head.push_str("WWW-Authenticate: Bearer\r\n");
+    }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes()).await;
+    let _ = stream.write_all(body.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
+fn rpc_error(code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": Value::Null, "error": { "code": code, "message": message } })
+}
+
+fn local_origin(origin: &str) -> bool {
+    let rest = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .unwrap_or("");
+    let host = rest.split(['/', ':']).next().unwrap_or("");
+    matches!(host, "127.0.0.1" | "localhost")
+}
+
+async fn serve_conn(h: Arc<DbMcpHandler>, mut stream: TcpStream) {
+    let mut buf = Vec::with_capacity(4096);
+    let header_end = loop {
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break p + 4;
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            return respond(&mut stream, 413, None).await;
+        }
+        let mut chunk = [0u8; 4096];
+        match tokio::time::timeout(IO_TIMEOUT, stream.read(&mut chunk)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+            Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let mut request_line = lines.next().unwrap_or("").split_whitespace();
+    let (method, target) = (
+        request_line.next().unwrap_or(""),
+        request_line.next().unwrap_or(""),
+    );
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    let header = |k: &str| {
+        headers
+            .iter()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.as_str())
+    };
+    if target.split('?').next() != Some("/mcp") {
+        return respond(&mut stream, 404, None).await;
+    }
+    if method != "POST" {
+        return respond(&mut stream, 405, None).await;
+    }
+    if header("origin").is_some_and(|o| !local_origin(o)) {
+        return respond(
+            &mut stream,
+            403,
+            Some(&rpc_error(ERR_UNAUTHORIZED, "forbidden origin")),
+        )
+        .await;
+    }
+    if !h.authorize(header("authorization")) {
+        return respond(
+            &mut stream,
+            401,
+            Some(&rpc_error(ERR_UNAUTHORIZED, "unauthorized")),
+        )
+        .await;
+    }
+    let Some(len) = header("content-length").and_then(|v| v.parse::<usize>().ok()) else {
+        return respond(&mut stream, 411, None).await;
+    };
+    if len > MAX_BODY_BYTES {
+        return respond(&mut stream, 413, None).await;
+    }
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < len {
+        let mut chunk = vec![0u8; (len - body.len()).min(64 << 10)];
+        match tokio::time::timeout(IO_TIMEOUT, stream.read(&mut chunk)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+            Ok(Ok(n)) => body.extend_from_slice(&chunk[..n]),
+        }
+    }
+    body.truncate(len);
+    let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
+        return respond(&mut stream, 400, Some(&rpc_error(-32700, "parse error"))).await;
+    };
+    let reply = match &msg {
+        Value::Array(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                out.extend(h.handle_jsonrpc(item).await);
+            }
+            (!out.is_empty()).then_some(Value::Array(out))
+        }
+        single => h.handle_jsonrpc(single).await,
+    };
+    match reply {
+        Some(v) => respond(&mut stream, 200, Some(&v)).await,
+        None => respond(&mut stream, 202, None).await,
+    }
+}
+
+/// Binds `cfg.bind` (127.0.0.1) and serves until `shutdown` becomes `true` (or its sender is
+/// dropped). Returns the bound address (useful with port 0).
+pub async fn serve_mcp_http(
+    h: Arc<DbMcpHandler>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<SocketAddr, DbError> {
+    let listener = TcpListener::bind(h.cfg.bind).await?;
+    let addr = listener.local_addr()?;
+    if !addr.ip().is_loopback() {
+        return Err(DbError::Invalid("MCP listener is not on loopback".into()));
+    }
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    if let Ok((stream, peer)) = accepted
+                        && peer.ip().is_loopback()
+                    {
+                        tokio::spawn(serve_conn(h.clone(), stream));
+                    }
+                }
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    Ok(addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connections::DbConnectionEntry;
+    use crate::connections::tests::config;
+    use crate::workbench::tests::workbench;
+    use atelier_db_proto::DbDriverRequest;
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    fn handler() -> (
+        Arc<DbMcpHandler>,
+        crate::driver_hub::tests::Recorded,
+        std::path::PathBuf,
+    ) {
+        let (wb, rec, dir) = workbench();
+        let mut hidden = config("hidden", "drv-sqlite", "prod");
+        hidden.ai_exclude = true;
+        wb.upsert_connection(DbConnectionEntry::new(hidden))
+            .unwrap();
+        let mut cfg = McpConfig::new(TOKEN);
+        cfg.max_rows = 5;
+        (Arc::new(DbMcpHandler::new(wb, cfg).unwrap()), rec, dir)
+    }
+
+    async fn call(h: &DbMcpHandler, tool: &str, args: Value) -> Value {
+        h.handle_jsonrpc(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": tool, "arguments": args } }))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn bind_and_token_rules() {
+        let (wb, _, dir) = workbench();
+        for bad in ["0.0.0.0:0", "192.168.1.2:9000", "[::1]:0"] {
+            let mut cfg = McpConfig::new(TOKEN);
+            cfg.bind = bad.parse().unwrap();
+            assert!(DbMcpHandler::new(wb.clone(), cfg).is_err(), "{bad}");
+        }
+        assert!(DbMcpHandler::new(wb.clone(), McpConfig::new("short")).is_err());
+        let h = DbMcpHandler::new(wb, McpConfig::new(TOKEN)).unwrap();
+        assert!(h.authorize(Some(&format!("Bearer {TOKEN}"))));
+        assert!(h.authorize(Some(&format!("bearer  {TOKEN} "))));
+        assert!(!h.authorize(Some(TOKEN)));
+        assert!(!h.authorize(Some("Bearer 0123456789abcdef0123456789abcdee")));
+        assert!(!h.authorize(Some("Basic abc")));
+        assert!(!h.authorize(None));
+        assert!(!format!("{:?}", h.config()).contains(TOKEN));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn jsonrpc_tools_and_policies() {
+        let (h, rec, dir) = handler();
+        let init = h.handle_jsonrpc(&json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-03-26"}})).await.unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+        assert!(init["result"]["capabilities"]["tools"].is_object());
+        assert!(
+            h.handle_jsonrpc(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+                .await
+                .is_none()
+        );
+        let tools = h
+            .handle_jsonrpc(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+            .await
+            .unwrap();
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 4);
+
+        let list = call(&h, "list_connections", json!({})).await;
+        let conns = list["result"]["structuredContent"]["connections"]
+            .as_array()
+            .unwrap();
+        assert!(conns.iter().all(|c| c["id"] != "hidden"));
+        assert!(conns.iter().any(|c| c["id"] == "dev"));
+        assert!(
+            list["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("dev")
+        );
+
+        assert_eq!(
+            call(&h, "list_tables", json!({"connection_id": "hidden"})).await["error"]["code"],
+            ERR_AI_EXCLUDED
+        );
+        assert_eq!(
+            call(
+                &h,
+                "run_readonly_query",
+                json!({"connection_id": "hidden", "sql": "SELECT 1"})
+            )
+            .await["error"]["code"],
+            ERR_AI_EXCLUDED
+        );
+        assert_eq!(
+            call(&h, "list_tables", json!({"connection_id": "nope"})).await["error"]["code"],
+            ERR_NOT_FOUND
+        );
+        assert_eq!(
+            call(&h, "list_tables", json!({})).await["error"]["code"],
+            ERR_INVALID_PARAMS
+        );
+        for sql in [
+            "DELETE FROM t WHERE id = 1",
+            "SELECT 1; SELECT 2",
+            "EXPLAIN ANALYZE SELECT 1",
+            "SELECT * FROM t FOR UPDATE",
+            "PRAGMA foreign_keys=OFF",
+        ] {
+            assert_eq!(
+                call(
+                    &h,
+                    "run_readonly_query",
+                    json!({"connection_id": "dev", "sql": sql})
+                )
+                .await["error"]["code"],
+                ERR_READ_ONLY,
+                "{sql}"
+            );
+        }
+        let sent_before = rec
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| matches!(r, DbDriverRequest::ExecuteQuery { .. }))
+            .count();
+        assert_eq!(sent_before, 0, "rejected queries never reach the driver");
+
+        let res = call(&h, "run_readonly_query", json!({"connection_id": "dev", "sql": "SELECT email, note FROM users", "limit": 10_000})).await;
+        let sc = &res["result"]["structuredContent"];
+        assert_eq!(sc["row_count"], 5, "capped at max_rows");
+        assert_eq!(sc["has_more"], true);
+        assert_eq!(sc["rows"][0][1], "***");
+        assert_eq!(sc["rows"][0][2], "***", "value-pattern masking");
+        assert_eq!(sc["rows"][0][0], 0);
+        let sent: Vec<(usize, bool)> = rec
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|r| match r {
+                DbDriverRequest::ExecuteQuery {
+                    limit, read_only, ..
+                } => Some((*limit, *read_only)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, [(5, true)]);
+        let small = call(
+            &h,
+            "run_readonly_query",
+            json!({"connection_id": "dev", "sql": "SELECT email FROM users", "limit": 2}),
+        )
+        .await;
+        assert_eq!(small["result"]["structuredContent"]["row_count"], 2);
+        assert!(!res.to_string().contains("corp.io"));
+        let audit = h.wb.audit().search("", Some("dev"), 50).unwrap();
+        assert!(
+            audit
+                .iter()
+                .any(|e| e.statement == "DELETE FROM t WHERE id = 1" && e.verdict == "block")
+        );
+        assert!(
+            audit
+                .iter()
+                .any(|e| e.statement.starts_with("SELECT email") && e.read_only)
+        );
+        assert_eq!(
+            h.handle_jsonrpc(&json!({"jsonrpc":"2.0","id":9,"method":"resources/list"}))
+                .await
+                .unwrap()["error"]["code"],
+            ERR_METHOD_NOT_FOUND
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    async fn http(addr: SocketAddr, request: String) -> (u16, String) {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(request.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        let status = out.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let body = out
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default();
+        (status, body)
+    }
+
+    fn post(body: &str, auth: Option<&str>) -> String {
+        let auth = auth
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n{auth}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn real_tcp_server() {
+        let (h, _, dir) = handler();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let addr = serve_mcp_http(h, rx).await.unwrap();
+        assert!(addr.ip().is_loopback() && addr.port() != 0);
+        let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let (status, body) = http(addr, post(list, None)).await;
+        assert_eq!(status, 401);
+        assert!(body.contains("-32001"));
+        assert_eq!(
+            http(addr, post(list, Some("wrong-token-wrong-token")))
+                .await
+                .0,
+            401
+        );
+        let (status, body) = http(addr, post(list, Some(TOKEN))).await;
+        assert_eq!(status, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            http(
+                addr,
+                post(
+                    r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                    Some(TOKEN)
+                )
+            )
+            .await
+            .0,
+            202
+        );
+        let (status, body) = http(addr, post(&format!("[{list},{list}]"), Some(TOKEN))).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(http(addr, post("{bad", Some(TOKEN))).await.0, 400);
+        assert_eq!(
+            http(
+                addr,
+                format!("GET /mcp HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\n\r\n")
+            )
+            .await
+            .0,
+            405
+        );
+        assert_eq!(http(addr, format!("POST /other HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: 0\r\n\r\n")).await.0, 404);
+        assert_eq!(http(addr, format!("POST /mcp HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: {}\r\n\r\n", MAX_BODY_BYTES + 1)).await.0, 413);
+        assert_eq!(http(addr, format!("POST /mcp HTTP/1.1\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: 2\r\n\r\n{{}}")).await.0, 403);
+        tx.send(true).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            TcpStream::connect(addr).await.is_err(),
+            "listener closed after shutdown"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+}
