@@ -1,9 +1,21 @@
 //! SQLite driver Sidecar (rusqlite, bundled). Plan §3.5.
 //!
-//! Skeleton: capabilities are final (frozen in plan §3.3); every op still answers `unsupported`.
+//! Supported ops: `TestConnection`, `ListSchemas`, `DescribeTable`, `ExecuteQuery`,
+//! `ApplyStagedEdits` (plus `Capabilities` / `Shutdown`, answered by `drv_common::serve`).
+//! Everything else answers `unsupported`.
 
-use atelier_db_proto::{DbDriverRequest, DbDriverResponse, DriverCapabilities, EngineFamily};
-use drv_common::{DbDriver, field};
+mod connect;
+mod query;
+#[cfg(test)]
+mod testutil;
+mod value;
+
+use atelier_db_proto::{
+    ConnectionConfig, DbDriverRequest, DbDriverResponse, DriverCapabilities, EngineFamily,
+};
+use connect::ConnCache;
+use drv_common::{DbDriver, DriverResult, field};
+use std::time::Instant;
 
 pub const DRIVER_ID: &str = "drv-sqlite";
 
@@ -61,12 +73,50 @@ pub fn capabilities() -> DriverCapabilities {
     }
 }
 
+/// One driver process; connections are opened lazily on the first request that needs them.
 #[derive(Default)]
-pub struct SqliteDriver {}
+pub struct SqliteDriver {
+    conns: ConnCache,
+}
 
 impl SqliteDriver {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn dispatch(
+        &mut self,
+        req: DbDriverRequest,
+        started: Instant,
+    ) -> DriverResult<DbDriverResponse> {
+        match req {
+            DbDriverRequest::TestConnection { config } => self.test_connection(&config, started),
+            DbDriverRequest::ExecuteQuery {
+                config,
+                sql,
+                limit,
+                offset,
+                read_only,
+            } => {
+                let conn = self.conns.get(&config)?;
+                let page =
+                    query::execute(conn, &sql, limit, offset, read_only || config.read_only)?;
+                Ok(DbDriverResponse::QueryResult(page))
+            }
+            other => Ok(drv_common::unsupported(DRIVER_ID, &other)),
+        }
+    }
+
+    fn test_connection(
+        &mut self,
+        config: &ConnectionConfig,
+        started: Instant,
+    ) -> DriverResult<DbDriverResponse> {
+        let conn = self.conns.get(config)?;
+        let version: String = conn
+            .query_row("SELECT sqlite_version()", [], |r| r.get(0))
+            .map_err(connect::query_failed)?;
+        Ok(drv_common::ok(format!("SQLite {version}"), started))
     }
 }
 
@@ -76,13 +126,20 @@ impl DbDriver for SqliteDriver {
     }
 
     async fn handle(&mut self, req: DbDriverRequest) -> DbDriverResponse {
-        drv_common::unsupported(DRIVER_ID, &req)
+        self.dispatch(req, Instant::now())
+            .unwrap_or_else(Into::into)
+    }
+
+    async fn shutdown(&mut self) {
+        self.conns.clear();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::*;
+    use drv_common::codes;
 
     #[test]
     fn capabilities_contract() {
@@ -141,5 +198,134 @@ mod tests {
             "sqlite has no credential fields: {secrets:?}"
         );
         assert!(caps.connection_fields.iter().all(|f| !f.label.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn test_connection_memory_and_file_rules() {
+        let dir = TempDir::new();
+        let missing = dir.file("missing.sqlite");
+        let nested = dir.file("a/b/new.sqlite");
+        let junk = dir.file("junk.sqlite");
+        std::fs::write(
+            &junk,
+            b"definitely not a sqlite database file, just some text....",
+        )
+        .unwrap();
+        run(|mut c| async move {
+            let ok = c.call(&test_conn(&[("path", ":memory:")])).await.unwrap();
+            match ok {
+                DbDriverResponse::Ok { message, .. } => assert!(message.starts_with("SQLite 3.")),
+                other => panic!("unexpected {other:?}"),
+            }
+            let resp = c.call(&test_conn(&[("path", &missing)])).await.unwrap();
+            assert_eq!(err_code(&resp), codes::CONNECTION_FAILED);
+            assert!(
+                !std::path::Path::new(&missing).exists(),
+                "must not create the file"
+            );
+
+            let resp = c
+                .call(&test_conn(&[
+                    ("path", &nested),
+                    ("create_if_missing", "true"),
+                ]))
+                .await
+                .unwrap();
+            assert!(matches!(resp, DbDriverResponse::Ok { .. }), "{resp:?}");
+            assert!(std::path::Path::new(&nested).exists());
+
+            let resp = c.call(&test_conn(&[("path", &junk)])).await.unwrap();
+            assert_eq!(err_code(&resp), codes::CONNECTION_FAILED);
+
+            let resp = c.call(&test_conn(&[])).await.unwrap();
+            assert_eq!(err_code(&resp), codes::INVALID_REQUEST);
+            let resp = c
+                .call(&test_conn(&[
+                    ("path", ":memory:"),
+                    ("busy_timeout_ms", "soon"),
+                ]))
+                .await
+                .unwrap();
+            assert_eq!(err_code(&resp), codes::INVALID_REQUEST);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn memory_databases_are_per_config_and_persist_across_requests() {
+        run(|mut c| async move {
+            let mem = cfg(&[("path", ":memory:")]);
+            let mut other = mem.clone();
+            other.id = "another".into();
+            let p = page(
+                c.call(&exec(&mem, "CREATE TABLE t(x)", false))
+                    .await
+                    .unwrap(),
+            );
+            assert!(p.columns.is_empty());
+            c.call(&exec(&mem, "INSERT INTO t VALUES (1), (2)", false))
+                .await
+                .unwrap();
+            let p = page(
+                c.call(&exec(&mem, "SELECT count(*) FROM t", true))
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(p.rows, vec![vec![atelier_db_proto::DbValue::Int64(2)]]);
+            let resp = c
+                .call(&exec(&other, "SELECT count(*) FROM t", true))
+                .await
+                .unwrap();
+            assert_eq!(err_code(&resp), codes::QUERY_FAILED);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn other_ops_are_unsupported() {
+        run(|mut c| async move {
+            let config = cfg(&[("path", ":memory:")]);
+            for req in [
+                DbDriverRequest::InspectSessions {
+                    config: config.clone(),
+                },
+                DbDriverRequest::KillSession {
+                    config: config.clone(),
+                    session_id: "1".into(),
+                },
+                DbDriverRequest::ScanKeys {
+                    config: config.clone(),
+                    pattern: "*".into(),
+                    cursor: 0,
+                    count: 10,
+                },
+                DbDriverRequest::GetKeyDetail {
+                    config: config.clone(),
+                    key: "k".into(),
+                },
+                DbDriverRequest::FindDocuments {
+                    config: config.clone(),
+                    collection: "c".into(),
+                    filter_json: "{}".into(),
+                    limit: 1,
+                },
+                DbDriverRequest::AggregatePipeline {
+                    config: config.clone(),
+                    collection: "c".into(),
+                    pipeline_json: "[]".into(),
+                },
+            ] {
+                let resp = c.call(&req).await.unwrap();
+                assert_eq!(
+                    err_code(&resp),
+                    codes::UNSUPPORTED,
+                    "{}",
+                    drv_common::op_name(&req)
+                );
+            }
+            let caps = c.call(&DbDriverRequest::Capabilities).await.unwrap();
+            assert!(matches!(caps, DbDriverResponse::Capabilities(c) if c.driver_id == DRIVER_ID));
+        })
+        .await;
     }
 }

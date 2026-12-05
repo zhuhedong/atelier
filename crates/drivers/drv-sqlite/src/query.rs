@@ -1,0 +1,528 @@
+//! `ExecuteQuery` (plan §2.4, §3.5): one statement per request, statement stepping for paging,
+//! engine-level read-only enforcement.
+//!
+//! Paging: skip `offset` rows, read at most `fetch_count(limit)` rows, keep `effective_limit`;
+//! the page is also cut once it would exceed `PAGE_BYTE_BUDGET` (`has_more = true`), so the next
+//! offset is always `offset + rows.len()`.
+//!
+//! Read-only (`read_only` or `config.read_only`): `ATTACH` / `DETACH` / `VACUUM` (incl.
+//! `VACUUM INTO`) and setting/side-effect `PRAGMA`s are rejected up front, then any statement for
+//! which `sqlite3_stmt_readonly` is false; the statement runs under `PRAGMA query_only = ON`.
+
+use crate::connect::query_failed;
+use crate::value::{self, DeclKind};
+use atelier_db_proto::{DbValue, MAX_DRIVER_FRAME_BYTES, QueryColumn, QueryResultPage};
+use drv_common::paging::{self, PAGE_BYTE_BUDGET};
+use drv_common::sqltext::{self, Flavor, TokenKind};
+use drv_common::{DriverError, DriverResult, codes, elapsed_ms, redact};
+use rusqlite::fallible_iterator::FallibleIterator;
+use rusqlite::{Batch, Connection, Statement};
+use std::time::Instant;
+
+const F: Flavor = Flavor::Sqlite;
+
+/// PRAGMAs that take a table/index argument but only read.
+const READ_PRAGMAS_WITH_ARG: [&str; 10] = [
+    "table_info",
+    "table_xinfo",
+    "table_list",
+    "index_list",
+    "index_info",
+    "index_xinfo",
+    "foreign_key_list",
+    "foreign_key_check",
+    "integrity_check",
+    "quick_check",
+];
+/// Argument-less PRAGMAs that still write or have side effects.
+const SIDE_EFFECT_PRAGMAS: [&str; 4] = [
+    "optimize",
+    "incremental_vacuum",
+    "wal_checkpoint",
+    "shrink_memory",
+];
+
+fn invalid(msg: &str) -> DriverError {
+    DriverError::new(codes::INVALID_REQUEST, msg)
+}
+
+fn violation(msg: &str) -> DriverError {
+    DriverError::new(codes::READ_ONLY_VIOLATION, msg)
+}
+
+/// Restores `query_only` to its previous value on drop.
+struct QueryOnly<'c> {
+    conn: &'c Connection,
+    previous: bool,
+}
+
+impl<'c> QueryOnly<'c> {
+    fn enable(conn: &'c Connection) -> DriverResult<Self> {
+        let previous = conn
+            .query_row("PRAGMA query_only", [], |r| r.get::<_, bool>(0))
+            .map_err(query_failed)?;
+        conn.execute_batch("PRAGMA query_only = ON")
+            .map_err(query_failed)?;
+        Ok(Self { conn, previous })
+    }
+}
+
+impl Drop for QueryOnly<'_> {
+    fn drop(&mut self) {
+        let sql = if self.previous {
+            "PRAGMA query_only = ON"
+        } else {
+            "PRAGMA query_only = OFF"
+        };
+        if let Err(e) = self.conn.execute_batch(sql) {
+            tracing::warn!(error = %redact(&e.to_string()), "failed to restore query_only");
+        }
+    }
+}
+
+/// Prepares exactly one statement from `sql`; a second statement (even one that fails to
+/// prepare) is `invalid_request`.
+fn prepare_single<'c>(conn: &'c Connection, sql: &str) -> DriverResult<Statement<'c>> {
+    const MULTI: &str = "ExecuteQuery accepts exactly one statement; split scripts before sending";
+    if sqltext::is_multi_statement(sql, F) {
+        return Err(invalid(MULTI));
+    }
+    let mut batch = Batch::new(conn, sql);
+    let stmt = batch
+        .next()
+        .map_err(query_failed)?
+        .ok_or_else(|| invalid("empty statement"))?;
+    if !matches!(batch.next(), Ok(None)) {
+        return Err(invalid(MULTI));
+    }
+    Ok(stmt)
+}
+
+/// `PRAGMA [schema.]name [= v | (arg)]`: reads are bare names and the table-argument pragmas.
+fn pragma_is_read(body: &str) -> bool {
+    let toks: Vec<_> = sqltext::tokenize(body, F).collect();
+    if toks.iter().any(|t| t.kind == TokenKind::Punct(b'=')) {
+        return false;
+    }
+    let name_at = if toks
+        .get(2)
+        .is_some_and(|t| t.kind == TokenKind::Punct(b'.'))
+    {
+        3
+    } else {
+        1
+    };
+    let Some(name) = toks.get(name_at).map(|t| {
+        t.text(body)
+            .trim_matches(['"', '`', '[', ']', '\''])
+            .to_ascii_lowercase()
+    }) else {
+        return true;
+    };
+    let has_arg = toks
+        .get(name_at + 1)
+        .is_some_and(|t| t.kind == TokenKind::Punct(b'('));
+    if has_arg {
+        READ_PRAGMAS_WITH_ARG.contains(&name.as_str())
+    } else {
+        !SIDE_EFFECT_PRAGMAS.contains(&name.as_str())
+    }
+}
+
+fn check_read_only(stmt: &Statement<'_>, body: &str) -> DriverResult<()> {
+    match sqltext::first_keyword(body, F).as_deref() {
+        Some(kw @ ("ATTACH" | "DETACH" | "VACUUM")) => {
+            return Err(violation(&format!("{kw} is not allowed in read-only mode")));
+        }
+        Some("PRAGMA") if !pragma_is_read(body) => {
+            return Err(violation(
+                "PRAGMA assignments and side-effect PRAGMAs are not allowed in read-only mode",
+            ));
+        }
+        _ => {}
+    }
+    if !stmt.readonly() {
+        return Err(violation(
+            "statement writes to the database (read-only mode)",
+        ));
+    }
+    Ok(())
+}
+
+fn storage_type_name(v: &DbValue) -> Option<&'static str> {
+    Some(match v {
+        DbValue::Int64(_) => "INTEGER",
+        DbValue::Float64(_) => "REAL",
+        DbValue::Text(_) => "TEXT",
+        DbValue::Bytes(_) => "BLOB",
+        _ => return None,
+    })
+}
+
+pub fn execute(
+    conn: &Connection,
+    sql: &str,
+    limit: usize,
+    offset: usize,
+    read_only: bool,
+) -> DriverResult<QueryResultPage> {
+    let started = Instant::now();
+    let body = sqltext::trim_statement(sql, F);
+    if body.is_empty() {
+        return Err(invalid("empty statement"));
+    }
+    // Declared before the statement so it is dropped (restored) after it.
+    let _query_only = if read_only {
+        Some(QueryOnly::enable(conn)?)
+    } else {
+        None
+    };
+    let mut stmt = prepare_single(conn, body)?;
+    if stmt.parameter_count() > 0 {
+        return Err(invalid(
+            "bound parameters are not supported by ExecuteQuery",
+        ));
+    }
+    if read_only {
+        check_read_only(&stmt, body)?;
+    }
+    let before = conn.total_changes();
+    let mut page = QueryResultPage {
+        columns: Vec::new(),
+        rows: Vec::new(),
+        affected_rows: 0,
+        elapsed_ms: 0,
+        has_more: false,
+        executed_sql: redact(body),
+    };
+    if stmt.column_count() == 0 {
+        stmt.raw_execute().map_err(query_failed)?;
+    } else {
+        let (columns, kinds): (Vec<_>, Vec<_>) = stmt
+            .columns()
+            .iter()
+            .map(|c| {
+                let col = QueryColumn {
+                    name: c.name().to_string(),
+                    type_name: c.decl_type().unwrap_or_default().to_string(),
+                    comment: None,
+                };
+                (col, value::decl_kind(c.decl_type()))
+            })
+            .unzip();
+        page.columns = columns;
+        collect_rows(
+            &mut stmt,
+            &kinds,
+            paging::effective_limit(limit),
+            offset,
+            &mut page,
+        )?;
+        for (i, col) in page.columns.iter_mut().enumerate() {
+            if col.type_name.is_empty() {
+                let inferred = page.rows.iter().find_map(|r| storage_type_name(&r[i]));
+                col.type_name = inferred.unwrap_or_default().to_string();
+            }
+        }
+    }
+    if conn.total_changes() > before {
+        page.affected_rows = conn.changes();
+    }
+    page.elapsed_ms = elapsed_ms(started);
+    Ok(page)
+}
+
+fn collect_rows(
+    stmt: &mut Statement<'_>,
+    kinds: &[DeclKind],
+    limit: usize,
+    offset: usize,
+    page: &mut QueryResultPage,
+) -> DriverResult<()> {
+    let mut rows = stmt.raw_query();
+    for _ in 0..offset {
+        if rows.next().map_err(query_failed)?.is_none() {
+            return Ok(());
+        }
+    }
+    let mut bytes = 0usize;
+    while let Some(row) = rows.next().map_err(query_failed)? {
+        if page.rows.len() == limit {
+            page.has_more = true;
+            break;
+        }
+        let values = kinds
+            .iter()
+            .enumerate()
+            .map(|(i, kind)| row.get_ref(i).map(|v| value::to_db_value(v, *kind)))
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(query_failed)?;
+        let size = paging::approx_row_size(&values);
+        if size > MAX_DRIVER_FRAME_BYTES {
+            return Err(DriverError::new(
+                codes::FRAME_TOO_LARGE,
+                format!(
+                    "row {} is about {size} bytes, over the {MAX_DRIVER_FRAME_BYTES}-byte frame limit",
+                    offset + page.rows.len()
+                ),
+            ));
+        }
+        if !page.rows.is_empty() && bytes + size > PAGE_BYTE_BUDGET {
+            page.has_more = true;
+            break;
+        }
+        bytes += size;
+        page.rows.push(values);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testutil::*;
+    use atelier_db_proto::DbValue;
+    use drv_common::codes;
+
+    const SETUP: &str = "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT, flag BOOLEAN, \
+                         meta JSON, at DATETIME, d DATE, t TIME, blob BLOB, score REAL)";
+
+    #[tokio::test]
+    async fn type_mapping_by_decltype() {
+        run(|mut c| async move {
+            let m = cfg(&[("path", ":memory:")]);
+            sql_ok(&mut c, &m, SETUP).await;
+            let ins = sql_ok(
+                &mut c,
+                &m,
+                "INSERT INTO items VALUES (1, 'a', 1, '{ \"k\": [1, 2] }', '2024-01-15 10:23:45', \
+                 '2024-01-15', '10:23:45', x'00ff', 1.5), \
+                 (2, NULL, 0, 'oops', 'later', 'x', 'y', NULL, NULL)",
+            )
+            .await;
+            assert_eq!(ins.affected_rows, 2);
+            assert!(ins.columns.is_empty() && ins.rows.is_empty());
+            let p = sql_ok(&mut c, &m, "SELECT * FROM items ORDER BY id").await;
+            let types: Vec<_> = p.columns.iter().map(|c| c.type_name.as_str()).collect();
+            assert_eq!(
+                types,
+                [
+                    "INTEGER", "TEXT", "BOOLEAN", "JSON", "DATETIME", "DATE", "TIME", "BLOB",
+                    "REAL"
+                ]
+            );
+            assert_eq!(
+                p.rows[0],
+                vec![
+                    DbValue::Int64(1),
+                    DbValue::Text("a".into()),
+                    DbValue::Bool(true),
+                    DbValue::Json(r#"{"k":[1,2]}"#.into()),
+                    DbValue::Timestamp("2024-01-15T10:23:45".into()),
+                    DbValue::Date("2024-01-15".into()),
+                    DbValue::Time("10:23:45".into()),
+                    DbValue::Bytes(vec![0, 255]),
+                    DbValue::Float64(1.5),
+                ]
+            );
+            assert_eq!(p.rows[1][2], DbValue::Bool(false));
+            assert_eq!(p.rows[1][3], DbValue::Text("oops".into()));
+            assert_eq!(p.rows[1][4], DbValue::Text("later".into()));
+            assert_eq!(p.rows[1][1], DbValue::Null);
+            // Expression columns have no declared type: inferred from the storage class.
+            let p = sql_ok(&mut c, &m, "SELECT 1 + 1 AS two, 'x' || 'y', NULL").await;
+            let types: Vec<_> = p.columns.iter().map(|c| c.type_name.as_str()).collect();
+            assert_eq!(types, ["INTEGER", "TEXT", ""]);
+            assert_eq!(p.columns[0].name, "two");
+            assert!(!p.has_more);
+            assert_eq!(p.executed_sql, "SELECT 1 + 1 AS two, 'x' || 'y', NULL");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn paging_and_has_more() {
+        run(|mut c| async move {
+            let m = cfg(&[("path", ":memory:")]);
+            sql_ok(&mut c, &m, "CREATE TABLE n(i INTEGER)").await;
+            sql_ok(
+                &mut c,
+                &m,
+                "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 1200) \
+                 INSERT INTO n SELECT i FROM s",
+            )
+            .await;
+            let q = "SELECT i FROM n ORDER BY i;";
+            let p = page(c.call(&exec_page(&m, q, 500, 1000, true)).await.unwrap());
+            assert_eq!(p.rows.len(), 200);
+            assert!(!p.has_more);
+            assert_eq!(p.rows[0], vec![DbValue::Int64(1001)]);
+            assert_eq!(p.executed_sql, "SELECT i FROM n ORDER BY i");
+            let p = page(c.call(&exec_page(&m, q, 500, 500, true)).await.unwrap());
+            assert_eq!(p.rows.len(), 500);
+            assert!(p.has_more);
+            let p = page(c.call(&exec_page(&m, q, 0, 0, true)).await.unwrap());
+            assert_eq!(p.rows.len(), 500, "limit 0 means 500");
+            assert!(p.has_more);
+            let p = page(c.call(&exec_page(&m, q, 50_000, 0, true)).await.unwrap());
+            assert_eq!(p.rows.len(), 1200, "clamped to 10k, fewer rows exist");
+            assert!(!p.has_more);
+            let p = page(c.call(&exec_page(&m, q, 10, 5000, true)).await.unwrap());
+            assert!(p.rows.is_empty() && !p.has_more);
+            // An existing LIMIT is respected; stepping pages within it.
+            let p = page(
+                c.call(&exec_page(
+                    &m,
+                    "SELECT i FROM n ORDER BY i LIMIT 7",
+                    5,
+                    5,
+                    true,
+                ))
+                .await
+                .unwrap(),
+            );
+            assert_eq!(p.rows.len(), 2);
+            assert!(!p.has_more);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn page_is_cut_at_16_mib() {
+        run(|mut c| async move {
+            let m = cfg(&[("path", ":memory:")]);
+            sql_ok(
+                &mut c,
+                &m,
+                "CREATE TABLE big(id INTEGER PRIMARY KEY, b BLOB)",
+            )
+            .await;
+            sql_ok(
+                &mut c,
+                &m,
+                "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 24) \
+                 INSERT INTO big SELECT i, zeroblob(1048576) FROM s",
+            )
+            .await;
+            let q = "SELECT id, b FROM big ORDER BY id";
+            let first = page(c.call(&exec_page(&m, q, 100, 0, true)).await.unwrap());
+            assert!(first.has_more);
+            assert!(
+                first.rows.len() >= 10 && first.rows.len() < 16,
+                "{}",
+                first.rows.len()
+            );
+            let next = first.rows.len();
+            let second = page(c.call(&exec_page(&m, q, 100, next, true)).await.unwrap());
+            assert!(!second.has_more);
+            assert_eq!(first.rows.len() + second.rows.len(), 24);
+            assert_eq!(second.rows[0][0], DbValue::Int64(next as i64 + 1));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn read_only_rejects_writes_attach_and_vacuum_into() {
+        let dir = TempDir::new();
+        let path = dir.file("ro.sqlite");
+        let attached = dir.file("other.sqlite");
+        let vacuumed = dir.file("copy.sqlite");
+        run(|mut c| async move {
+            let f = cfg(&[("path", &path), ("create_if_missing", "1")]);
+            sql_ok(&mut c, &f, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)").await;
+            sql_ok(&mut c, &f, "INSERT INTO t VALUES (1, 'a')").await;
+            for sql in [
+                "UPDATE t SET v = 'b' WHERE id = 1".to_string(),
+                "DELETE FROM t WHERE id = 1".to_string(),
+                "INSERT INTO t VALUES (2, 'x') RETURNING id".to_string(),
+                "CREATE TABLE u(x)".to_string(),
+                "DROP TABLE t".to_string(),
+                format!("ATTACH DATABASE '{attached}' AS other"),
+                "DETACH DATABASE other".to_string(),
+                format!("VACUUM INTO '{vacuumed}'"),
+                "VACUUM".to_string(),
+                "PRAGMA query_only = OFF".to_string(),
+                "PRAGMA foreign_keys = OFF".to_string(),
+                "PRAGMA user_version(5)".to_string(),
+                "PRAGMA optimize".to_string(),
+                "WITH x AS (SELECT 1) DELETE FROM t".to_string(),
+            ] {
+                let resp = c.call(&exec(&f, &sql, true)).await.unwrap();
+                assert_eq!(err_code(&resp), codes::READ_ONLY_VIOLATION, "{sql}");
+            }
+            assert!(!std::path::Path::new(&attached).exists());
+            assert!(!std::path::Path::new(&vacuumed).exists());
+            // Reads still work, and read PRAGMAs are allowed.
+            for sql in [
+                "SELECT v FROM t",
+                "PRAGMA table_info(t)",
+                "PRAGMA main.index_list('t')",
+                "PRAGMA user_version",
+                "EXPLAIN QUERY PLAN SELECT * FROM t",
+                "WITH x AS (SELECT 1 AS a) SELECT a FROM x",
+            ] {
+                let p = page(c.call(&exec(&f, sql, true)).await.unwrap());
+                assert!(!p.columns.is_empty(), "{sql}");
+            }
+            let p = sql_ok(&mut c, &f, "SELECT v FROM t").await;
+            assert_eq!(p.rows, vec![vec![DbValue::Text("a".into())]]);
+            // query_only is restored after a read-only call: writes work again.
+            let p = sql_ok(&mut c, &f, "UPDATE t SET v = 'c'").await;
+            assert_eq!(p.affected_rows, 1);
+            // config.read_only forces read-only even if the request does not ask for it.
+            let mut locked = f.clone();
+            locked.read_only = true;
+            let resp = c
+                .call(&exec(&locked, "DELETE FROM t", false))
+                .await
+                .unwrap();
+            assert_eq!(err_code(&resp), codes::READ_ONLY_VIOLATION);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn statement_shape_errors() {
+        run(|mut c| async move {
+            let m = cfg(&[("path", ":memory:")]);
+            sql_ok(&mut c, &m, "CREATE TABLE t(x)").await;
+            for sql in [
+                "SELECT 1; SELECT 2",
+                "INSERT INTO t VALUES (1); DROP TABLE t",
+                "CREATE TABLE z(a); INSERT INTO z VALUES (1)",
+                "SELECT 1; garbage here",
+            ] {
+                let resp = c.call(&exec(&m, sql, false)).await.unwrap();
+                assert_eq!(err_code(&resp), codes::INVALID_REQUEST, "{sql}");
+            }
+            let p = sql_ok(&mut c, &m, "SELECT count(*) FROM t").await;
+            assert_eq!(
+                p.rows[0][0],
+                DbValue::Int64(0),
+                "nothing from a rejected script ran"
+            );
+            for sql in ["", "  ;  ", "-- just a comment", "SELECT ?1"] {
+                let resp = c.call(&exec(&m, sql, false)).await.unwrap();
+                assert_eq!(err_code(&resp), codes::INVALID_REQUEST, "{sql:?}");
+            }
+            let resp = c
+                .call(&exec(&m, "SELECT * FROM missing", false))
+                .await
+                .unwrap();
+            assert_eq!(err_code(&resp), codes::QUERY_FAILED);
+            // Trailing semicolons and comments are fine; triggers with `;` are one statement.
+            sql_ok(&mut c, &m, "SELECT 1; -- done\n;").await;
+            sql_ok(
+                &mut c,
+                &m,
+                "CREATE TRIGGER trg AFTER INSERT ON t BEGIN SELECT 1; SELECT ';'; END;",
+            )
+            .await;
+            let p = sql_ok(&mut c, &m, "INSERT INTO t VALUES (';')").await;
+            assert_eq!(p.affected_rows, 1);
+            // DDL after DML reports 0 affected rows, not the stale change count.
+            let p = sql_ok(&mut c, &m, "CREATE TABLE u(y)").await;
+            assert_eq!(p.affected_rows, 0);
+        })
+        .await;
+    }
+}
