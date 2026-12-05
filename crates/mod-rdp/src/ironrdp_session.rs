@@ -1,6 +1,6 @@
 use crate::assets::{RdpAsset, RdpQualityPreset};
 use crate::framebuffer::RdpFramebufferPublisher;
-use crate::keymap::KeyAction;
+use crate::keymap::{KeyAction, RdpInputEvent, RdpMouseButton};
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use ironrdp::connector::{
@@ -8,7 +8,9 @@ use ironrdp::connector::{
     connection_activation::ConnectionActivationState,
 };
 use ironrdp::graphics::image_processing::PixelFormat;
-use ironrdp::input::{Database as InputDatabase, Operation, Scancode};
+use ironrdp::input::{
+    Database as InputDatabase, MouseButton, MousePosition, Operation, Scancode, WheelRotations,
+};
 use ironrdp::pdu::geometry::Rectangle as _;
 use ironrdp::pdu::rdp::capability_sets::{BitmapCodecs, MajorPlatformType};
 use ironrdp::pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
@@ -120,7 +122,7 @@ pub fn build_ironrdp_config(
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
         enable_server_pointer: true,
-        pointer_software_rendering: false,
+        pointer_software_rendering: true,
     }
 }
 
@@ -277,25 +279,39 @@ impl LiveIronRdpSession {
         for out in outputs {
             match out {
                 ActiveStageOutput::ResponseFrame(bytes) => {
-                    self.framed.write_all(&bytes).await?;
+                    if !bytes.is_empty() {
+                        self.framed.write_all(&bytes).await?;
+                    }
                 }
                 ActiveStageOutput::GraphicsUpdate(region) => {
-                    let rx = region.left as u32;
-                    let ry = region.top as u32;
-                    let rw = region.width() as u32;
-                    let rh = region.height() as u32;
-                    let img_w = self.image.width() as usize;
-                    let data = self.image.data();
-                    let mut rect_rgba = Vec::with_capacity((rw as usize) * (rh as usize) * 4);
-                    for row in ry..(ry + rh) {
-                        let start = ((row as usize) * img_w + (rx as usize)) * 4;
-                        let end = start + (rw as usize) * 4;
-                        if end <= data.len() {
-                            rect_rgba.extend_from_slice(&data[start..end]);
+                    self.blit_region_to_publisher(region, publisher)?;
+                }
+                ActiveStageOutput::DeactivateAll(mut connection_activation) => {
+                    let mut buf = ironrdp::core::WriteBuf::new();
+                    loop {
+                        ironrdp_tokio::single_sequence_step(
+                            &mut self.framed,
+                            &mut *connection_activation,
+                            &mut buf,
+                        )
+                        .await
+                        .context("IronRDP DeactivateAll reactivation step failed")?;
+                        if let ConnectionActivationState::Finalized { desktop_size, .. } =
+                            connection_activation.state
+                        {
+                            if desktop_size.width != self.desktop_width
+                                || desktop_size.height != self.desktop_height
+                            {
+                                self.desktop_width = desktop_size.width;
+                                self.desktop_height = desktop_size.height;
+                                self.image = DecodedImage::new(
+                                    PixelFormat::RgbA32,
+                                    self.desktop_width,
+                                    self.desktop_height,
+                                );
+                            }
+                            break;
                         }
-                    }
-                    if rect_rgba.len() == (rw as usize) * (rh as usize) * 4 {
-                        publisher.blit_dirty_rect(rx, ry, rw, rh, &rect_rgba)?;
                     }
                 }
                 ActiveStageOutput::Terminate(reason) => {
@@ -307,6 +323,31 @@ impl LiveIronRdpSession {
         Ok(publisher.flush())
     }
 
+    fn blit_region_to_publisher(
+        &self,
+        region: ironrdp::pdu::geometry::InclusiveRectangle,
+        publisher: &mut RdpFramebufferPublisher,
+    ) -> Result<()> {
+        let rx = region.left as u32;
+        let ry = region.top as u32;
+        let rw = region.width() as u32;
+        let rh = region.height() as u32;
+        let img_w = self.image.width() as usize;
+        let data = self.image.data();
+        let mut rect_rgba = Vec::with_capacity((rw as usize) * (rh as usize) * 4);
+        for row in ry..(ry + rh) {
+            let start = ((row as usize) * img_w + (rx as usize)) * 4;
+            let end = start + (rw as usize) * 4;
+            if end <= data.len() {
+                rect_rgba.extend_from_slice(&data[start..end]);
+            }
+        }
+        if rect_rgba.len() == (rw as usize) * (rh as usize) * 4 {
+            publisher.blit_dirty_rect(rx, ry, rw, rh, &rect_rgba)?;
+        }
+        Ok(())
+    }
+
     /// Send translated keyboard scancode actions to the remote Windows host.
     pub async fn send_key_actions(&mut self, actions: &[KeyAction]) -> Result<()> {
         let events = encode_key_actions_fastpath(&mut self.input_db, actions);
@@ -315,11 +356,73 @@ impl LiveIronRdpSession {
             .process_fastpath_input(&mut self.image, &events)
             .context("encode Fast-Path input")?;
         for out in outputs {
-            if let ActiveStageOutput::ResponseFrame(bytes) = out {
+            if let ActiveStageOutput::ResponseFrame(bytes) = out
+                && !bytes.is_empty()
+            {
                 self.framed.write_all(&bytes).await?;
             }
         }
         Ok(())
+    }
+
+    /// Send any mouse/keyboard/wheel `RdpInputEvent` and publish pointer framebuffer updates if any.
+    pub async fn send_input_event(
+        &mut self,
+        event: RdpInputEvent,
+        publisher: &mut RdpFramebufferPublisher,
+    ) -> Result<Option<atelier_protocol::FrameReadySignal>> {
+        let ops: Vec<Operation> = match event {
+            RdpInputEvent::KeyActions(actions) => key_actions_to_ironrdp_ops(&actions),
+            RdpInputEvent::UnicodeChar { ch, press } => {
+                if press {
+                    vec![Operation::UnicodeKeyPressed(ch)]
+                } else {
+                    vec![Operation::UnicodeKeyReleased(ch)]
+                }
+            }
+            RdpInputEvent::MouseMove { x, y } => vec![Operation::MouseMove(MousePosition { x, y })],
+            RdpInputEvent::MouseButton { button, press } => {
+                let mb = match button {
+                    RdpMouseButton::Left => MouseButton::Left,
+                    RdpMouseButton::Middle => MouseButton::Middle,
+                    RdpMouseButton::Right => MouseButton::Right,
+                };
+                if press {
+                    vec![Operation::MouseButtonPressed(mb)]
+                } else {
+                    vec![Operation::MouseButtonReleased(mb)]
+                }
+            }
+            RdpInputEvent::MouseWheel { vertical, delta } => {
+                vec![Operation::WheelRotations(WheelRotations {
+                    is_vertical: vertical,
+                    rotation_units: delta,
+                })]
+            }
+        };
+
+        let fp_events: Vec<_> = self.input_db.apply(ops).into_iter().collect();
+        if fp_events.is_empty() {
+            return Ok(None);
+        }
+        let outputs = self
+            .active_stage
+            .process_fastpath_input(&mut self.image, &fp_events)
+            .context("encode Fast-Path input event")?;
+        for out in outputs {
+            match out {
+                ActiveStageOutput::ResponseFrame(bytes) => {
+                    if !bytes.is_empty() {
+                        self.framed.write_all(&bytes).await?;
+                    }
+                }
+                ActiveStageOutput::GraphicsUpdate(region) => {
+                    self.blit_region_to_publisher(region, publisher)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(publisher.flush())
     }
 
     pub fn is_finalized_activation_state(state: &ConnectionActivationState) -> bool {

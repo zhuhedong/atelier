@@ -26,17 +26,79 @@ impl KeyAction {
     }
 }
 
+/// Mouse button identifiers for RDP Fast-Path mouse injection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RdpMouseButton {
+    Left,
+    Middle,
+    Right,
+}
+
+/// Unified live input event sent from the Host `CanvasFrameSurface` to an active `LiveIronRdpSession`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RdpInputEvent {
+    KeyActions(Vec<KeyAction>),
+    UnicodeChar { ch: char, press: bool },
+    MouseMove { x: u16, y: u16 },
+    MouseButton { button: RdpMouseButton, press: bool },
+    MouseWheel { vertical: bool, delta: i16 },
+}
+
 /// Canonical PS/2 Set 1 scancodes used across RDP keyboard mapping.
 pub mod scancodes {
     pub const ESC: u8 = 0x01;
+    pub const KEY_1: u8 = 0x02;
+    pub const KEY_2: u8 = 0x03;
+    pub const KEY_3: u8 = 0x04;
+    pub const KEY_4: u8 = 0x05;
+    pub const KEY_5: u8 = 0x06;
+    pub const KEY_6: u8 = 0x07;
+    pub const KEY_7: u8 = 0x08;
+    pub const KEY_8: u8 = 0x09;
+    pub const KEY_9: u8 = 0x0A;
+    pub const KEY_0: u8 = 0x0B;
+    pub const MINUS: u8 = 0x0C;
+    pub const EQUALS: u8 = 0x0D;
+    pub const BACKSPACE: u8 = 0x0E;
     pub const TAB: u8 = 0x0F;
     pub const ENTER: u8 = 0x1C;
     pub const LCTRL: u8 = 0x1D;
+    pub const LBRACKET: u8 = 0x1A;
+    pub const RBRACKET: u8 = 0x1B;
+    pub const SEMICOLON: u8 = 0x27;
+    pub const QUOTE: u8 = 0x28;
+    pub const GRAVE: u8 = 0x29;
     pub const LSHIFT: u8 = 0x2A;
+    pub const BACKSLASH: u8 = 0x2B;
+    pub const COMMA: u8 = 0x33;
+    pub const PERIOD: u8 = 0x34;
+    pub const SLASH: u8 = 0x35;
     pub const LALT: u8 = 0x38;
     pub const SPACE: u8 = 0x39;
-    pub const LWIN_EXT: u8 = 0x5B;
+    pub const F1: u8 = 0x3B;
+    pub const F2: u8 = 0x3C;
+    pub const F3: u8 = 0x3D;
+    pub const F4: u8 = 0x3E;
+    pub const F5: u8 = 0x3F;
+    pub const F6: u8 = 0x40;
+    pub const F7: u8 = 0x41;
+    pub const F8: u8 = 0x42;
+    pub const F9: u8 = 0x43;
+    pub const F10: u8 = 0x44;
+    pub const F11: u8 = 0x57;
+    pub const F12: u8 = 0x58;
+    pub const HOME_EXT: u8 = 0x47;
+    pub const UP_EXT: u8 = 0x48;
+    pub const PAGEUP_EXT: u8 = 0x49;
+    pub const LEFT_EXT: u8 = 0x4B;
+    pub const RIGHT_EXT: u8 = 0x4D;
+    pub const END_EXT: u8 = 0x4F;
+    pub const DOWN_EXT: u8 = 0x50;
+    pub const PAGEDOWN_EXT: u8 = 0x51;
+    pub const INSERT_EXT: u8 = 0x52;
     pub const DELETE_EXT: u8 = 0x53;
+    pub const LWIN_EXT: u8 = 0x5B;
 
     pub const KEY_Q: u8 = 0x10;
     pub const KEY_W: u8 = 0x11;
@@ -120,11 +182,57 @@ pub fn logical_key_to_scancode(key: &str) -> Option<(u8, bool)> {
         "x" => (scancodes::KEY_X, false),
         "y" => (scancodes::KEY_Y, false),
         "z" => (scancodes::KEY_Z, false),
+        "0" | ")" => (scancodes::KEY_0, false),
+        "1" | "!" => (scancodes::KEY_1, false),
+        "2" | "@" => (scancodes::KEY_2, false),
+        "3" | "#" => (scancodes::KEY_3, false),
+        "4" | "$" => (scancodes::KEY_4, false),
+        "5" | "%" => (scancodes::KEY_5, false),
+        "6" | "^" => (scancodes::KEY_6, false),
+        "7" | "&" => (scancodes::KEY_7, false),
+        "8" | "*" => (scancodes::KEY_8, false),
+        "9" | "(" => (scancodes::KEY_9, false),
+        "-" | "_" => (scancodes::MINUS, false),
+        "=" | "+" => (scancodes::EQUALS, false),
+        "[" | "{" => (scancodes::LBRACKET, false),
+        "]" | "}" => (scancodes::RBRACKET, false),
+        "\\" | "|" => (scancodes::BACKSLASH, false),
+        ";" | ":" => (scancodes::SEMICOLON, false),
+        "'" | "\"" => (scancodes::QUOTE, false),
+        "`" | "~" => (scancodes::GRAVE, false),
+        "," | "<" => (scancodes::COMMA, false),
+        "." | ">" => (scancodes::PERIOD, false),
+        "/" | "?" => (scancodes::SLASH, false),
+        "backspace" => (scancodes::BACKSPACE, false),
         "esc" | "escape" => (scancodes::ESC, false),
         "tab" => (scancodes::TAB, false),
         "enter" | "return" => (scancodes::ENTER, false),
         "space" | " " => (scancodes::SPACE, false),
+        "up" | "arrowup" => (scancodes::UP_EXT, true),
+        "down" | "arrowdown" => (scancodes::DOWN_EXT, true),
+        "left" | "arrowleft" => (scancodes::LEFT_EXT, true),
+        "right" | "arrowright" => (scancodes::RIGHT_EXT, true),
+        "home" => (scancodes::HOME_EXT, true),
+        "end" => (scancodes::END_EXT, true),
+        "pageup" => (scancodes::PAGEUP_EXT, true),
+        "pagedown" => (scancodes::PAGEDOWN_EXT, true),
+        "insert" => (scancodes::INSERT_EXT, true),
         "delete" | "del" => (scancodes::DELETE_EXT, true),
+        "f1" => (scancodes::F1, false),
+        "f2" => (scancodes::F2, false),
+        "f3" => (scancodes::F3, false),
+        "f4" => (scancodes::F4, false),
+        "f5" => (scancodes::F5, false),
+        "f6" => (scancodes::F6, false),
+        "f7" => (scancodes::F7, false),
+        "f8" => (scancodes::F8, false),
+        "f9" => (scancodes::F9, false),
+        "f10" => (scancodes::F10, false),
+        "f11" => (scancodes::F11, false),
+        "f12" => (scancodes::F12, false),
+        "control" | "ctrl" => (scancodes::LCTRL, false),
+        "alt" | "option" => (scancodes::LALT, false),
+        "shift" => (scancodes::LSHIFT, false),
         "win" | "super" | "meta" => (scancodes::LWIN_EXT, true),
         _ => return None,
     };

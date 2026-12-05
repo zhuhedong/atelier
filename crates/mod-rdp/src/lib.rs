@@ -33,8 +33,8 @@ pub use ironrdp_session::{
     quality_to_performance_flags, verify_tofu_fingerprint,
 };
 pub use keymap::{
-    HostKeyModifiers, KeyAction, RdpKeymapConfig, ctrl_alt_del_sequence, logical_key_to_scancode,
-    scancodes, translate_chord, win_key_sequence,
+    HostKeyModifiers, KeyAction, RdpInputEvent, RdpKeymapConfig, RdpMouseButton,
+    ctrl_alt_del_sequence, logical_key_to_scancode, scancodes, translate_chord, win_key_sequence,
 };
 pub use native_fallback::{
     NativeLaunchPlan, generate_safe_rdp_file, prepare_native_launch, spawn_native_client,

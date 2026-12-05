@@ -10,10 +10,11 @@ use gpui_component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_f
 use image::{Frame, RgbaImage};
 use mod_rdp::{
     ClipboardPolicy, HostKeyModifiers, KeyAction, LiveIronRdpSession, RdpAsset, RdpAssetStore,
-    RdpDialTarget, RdpDisplayMode, RdpFramebufferPublisher, RdpKeymapConfig, RdpQualityPreset,
-    RdpdrFolderPolicy, ctrl_alt_del_sequence, parse_rdp_file, parse_rdp_uri,
-    prepare_native_launch, preview_fastpath_event_count, spawn_native_client,
-    swizzle_rgba_to_bgra_in_place, translate_chord, win_key_sequence,
+    RdpDialTarget, RdpDisplayMode, RdpFramebufferPublisher, RdpInputEvent, RdpKeymapConfig,
+    RdpMouseButton, RdpQualityPreset, RdpdrFolderPolicy, ctrl_alt_del_sequence,
+    logical_key_to_scancode, parse_rdp_file, parse_rdp_uri, prepare_native_launch,
+    preview_fastpath_event_count, spawn_native_client, swizzle_rgba_to_bgra_in_place,
+    translate_chord, win_key_sequence,
 };
 use smallvec::smallvec;
 use std::path::PathBuf;
@@ -70,8 +71,12 @@ pub struct RdpWorkspaceState {
 
     // Active background session control (either IronRDP live or SHM preview)
     pub stop_flag: Option<Arc<AtomicBool>>,
-    pub key_tx: Option<mpsc::UnboundedSender<Vec<KeyAction>>>,
+    pub input_tx: Option<mpsc::UnboundedSender<RdpInputEvent>>,
     pub telemetry: Arc<Mutex<RdpFrameTelemetry>>,
+
+    // Interactive canvas focus & bounds for exact mouse coordinate projection
+    pub canvas_focus: FocusHandle,
+    pub canvas_bounds: Arc<Mutex<Bounds<Pixels>>>,
 
     // GPUI VRAM-safe RenderImage cache (always calls `window.drop_image` on replace!)
     cached_frame_seq: u64,
@@ -139,8 +144,10 @@ impl RdpWorkspaceState {
             portal_import_input,
             rdpdr_dir_input,
             stop_flag: None,
-            key_tx: None,
+            input_tx: None,
             telemetry: Arc::new(Mutex::new(RdpFrameTelemetry::default())),
+            canvas_focus: cx.focus_handle(),
+            canvas_bounds: Arc::new(Mutex::new(Bounds::default())),
             cached_frame_seq: 0,
             cached_shm_path: None,
             shm_reader: None,
@@ -184,7 +191,7 @@ impl RdpWorkspaceState {
         if let Some(flag) = self.stop_flag.take() {
             flag.store(true, Ordering::Relaxed);
         }
-        self.key_tx = None;
+        self.input_tx = None;
         if let Ok(mut t) = self.telemetry.lock() {
             t.mode_label = "已断开".into();
             t.status_text = "会话已停止，SHM 缓冲与连接已清理".into();
@@ -361,9 +368,9 @@ impl RdpWorkspaceState {
             .temp_dir
             .join(format!("rdp_live_{}.shm", uuid::Uuid::new_v4()));
         let stop = Arc::new(AtomicBool::new(false));
-        let (key_tx, mut key_rx) = mpsc::unbounded_channel::<Vec<KeyAction>>();
+        let (input_tx, mut input_rx) = mpsc::unbounded_channel::<RdpInputEvent>();
         self.stop_flag = Some(stop.clone());
-        self.key_tx = Some(key_tx);
+        self.input_tx = Some(input_tx);
         self.cached_frame_seq = 0;
         self.cached_shm_path = None;
         self.shm_reader = None;
@@ -433,18 +440,12 @@ impl RdpWorkspaceState {
                             }
                             wake.notify_waiters();
 
+                            let mut cur_w = w;
+                            let mut cur_h = h;
                             while !stop.load(Ordering::Relaxed) {
                                 tokio::select! {
-                                    Some(actions) = key_rx.recv() => {
-                                        if let Err(err) = session.send_key_actions(&actions).await {
-                                            if let Ok(mut t) = telemetry.lock() {
-                                                t.status_text = format!("键鼠发送异常：{err}");
-                                            }
-                                            wake.notify_waiters();
-                                        }
-                                    }
-                                    res = session.step_and_publish(&mut publisher) => {
-                                        match res {
+                                    Some(evt) = input_rx.recv() => {
+                                        match session.send_input_event(evt, &mut publisher).await {
                                             Ok(Some(sig)) => {
                                                 if let Ok(mut t) = telemetry.lock() {
                                                     t.seq = sig.frame_seq;
@@ -453,6 +454,49 @@ impl RdpWorkspaceState {
                                                 wake.notify_waiters();
                                             }
                                             Ok(None) => {}
+                                            Err(err) => {
+                                                if let Ok(mut t) = telemetry.lock() {
+                                                    t.status_text = format!("键鼠发送异常：{err}");
+                                                }
+                                                wake.notify_waiters();
+                                            }
+                                        }
+                                    }
+                                    res = session.step_and_publish(&mut publisher) => {
+                                        match res {
+                                            Ok(Some(sig)) => {
+                                                if let Ok(mut t) = telemetry.lock() {
+                                                    t.seq = sig.frame_seq;
+                                                    t.width = sig.width;
+                                                    t.height = sig.height;
+                                                    t.dirty_rect_count = sig.dirty_rects.len();
+                                                }
+                                                wake.notify_waiters();
+                                            }
+                                            Ok(None) => {
+                                                // If DeactivateAll resized the remote desktop, recreate SHM buffer
+                                                let sw = session.desktop_width as u32;
+                                                let sh = session.desktop_height as u32;
+                                                if (sw != cur_w || sh != cur_h) && sw > 0 && sh > 0 {
+                                                    let new_shm = shm_path.with_file_name(format!(
+                                                        "rdp_live_{}x{}_{}.shm",
+                                                        sw,
+                                                        sh,
+                                                        uuid::Uuid::new_v4()
+                                                    ));
+                                                    if let Ok(new_pub) = RdpFramebufferPublisher::create("rdp-live", &new_shm, sw, sh) {
+                                                        publisher = new_pub;
+                                                        cur_w = sw;
+                                                        cur_h = sh;
+                                                        if let Ok(mut t) = telemetry.lock() {
+                                                            t.shm_path = Some(new_shm);
+                                                            t.width = sw;
+                                                            t.height = sh;
+                                                        }
+                                                        wake.notify_waiters();
+                                                    }
+                                                }
+                                            }
                                             Err(err) => {
                                                 if let Ok(mut t) = telemetry.lock() {
                                                     t.mode_label = "连接中断".into();
@@ -562,8 +606,8 @@ impl RdpWorkspaceState {
             })
             .collect();
 
-        if let Some(tx) = &self.key_tx
-            && tx.send(actions).is_ok()
+        if let Some(tx) = &self.input_tx
+            && tx.send(RdpInputEvent::KeyActions(actions)).is_ok()
         {
             self.feedback = format!(
                 "已向活跃 IronRDP 会话发送 `{label}`（{encoded_count} 个 Fast-Path 帧：[{}]）",
@@ -575,6 +619,71 @@ impl RdpWorkspaceState {
                 if self.keymap.mac_cmd_to_ctrl { "开" } else { "关" },
                 sc_desc.join(" ")
             );
+        }
+    }
+
+    /// Project a window mouse point into remote RDP desktop coordinates using `ObjectFit::Contain` math.
+    pub fn project_point_to_rdp(&self, pos: Point<Pixels>) -> Option<(u16, u16)> {
+        let (rdp_w, rdp_h) = self
+            .telemetry
+            .lock()
+            .ok()
+            .map(|t| (t.width as f32, t.height as f32))?;
+        if rdp_w <= 1.0 || rdp_h <= 1.0 {
+            return None;
+        }
+        let bounds = self.canvas_bounds.lock().ok().map(|g| *g)?;
+        let bw: f32 = bounds.size.width.into();
+        let bh: f32 = bounds.size.height.into();
+        if bw <= 1.0 || bh <= 1.0 {
+            return None;
+        }
+        let scale = (bw / rdp_w).min(bh / rdp_h);
+        let draw_w = rdp_w * scale;
+        let draw_h = rdp_h * scale;
+        let ox: f32 = bounds.origin.x.into();
+        let oy: f32 = bounds.origin.y.into();
+        let px: f32 = pos.x.into();
+        let py: f32 = pos.y.into();
+        let rx = ((px - (ox + (bw - draw_w) * 0.5)) / scale).clamp(0.0, rdp_w - 1.0) as u16;
+        let ry = ((py - (oy + (bh - draw_h) * 0.5)) / scale).clamp(0.0, rdp_h - 1.0) as u16;
+        Some((rx, ry))
+    }
+
+    pub fn send_live_input(&self, event: RdpInputEvent) {
+        if let Some(tx) = &self.input_tx {
+            let _ = tx.send(event);
+        }
+    }
+
+    pub fn handle_canvas_key(&self, ks: &Keystroke, press: bool) {
+        if self.input_tx.is_none() {
+            return;
+        }
+        // If macOS ergonomic Cmd->Ctrl shortcut on key down, emit full translated chord
+        if press && self.keymap.mac_cmd_to_ctrl && ks.modifiers.platform {
+            let mods = HostKeyModifiers {
+                cmd: true,
+                ctrl: ks.modifiers.control,
+                alt: ks.modifiers.alt,
+                shift: ks.modifiers.shift,
+            };
+            if let Some(seq) = translate_chord(self.keymap, &ks.key, mods) {
+                self.send_live_input(RdpInputEvent::KeyActions(seq));
+                return;
+            }
+        }
+        if let Some((sc, ext)) = logical_key_to_scancode(&ks.key) {
+            let act = if press {
+                KeyAction::press(sc, ext)
+            } else {
+                KeyAction::release(sc, ext)
+            };
+            self.send_live_input(RdpInputEvent::KeyActions(vec![act]));
+        } else if let Some(ch_str) = &ks.key_char {
+            for ch in ch_str.chars() {
+                self.send_live_input(RdpInputEvent::UnicodeChar { ch, press });
+            }
         }
     }
 
@@ -1006,41 +1115,131 @@ pub fn render_rdp(app: &AtelierApp, cx: &mut Context<AtelierApp>) -> AnyElement 
                     .child(banner_txt),
             )
         })
-        .child(div().flex_1().w_full().overflow_hidden().child(
-            if let Some(render_img) = &rdp.current_render_image {
-                img(render_img.clone())
-                    .object_fit(ObjectFit::Contain)
-                    .size_full()
-                    .into_any_element()
-            } else {
-                v_flex()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .p_6()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_semibold()
-                            .text_color(rgb(0xE2E8F0))
-                            .child("CanvasFrameSurface · 等待 RDP 帧流"),
+        .child({
+            let bounds_ref = rdp.canvas_bounds.clone();
+            div()
+                .id("rdp-interactive-surface")
+                .relative()
+                .flex_1()
+                .w_full()
+                .overflow_hidden()
+                .track_focus(&rdp.canvas_focus)
+                .on_mouse_move(cx.listener(|this, evt: &MouseMoveEvent, _, _| {
+                    if let Some((x, y)) = this.rdp.project_point_to_rdp(evt.position) {
+                        this.rdp.send_live_input(RdpInputEvent::MouseMove { x, y });
+                    }
+                }))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, evt: &MouseDownEvent, window, _| {
+                    window.focus(&this.rdp.canvas_focus);
+                    if let Some((x, y)) = this.rdp.project_point_to_rdp(evt.position) {
+                        this.rdp.send_live_input(RdpInputEvent::MouseMove { x, y });
+                        this.rdp.send_live_input(RdpInputEvent::MouseButton {
+                            button: RdpMouseButton::Left,
+                            press: true,
+                        });
+                    }
+                }))
+                .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| {
+                    this.rdp.send_live_input(RdpInputEvent::MouseButton {
+                        button: RdpMouseButton::Left,
+                        press: false,
+                    });
+                }))
+                .on_mouse_down(MouseButton::Right, cx.listener(|this, evt: &MouseDownEvent, window, _| {
+                    window.focus(&this.rdp.canvas_focus);
+                    if let Some((x, y)) = this.rdp.project_point_to_rdp(evt.position) {
+                        this.rdp.send_live_input(RdpInputEvent::MouseMove { x, y });
+                        this.rdp.send_live_input(RdpInputEvent::MouseButton {
+                            button: RdpMouseButton::Right,
+                            press: true,
+                        });
+                    }
+                }))
+                .on_mouse_up(MouseButton::Right, cx.listener(|this, _, _, _| {
+                    this.rdp.send_live_input(RdpInputEvent::MouseButton {
+                        button: RdpMouseButton::Right,
+                        press: false,
+                    });
+                }))
+                .on_mouse_down(MouseButton::Middle, cx.listener(|this, evt: &MouseDownEvent, window, _| {
+                    window.focus(&this.rdp.canvas_focus);
+                    if let Some((x, y)) = this.rdp.project_point_to_rdp(evt.position) {
+                        this.rdp.send_live_input(RdpInputEvent::MouseMove { x, y });
+                        this.rdp.send_live_input(RdpInputEvent::MouseButton {
+                            button: RdpMouseButton::Middle,
+                            press: true,
+                        });
+                    }
+                }))
+                .on_mouse_up(MouseButton::Middle, cx.listener(|this, _, _, _| {
+                    this.rdp.send_live_input(RdpInputEvent::MouseButton {
+                        button: RdpMouseButton::Middle,
+                        press: false,
+                    });
+                }))
+                .on_scroll_wheel(cx.listener(|this, evt: &ScrollWheelEvent, _, _| {
+                    let delta = evt.delta.pixel_delta(px(16.0));
+                    let dy: f32 = delta.y.into();
+                    if dy.abs() > 0.1 {
+                        let units = if dy > 0.0 { 1 } else { -1 };
+                        this.rdp.send_live_input(RdpInputEvent::MouseWheel {
+                            vertical: true,
+                            delta: units,
+                        });
+                    }
+                }))
+                .on_key_down(cx.listener(|this, evt: &KeyDownEvent, _, _| {
+                    this.rdp.handle_canvas_key(&evt.keystroke, true);
+                }))
+                .on_key_up(cx.listener(|this, evt: &KeyUpEvent, _, _| {
+                    this.rdp.handle_canvas_key(&evt.keystroke, false);
+                }))
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            if let Ok(mut b) = bounds_ref.lock() {
+                                *b = bounds;
+                            }
+                        },
+                        |_, _, _, _| {},
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(0x94A3B8))
-                            .child(telem.status_text.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(0x64748B))
-                            .child("提示：填入真实 Windows IP/账号密码点「IronRDP 直连」，或点「SHM 预览帧流」验证零拷贝画布，或点「本机 mstsc 兜底」拉起系统远程桌面"),
-                    )
-                    .into_any_element()
-            },
-        ));
+                    .absolute()
+                    .inset_0(),
+                )
+                .child(if let Some(render_img) = &rdp.current_render_image {
+                    img(render_img.clone())
+                        .object_fit(ObjectFit::Contain)
+                        .size_full()
+                        .into_any_element()
+                } else {
+                    v_flex()
+                        .size_full()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .p_6()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_semibold()
+                                .text_color(rgb(0xE2E8F0))
+                                .child("CanvasFrameSurface · 等待 RDP 帧流"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x94A3B8))
+                                .child(telem.status_text.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x64748B))
+                                .child("提示：填入目标主机与密码点「IronRDP 直连」（连接后直接点击画布即可键鼠操作），或点「本机 mstsc 兜底」"),
+                        )
+                        .into_any_element()
+                })
+        });
 
     let main_pane = v_flex()
         .flex_1()
