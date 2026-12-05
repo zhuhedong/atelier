@@ -18,4 +18,13 @@ pub mod secrets;
 pub mod sidecar;
 pub mod workbench;
 
-pub use sidecar::{db_manifest, run_db_sidecar};
+pub use connections::{AiSampleMode, ConnectionStore, DbConnectionEntry, env_level};
+pub use dialect::Dialect;
+pub use driver_hub::{
+    DriverHub, DriverHubConfig, DriverInstaller, DriverSpawner, HubError, InMemorySpawner, Page,
+    ProcessSpawner, RequestOptions, SchemaSnapshot, SpawnedDriver, TunnelProvider,
+};
+pub use error::DbError;
+pub use secrets::{NoSecrets, SecretSource, VaultSecretSource};
+pub use sidecar::{db_manifest, run_db_sidecar, run_db_sidecar_with_hub};
+pub use workbench::{DbWorkbench, RunOptions, ScriptRun, StatementOutcome};
