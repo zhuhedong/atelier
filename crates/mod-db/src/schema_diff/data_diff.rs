@@ -302,18 +302,68 @@ fn key_repr(v: &DbValue) -> String {
     }
 }
 
-/// Pure diff of two row sets sharing `cols` (key columns at `key_idx`).
+/// How key values are matched: only declared numeric keys are compared numerically (`1` and
+/// `1.0` match), UUID keys case-insensitively; every other key keeps its exact text (`1` and
+/// `01` are different keys).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyKind {
+    Numeric,
+    Uuid,
+    Exact,
+}
+
+impl KeyKind {
+    pub fn of(d: Dialect, data_type: &str) -> Self {
+        match parse_type(d, data_type) {
+            t if t.is_numeric() => Self::Numeric,
+            LogicalType::Uuid => Self::Uuid,
+            _ => Self::Exact,
+        }
+    }
+}
+
+fn key_repr_as(v: &DbValue, kind: KeyKind) -> String {
+    match (kind, v) {
+        (KeyKind::Numeric, _) => key_repr(v),
+        (KeyKind::Uuid, DbValue::Text(s) | DbValue::Uuid(s)) => format!("s:{}", s.to_lowercase()),
+        (_, DbValue::Text(s)) => format!("t:{s}"),
+        _ => key_repr(v),
+    }
+}
+
+fn collision(side: &str, key: &[DbValue]) -> DbError {
+    DbError::Invalid(format!(
+        "two {side} rows share the key {key:?} after normalisation; refusing to diff (no sync plan)"
+    ))
+}
+
+/// Pure diff of two row sets sharing `cols` (key columns at `key_idx`, matched per
+/// `key_kinds`, missing kinds are [`KeyKind::Exact`]). Two rows of one side mapping to the
+/// same key is an error: pairing them would report wrong inserts and deletes.
 pub fn diff_rows(
     cols: &[String],
     key_idx: &[usize],
+    key_kinds: &[KeyKind],
     src: &[Vec<DbValue>],
     dst: &[Vec<DbValue>],
-) -> DataDiff {
-    let key_of = |r: &[DbValue]| key_idx.iter().map(|&i| key_repr(&r[i])).collect::<Vec<_>>();
+) -> Result<DataDiff, DbError> {
+    let key_of = |r: &[DbValue]| {
+        key_idx
+            .iter()
+            .enumerate()
+            .map(|(n, &i)| key_repr_as(&r[i], key_kinds.get(n).copied().unwrap_or(KeyKind::Exact)))
+            .collect::<Vec<_>>()
+    };
+    let key_vals = |r: &[DbValue]| key_idx.iter().map(|&i| r[i].clone()).collect::<Vec<_>>();
     let mut dst_map: HashMap<Vec<String>, usize> = HashMap::with_capacity(dst.len());
     for (i, r) in dst.iter().enumerate() {
-        dst_map.entry(key_of(r)).or_insert(i);
+        if dst_map.insert(key_of(r), i).is_some() {
+            return Err(collision("target", &key_vals(r)));
+        }
     }
+    let mut src_keys: std::collections::HashSet<Vec<String>> =
+        std::collections::HashSet::with_capacity(src.len());
     let mut out = DataDiff {
         columns: cols.to_vec(),
         key_columns: key_idx.iter().map(|&i| cols[i].clone()).collect(),
@@ -321,7 +371,11 @@ pub fn diff_rows(
     };
     let mut matched = vec![false; dst.len()];
     for s in src {
-        match dst_map.get(&key_of(s)) {
+        let k = key_of(s);
+        if !src_keys.insert(k.clone()) {
+            return Err(collision("source", &key_vals(s)));
+        }
+        match dst_map.get(&k) {
             None => out.only_in_source.push(s.clone()),
             Some(&j) => {
                 matched[j] = true;
@@ -331,11 +385,10 @@ pub fn diff_rows(
     }
     for (j, d) in dst.iter().enumerate() {
         if !matched[j] {
-            out.only_in_target
-                .push(key_idx.iter().map(|&i| d[i].clone()).collect());
+            out.only_in_target.push(key_vals(d));
         }
     }
-    out
+    Ok(out)
 }
 
 fn compare_pair(
@@ -490,11 +543,21 @@ pub async fn diff_table_data(
         select_sql(dd, dst_table, &cols, &keys),
         o.page_size,
     );
+    let key_kinds: Vec<KeyKind> = keys
+        .iter()
+        .map(|k| {
+            schema
+                .columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(k))
+                .map_or(KeyKind::Exact, |c| KeyKind::of(sd, &c.data_type))
+        })
+        .collect();
     let (mut srows, mut drows) = (Vec::new(), Vec::new());
     let s_done = sp.collect(&mut srows, o.max_in_memory_rows).await?;
     let d_done = dp.collect(&mut drows, o.max_in_memory_rows).await?;
     if s_done && d_done {
-        let mut diff = diff_rows(&cols, &key_idx, &srows, &drows);
+        let mut diff = diff_rows(&cols, &key_idx, &key_kinds, &srows, &drows)?;
         diff.table = dst_table.to_string();
         return Ok(diff);
     }
@@ -538,42 +601,61 @@ pub async fn diff_table_data(
             None => p.next().await,
         }
     };
+    let key_ord = |a: &DbValue, b: &DbValue| match (a, b) {
+        (DbValue::Uuid(a) | DbValue::Text(a), DbValue::Uuid(b) | DbValue::Text(b)) => {
+            a.to_lowercase().cmp(&b.to_lowercase())
+        }
+        (a, b) => cmp_db_values(a, b),
+    };
+    let check = |prev: &mut Option<DbValue>, cur: &Option<Vec<DbValue>>, side: &str| {
+        if let Some(r) = cur {
+            if prev
+                .as_ref()
+                .is_some_and(|p| key_ord(p, &r[k]) == Ordering::Equal)
+            {
+                return Err(collision(side, std::slice::from_ref(&r[k])));
+            }
+            *prev = Some(r[k].clone());
+        }
+        Ok(())
+    };
+    let (mut prev_s, mut prev_d) = (None, None);
     let mut s = next_s(&mut s_iter, &mut sp).await?;
+    check(&mut prev_s, &s, "source")?;
     let mut d = next_s(&mut d_iter, &mut dp).await?;
+    check(&mut prev_d, &d, "target")?;
     loop {
         match (&s, &d) {
             (None, None) => break,
             (Some(sr), None) => {
                 out.only_in_source.push(sr.clone());
                 s = next_s(&mut s_iter, &mut sp).await?;
+                check(&mut prev_s, &s, "source")?;
             }
             (None, Some(dr)) => {
                 out.only_in_target.push(vec![dr[k].clone()]);
                 d = next_s(&mut d_iter, &mut dp).await?;
+                check(&mut prev_d, &d, "target")?;
             }
-            (Some(sr), Some(dr)) => {
-                let ord = match (&sr[k], &dr[k]) {
-                    (DbValue::Uuid(a) | DbValue::Text(a), DbValue::Uuid(b) | DbValue::Text(b)) => {
-                        a.to_lowercase().cmp(&b.to_lowercase())
-                    }
-                    (a, b) => cmp_db_values(a, b),
-                };
-                match ord {
-                    Ordering::Less => {
-                        out.only_in_source.push(sr.clone());
-                        s = next_s(&mut s_iter, &mut sp).await?;
-                    }
-                    Ordering::Greater => {
-                        out.only_in_target.push(vec![dr[k].clone()]);
-                        d = next_s(&mut d_iter, &mut dp).await?;
-                    }
-                    Ordering::Equal => {
-                        compare_pair(&cols, &key_idx, sr, dr, &mut out);
-                        s = next_s(&mut s_iter, &mut sp).await?;
-                        d = next_s(&mut d_iter, &mut dp).await?;
-                    }
+            (Some(sr), Some(dr)) => match key_ord(&sr[k], &dr[k]) {
+                Ordering::Less => {
+                    out.only_in_source.push(sr.clone());
+                    s = next_s(&mut s_iter, &mut sp).await?;
+                    check(&mut prev_s, &s, "source")?;
                 }
-            }
+                Ordering::Greater => {
+                    out.only_in_target.push(vec![dr[k].clone()]);
+                    d = next_s(&mut d_iter, &mut dp).await?;
+                    check(&mut prev_d, &d, "target")?;
+                }
+                Ordering::Equal => {
+                    compare_pair(&cols, &key_idx, sr, dr, &mut out);
+                    s = next_s(&mut s_iter, &mut sp).await?;
+                    check(&mut prev_s, &s, "source")?;
+                    d = next_s(&mut d_iter, &mut dp).await?;
+                    check(&mut prev_d, &d, "target")?;
+                }
+            },
         }
     }
     Ok(out)
@@ -763,7 +845,7 @@ mod tests {
             row(4, "d", "4"),
             row(9, "z", "9"),
         ];
-        let diff = diff_rows(&cols, &[0], &src, &dst);
+        let diff = diff_rows(&cols, &[0], &[KeyKind::Numeric], &src, &dst).unwrap();
         assert_eq!(diff.identical, 2);
         assert_eq!(diff.only_in_source, vec![row(3, "c", "3.00")]);
         assert_eq!(diff.only_in_target, vec![vec![V::Int64(9)]]);
@@ -798,7 +880,55 @@ mod tests {
             row(3, "c", "3"),
             row(4, "d", "4"),
         ];
-        assert!(diff_rows(&cols, &[0], &src, &synced).is_identical());
+        assert!(
+            diff_rows(&cols, &[0], &[KeyKind::Numeric], &src, &synced)
+                .unwrap()
+                .is_identical()
+        );
+    }
+
+    #[test]
+    fn text_keys_keep_their_exact_value() {
+        let cols: Vec<String> = vec!["code".into(), "v".into()];
+        let rows = vec![
+            vec![V::Text("1".into()), V::Text("a".into())],
+            vec![V::Text("01".into()), V::Text("b".into())],
+        ];
+        let diff = diff_rows(&cols, &[0], &[KeyKind::Exact], &rows, &rows).unwrap();
+        assert!(diff.is_identical(), "{diff:?}");
+        assert_eq!(diff.identical, 2);
+        let plan = plan_data_sync(&diff, Dialect::Sqlite, "t", true);
+        assert!(plan.statements.is_empty());
+        assert_eq!(
+            diff_rows(&cols, &[0], &[], &rows, &rows).unwrap().identical,
+            2,
+            "missing kinds default to exact matching"
+        );
+
+        let err = diff_rows(&cols, &[0], &[KeyKind::Numeric], &rows, &rows).unwrap_err();
+        assert!(err.to_string().contains("share the key"), "{err}");
+        let one = vec![rows[0].clone()];
+        assert!(diff_rows(&cols, &[0], &[KeyKind::Numeric], &rows, &one).is_err());
+        assert!(diff_rows(&cols, &[0], &[KeyKind::Numeric], &one, &rows).is_err());
+
+        let uuid = |s: &str| vec![V::Text(s.into()), V::Text("x".into())];
+        let d = diff_rows(
+            &cols,
+            &[0],
+            &[KeyKind::Uuid],
+            &[uuid("ABC-1")],
+            &[uuid("abc-1")],
+        )
+        .unwrap();
+        assert!(d.is_identical());
+        assert_eq!(KeyKind::of(Dialect::Postgres, "integer"), KeyKind::Numeric);
+        assert_eq!(
+            KeyKind::of(Dialect::MySql, "decimal(10,0)"),
+            KeyKind::Numeric
+        );
+        assert_eq!(KeyKind::of(Dialect::Postgres, "uuid"), KeyKind::Uuid);
+        assert_eq!(KeyKind::of(Dialect::Sqlite, "TEXT"), KeyKind::Exact);
+        assert_eq!(KeyKind::of(Dialect::MySql, "varchar(20)"), KeyKind::Exact);
     }
 
     #[tokio::test]
@@ -941,5 +1071,110 @@ mod tests {
                 .any(|(s, ..)| s == "SELECT \"id\", \"v\" FROM \"t\" ORDER BY \"id\"")
         );
         assert!(seen.iter().any(|(_, _, off, _)| *off == 4));
+    }
+
+    #[tokio::test]
+    async fn ordered_merge_rejects_duplicate_keys() {
+        use atelier_db_proto::{
+            ColumnDef, DbDriverRequest, DbDriverResponse, QueryColumn, QueryResultPage,
+            TableSchema, read_driver_msg, write_driver_msg,
+        };
+        use std::sync::Arc;
+        let spawner = Arc::new(crate::driver_hub::InMemorySpawner::new(|id, stream| {
+            let caps = caps(id);
+            let ids: Vec<i64> = if id == "drv-sqlite" {
+                vec![1, 2, 3]
+            } else {
+                vec![1, 2, 2, 3]
+            };
+            tokio::spawn(async move {
+                let (mut r, mut w) = tokio::io::split(stream);
+                while let Ok(Some(req)) = read_driver_msg::<_, DbDriverRequest>(&mut r).await {
+                    let resp = match req {
+                        DbDriverRequest::Capabilities => {
+                            DbDriverResponse::Capabilities(caps.clone())
+                        }
+                        DbDriverRequest::DescribeTable { table, .. } => {
+                            DbDriverResponse::TableDetail(TableSchema {
+                                database: "main".into(),
+                                name: table,
+                                engine: None,
+                                row_estimate: None,
+                                comment: None,
+                                columns: vec![ColumnDef {
+                                    name: "id".into(),
+                                    data_type: "INTEGER".into(),
+                                    nullable: false,
+                                    primary_key: true,
+                                    default_expr: None,
+                                    comment: None,
+                                }],
+                                indexes: vec![],
+                                foreign_keys: vec![],
+                            })
+                        }
+                        DbDriverRequest::ExecuteQuery { limit, offset, .. } => {
+                            let rows: Vec<Vec<V>> = ids
+                                .iter()
+                                .skip(offset)
+                                .take(limit)
+                                .map(|&i| vec![V::Int64(i)])
+                                .collect();
+                            DbDriverResponse::QueryResult(QueryResultPage {
+                                columns: vec![QueryColumn {
+                                    name: "id".into(),
+                                    type_name: "INTEGER".into(),
+                                    comment: None,
+                                }],
+                                has_more: offset + rows.len() < ids.len(),
+                                rows,
+                                affected_rows: 0,
+                                elapsed_ms: 0,
+                                executed_sql: String::new(),
+                            })
+                        }
+                        _ => DbDriverResponse::Error {
+                            code: "unsupported".into(),
+                            message: String::new(),
+                        },
+                    };
+                    if write_driver_msg(&mut w, &resp).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }));
+        let hub = crate::driver_hub::DriverHub::new(test_cfg(), Arc::new(NoSecrets))
+            .with_spawner(spawner);
+        let src = crate::connections::tests::config("s", "drv-sqlite", "dev");
+        let dst = crate::connections::tests::config("d", "drv-postgres", "dev");
+        for max in [200_000, 1] {
+            let o = DataDiffOptions {
+                page_size: 2,
+                max_in_memory_rows: max,
+                ..Default::default()
+            };
+            let err = diff_table_data(&hub, &src, "t", &dst, "t", &o)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("two target rows"),
+                "max={max}: {err}"
+            );
+        }
+        let ok = diff_table_data(
+            &hub,
+            &src,
+            "t",
+            &src,
+            "t",
+            &DataDiffOptions {
+                max_in_memory_rows: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(ok.is_identical() && ok.identical == 3);
     }
 }
