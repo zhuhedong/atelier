@@ -503,6 +503,10 @@ pub struct StatementInfo {
     /// the main statement of a `WITH`, further ClickHouse mutations). The guard evaluates each.
     #[serde(default)]
     pub subops: Vec<StatementInfo>,
+    /// Calls of known side-effecting functions (see [`side_effect_function`]); they make the
+    /// statement a write.
+    #[serde(default)]
+    pub side_effects: Vec<String>,
 }
 
 impl StatementInfo {
@@ -516,6 +520,7 @@ impl StatementInfo {
             targets: Vec::new(),
             malformed: false,
             subops: Vec::new(),
+            side_effects: Vec::new(),
         }
     }
 
@@ -905,6 +910,7 @@ impl Ctx<'_> {
                 targets: inner_info.targets,
                 malformed: inner_info.malformed,
                 subops: Vec::new(),
+                side_effects: Vec::new(),
             }
         }
     }
@@ -1368,6 +1374,141 @@ fn split_at_word(
     parts
 }
 
+// Functions whose effect reaches beyond the statement's own result: session control, server
+// configuration, file / network / large-object access, locks, sleeps, sequences and helpers that
+// run a query given as a string. A statement calling one counts as a write, so the read-only
+// paths (MCP, the read-only lock, DataGrid re-queries) refuse it and prod asks for confirmation.
+//
+// MITIGATION ONLY, not a sandbox: user-defined functions, extensions and dynamic SQL offer many
+// other ways to cause side effects, and the list can never be complete. Production connections
+// (and in particular the identity used for MCP / AI access) must also use a read-only database
+// account with minimal privileges.
+const PG_SIDE_EFFECT_FNS: [&str; 33] = [
+    "pg_terminate_backend",
+    "pg_cancel_backend",
+    "pg_reload_conf",
+    "set_config",
+    "pg_read_file",
+    "pg_read_binary_file",
+    "pg_ls_dir",
+    "pg_stat_file",
+    "pg_sleep",
+    "pg_sleep_for",
+    "pg_sleep_until",
+    "pg_rotate_logfile",
+    "pg_switch_wal",
+    "pg_create_restore_point",
+    "pg_promote",
+    "pg_notify",
+    "pg_logical_emit_message",
+    "pg_drop_replication_slot",
+    "pg_start_backup",
+    "pg_stop_backup",
+    "pg_import_system_collations",
+    "pg_log_backend_memory_contexts",
+    "pg_wal_replay_pause",
+    "pg_wal_replay_resume",
+    "nextval",
+    "setval",
+    "txid_current",
+    "pg_current_xact_id",
+    "query_to_xml",
+    "query_to_xmlschema",
+    "query_to_xml_and_xmlschema",
+    "cursor_to_xml",
+    "cursor_to_xmlschema",
+];
+const PG_SIDE_EFFECT_PREFIXES: [&str; 9] = [
+    "lo_",
+    "dblink",
+    "pg_advisory_",
+    "pg_try_advisory_",
+    "pg_create_",
+    "pg_replication_origin_",
+    "pg_file_",
+    "pg_backup_",
+    "pg_logdir_",
+];
+const MYSQL_SIDE_EFFECT_FNS: [&str; 10] = [
+    "sleep",
+    "benchmark",
+    "get_lock",
+    "release_lock",
+    "release_all_locks",
+    "load_file",
+    "master_pos_wait",
+    "source_pos_wait",
+    "wait_for_executed_gtid_set",
+    "wait_until_sql_thread_after_gtids",
+];
+const CLICKHOUSE_SIDE_EFFECT_FNS: [&str; 26] = [
+    "sleep",
+    "sleepeachrow",
+    "file",
+    "url",
+    "urlcluster",
+    "s3",
+    "s3cluster",
+    "gcs",
+    "hdfs",
+    "hdfscluster",
+    "azureblobstorage",
+    "remote",
+    "remotesecure",
+    "cluster",
+    "clusterallreplicas",
+    "mysql",
+    "postgresql",
+    "mongodb",
+    "redis",
+    "sqlite",
+    "jdbc",
+    "odbc",
+    "executable",
+    "deltalake",
+    "iceberg",
+    "hudi",
+];
+const SQLITE_SIDE_EFFECT_FNS: [&str; 5] = [
+    "load_extension",
+    "readfile",
+    "writefile",
+    "edit",
+    "fts3_tokenizer",
+];
+
+/// `true` when `name` (a function name) is a known side-effecting function in `d`.
+pub fn side_effect_function(name: &str, d: Dialect) -> bool {
+    let n = name.to_ascii_lowercase();
+    match d {
+        Dialect::Postgres => {
+            PG_SIDE_EFFECT_FNS.contains(&n.as_str())
+                || PG_SIDE_EFFECT_PREFIXES.iter().any(|p| n.starts_with(p))
+        }
+        Dialect::MySql => MYSQL_SIDE_EFFECT_FNS.contains(&n.as_str()),
+        Dialect::ClickHouse => CLICKHOUSE_SIDE_EFFECT_FNS.contains(&n.as_str()),
+        Dialect::Sqlite => SQLITE_SIDE_EFFECT_FNS.contains(&n.as_str()),
+    }
+}
+
+impl Ctx<'_> {
+    /// Names of side-effecting functions called anywhere in the statement (`name(`, also
+    /// schema-qualified or quoted).
+    fn side_effect_calls(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for (j, t) in self.toks.iter().enumerate() {
+            if !matches!(t.kind, Tok::Word | Tok::QuotedIdent) || !self.punct(j + 1, b'(') {
+                continue;
+            }
+            let name = self.unquote(t);
+            if side_effect_function(&name, self.d) && !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        out
+    }
+}
+
 /// Classifies one statement (as produced by [`split_sql`]).
 pub fn classify(stmt: &str, d: Dialect) -> StatementInfo {
     let (mut toks, unclosed) = tokens(stmt, d);
@@ -1381,12 +1522,17 @@ pub fn classify(stmt: &str, d: Dialect) -> StatementInfo {
     if toks.is_empty() {
         return StatementInfo::simple(StatementKind::Other, false);
     }
-    Ctx {
+    let ctx = Ctx {
         sql: stmt,
         toks: &toks,
         d,
+    };
+    let mut info = ctx.classify_at(0);
+    if info.kind != (StatementKind::Explain { analyze: false }) {
+        info.side_effects = ctx.side_effect_calls();
+        info.is_write |= !info.side_effects.is_empty();
     }
-    .classify_at(0)
+    info
 }
 
 #[cfg(test)]
@@ -1718,5 +1864,75 @@ mod tests {
             ["/*!40101 SET NAMES utf8mb4 */", "SELECT 1 /*!FOR UPDATE */"]
         );
         assert!(!classify("SELECT * FROM t /*!FOR UPDATE */", Postgres).is_write);
+    }
+
+    #[test]
+    fn side_effect_functions_make_a_statement_a_write() {
+        for (sql, d, name) in [
+            (
+                "SELECT pg_terminate_backend(123)",
+                Postgres,
+                "pg_terminate_backend",
+            ),
+            (
+                "SELECT pg_catalog.pg_cancel_backend(1)",
+                Postgres,
+                "pg_cancel_backend",
+            ),
+            ("SELECT \"pg_reload_conf\"()", Postgres, "pg_reload_conf"),
+            ("SELECT set_config('a', 'b', false)", Postgres, "set_config"),
+            (
+                "SELECT pg_read_binary_file('/etc/passwd')",
+                Postgres,
+                "pg_read_binary_file",
+            ),
+            ("SELECT lo_export(1, '/tmp/x')", Postgres, "lo_export"),
+            (
+                "SELECT dblink_exec('c', 'DELETE FROM t')",
+                Postgres,
+                "dblink_exec",
+            ),
+            (
+                "SELECT pg_try_advisory_xact_lock(1)",
+                Postgres,
+                "pg_try_advisory_xact_lock",
+            ),
+            ("SELECT nextval('s')", Postgres, "nextval"),
+            ("SELECT SLEEP(10)", MySql, "SLEEP"),
+            ("SELECT BENCHMARK(1000000, md5('x'))", MySql, "BENCHMARK"),
+            ("SELECT GET_LOCK('a', 10)", MySql, "GET_LOCK"),
+            (
+                "SELECT * FROM t WHERE id = 1 AND sleep(5) = 0",
+                MySql,
+                "sleep",
+            ),
+            (
+                "SELECT * FROM url('http://10.0.0.1/', CSV)",
+                ClickHouse,
+                "url",
+            ),
+            (
+                "SELECT sleepEachRow(1) FROM numbers(10)",
+                ClickHouse,
+                "sleepEachRow",
+            ),
+            ("SELECT load_extension('x')", Sqlite, "load_extension"),
+        ] {
+            let i = classify(sql, d);
+            assert!(i.is_write, "{sql}");
+            assert_eq!(i.side_effects, [name], "{sql}");
+        }
+        for (sql, d) in [
+            ("SELECT now(), lower(name) FROM t", Postgres),
+            ("SELECT 'pg_sleep(1)'", Postgres),
+            ("SELECT pg_sleep", Postgres),
+            ("SELECT sleep(1)", Postgres),
+            ("EXPLAIN SELECT pg_sleep(1)", Postgres),
+            ("SELECT url FROM links", ClickHouse),
+        ] {
+            let i = classify(sql, d);
+            assert!(!i.is_write && i.side_effects.is_empty(), "{sql}");
+        }
+        assert!(classify("EXPLAIN ANALYZE SELECT pg_sleep(1)", Postgres).is_write);
     }
 }

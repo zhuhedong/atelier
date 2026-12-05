@@ -742,14 +742,21 @@ impl DriverHub {
             ApplyStagedEdits { .. } => supports_staged_edits(&caps.driver_id),
             _ => true,
         };
-        if ok {
-            Ok(())
-        } else {
-            Err(HubError::Unsupported {
+        if !ok {
+            return Err(HubError::Unsupported {
                 driver_id: caps.driver_id.clone(),
                 op: op_name(req),
-            })
+            });
         }
+        if let KillSession { config, .. } = req
+            && config.read_only
+        {
+            return Err(HubError::Driver {
+                code: codes::READ_ONLY_VIOLATION.into(),
+                message: "KillSession is not allowed on a read-only connection".into(),
+            });
+        }
+        Ok(())
     }
 
     async fn apply_tunnel(
@@ -1548,6 +1555,31 @@ pub(crate) mod tests {
             1
         );
         assert_eq!(hub.test_connection(&pg).await.unwrap(), ("ok".into(), 3));
+    }
+
+    #[tokio::test]
+    async fn kill_session_refused_on_read_only_connections() {
+        let (hub, _, rec) = fake_hub();
+        let mut pg = config("p", "drv-postgres", "prod");
+        pg.read_only = true;
+        let err = hub.kill_session(&pg, "42").await.unwrap_err();
+        assert!(
+            matches!(err, HubError::Driver { ref code, .. } if code == codes::READ_ONLY_VIOLATION),
+            "{err:?}"
+        );
+        assert_eq!(
+            count(&rec, |r| matches!(r, DbDriverRequest::KillSession { .. })),
+            0
+        );
+        pg.read_only = false;
+        assert!(matches!(
+            hub.kill_session(&pg, "42").await,
+            Err(HubError::Unsupported { .. })
+        ));
+        assert_eq!(
+            count(&rec, |r| matches!(r, DbDriverRequest::KillSession { .. })),
+            1
+        );
     }
 
     #[tokio::test]

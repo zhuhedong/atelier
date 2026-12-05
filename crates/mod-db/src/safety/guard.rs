@@ -60,6 +60,9 @@ pub enum SafetyReason {
     MongoWriteStage,
     MultiStatementInMcp,
     MalformedStatement,
+    SideEffectFunction(String),
+    RedisScript(String),
+    RedisUnknownCommand(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +210,136 @@ const REDIS_READ_ONLY: [&str; 62] = [
     "ROLE",
     "ATELIER.BIGKEYS",
 ];
+const REDIS_READ_ONLY_EXTRA: [&str; 24] = [
+    "SINTER",
+    "SINTERCARD",
+    "SUNION",
+    "SDIFF",
+    "HRANDFIELD",
+    "ZRANDMEMBER",
+    "ZREVRANGEBYSCORE",
+    "ZREVRANGEBYLEX",
+    "ZREVRANK",
+    "ZLEXCOUNT",
+    "ZINTER",
+    "ZINTERCARD",
+    "ZUNION",
+    "ZDIFF",
+    "SUBSTR",
+    "LCS",
+    "BITPOS",
+    "BITFIELD_RO",
+    "GEOHASH",
+    "GEORADIUS_RO",
+    "GEORADIUSBYMEMBER_RO",
+    "XPENDING",
+    "SORT_RO",
+    "COMMAND",
+];
+const REDIS_WRITES: [&str; 92] = [
+    "SET",
+    "SETEX",
+    "PSETEX",
+    "SETNX",
+    "MSET",
+    "MSETNX",
+    "GETSET",
+    "GETDEL",
+    "GETEX",
+    "APPEND",
+    "INCR",
+    "INCRBY",
+    "INCRBYFLOAT",
+    "DECR",
+    "DECRBY",
+    "SETRANGE",
+    "DEL",
+    "UNLINK",
+    "EXPIRE",
+    "PEXPIRE",
+    "EXPIREAT",
+    "PEXPIREAT",
+    "PERSIST",
+    "RENAME",
+    "RENAMENX",
+    "COPY",
+    "MOVE",
+    "RESTORE",
+    "TOUCH",
+    "HSET",
+    "HSETNX",
+    "HMSET",
+    "HDEL",
+    "HINCRBY",
+    "HINCRBYFLOAT",
+    "HEXPIRE",
+    "HPEXPIRE",
+    "HPERSIST",
+    "LPUSH",
+    "RPUSH",
+    "LPUSHX",
+    "RPUSHX",
+    "LPOP",
+    "RPOP",
+    "LSET",
+    "LREM",
+    "LTRIM",
+    "LINSERT",
+    "LMOVE",
+    "LMPOP",
+    "RPOPLPUSH",
+    "SADD",
+    "SREM",
+    "SPOP",
+    "SMOVE",
+    "SINTERSTORE",
+    "SUNIONSTORE",
+    "SDIFFSTORE",
+    "ZADD",
+    "ZREM",
+    "ZINCRBY",
+    "ZPOPMIN",
+    "ZPOPMAX",
+    "ZMPOP",
+    "ZREMRANGEBYSCORE",
+    "ZREMRANGEBYRANK",
+    "ZREMRANGEBYLEX",
+    "ZUNIONSTORE",
+    "ZINTERSTORE",
+    "ZDIFFSTORE",
+    "ZRANGESTORE",
+    "XADD",
+    "XDEL",
+    "XTRIM",
+    "XGROUP",
+    "XACK",
+    "XCLAIM",
+    "XAUTOCLAIM",
+    "XSETID",
+    "PFADD",
+    "PFMERGE",
+    "SETBIT",
+    "BITOP",
+    "BITFIELD",
+    "GEOADD",
+    "GEOSEARCHSTORE",
+    "PUBLISH",
+    "SPUBLISH",
+    "SORT",
+    "CONFIG",
+    "CLIENT",
+    "ACL",
+];
+const REDIS_SCRIPTING: [&str; 8] = [
+    "EVAL",
+    "EVALSHA",
+    "EVAL_RO",
+    "EVALSHA_RO",
+    "FCALL",
+    "FCALL_RO",
+    "SCRIPT",
+    "FUNCTION",
+];
 const REDIS_DANGEROUS: [&str; 15] = [
     "FLUSHALL",
     "FLUSHDB",
@@ -275,7 +408,9 @@ pub(crate) fn redis_is_read_only(words: &[String]) -> bool {
         "SLOWLOG" => matches!(sub.as_str(), "GET" | "LEN"),
         "MEMORY" => matches!(sub.as_str(), "USAGE" | "STATS" | "DOCTOR"),
         "OBJECT" => matches!(sub.as_str(), "ENCODING" | "FREQ" | "IDLETIME" | "REFCOUNT"),
-        _ => REDIS_READ_ONLY.contains(&cmd.as_str()),
+        _ => {
+            REDIS_READ_ONLY.contains(&cmd.as_str()) || REDIS_READ_ONLY_EXTRA.contains(&cmd.as_str())
+        }
     }
 }
 
@@ -395,6 +530,22 @@ impl SafetyGuard {
     }
 
     fn evaluate_operation(&self, p: &SafetyPolicy, info: &StatementInfo) -> SafetyVerdict {
+        let base = self.evaluate_kind(p, info);
+        if info.side_effects.is_empty() {
+            return base;
+        }
+        let r = SafetyReason::SideEffectFunction(info.side_effects.join(", "));
+        let fx = if p.read_only {
+            SafetyVerdict::Block(vec![r])
+        } else if p.is_prod() {
+            SafetyVerdict::RequireConfirm(vec![r])
+        } else {
+            SafetyVerdict::Allow
+        };
+        SafetyVerdict::combine([&fx, &base])
+    }
+
+    fn evaluate_kind(&self, p: &SafetyPolicy, info: &StatementInfo) -> SafetyVerdict {
         if info.malformed {
             return SafetyVerdict::Block(vec![SafetyReason::MalformedStatement]);
         }
@@ -446,6 +597,9 @@ impl SafetyGuard {
         if p.read_only {
             return SafetyVerdict::Block(vec![SafetyReason::ReadOnlyLocked]);
         }
+        if REDIS_SCRIPTING.contains(&cmd.as_str()) {
+            return destructive(p, SafetyReason::RedisScript(cmd));
+        }
         let sub = words
             .get(1)
             .map(|w| w.to_ascii_uppercase())
@@ -462,6 +616,9 @@ impl SafetyGuard {
                 format!("{cmd} {sub}")
             };
             return destructive(p, SafetyReason::RedisDangerous(name));
+        }
+        if p.is_prod() && !REDIS_WRITES.contains(&cmd.as_str()) {
+            return SafetyVerdict::Block(vec![SafetyReason::RedisUnknownCommand(cmd)]);
         }
         plain_write(p, false)
     }
@@ -775,5 +932,76 @@ mod tests {
             ),
             V::RequireConfirm(vec![R::UnboundedDelete])
         );
+    }
+
+    #[test]
+    fn side_effect_functions_by_policy() {
+        let q = "SELECT pg_terminate_backend(42)";
+        let r = || R::SideEffectFunction("pg_terminate_backend".into());
+        assert_eq!(sql(&policy("dev", false), q), V::Allow);
+        assert_eq!(
+            sql(&policy("prod", false), q),
+            V::RequireConfirm(vec![r(), R::ProdWrite])
+        );
+        assert_eq!(
+            sql(&policy("dev", true), q),
+            V::Block(vec![r(), R::ReadOnlyLocked])
+        );
+        assert_eq!(
+            sql(
+                &policy("prod", false),
+                "DELETE FROM t WHERE id = 1 AND pg_sleep(1) IS NULL"
+            ),
+            V::RequireConfirm(vec![R::SideEffectFunction("pg_sleep".into()), R::ProdWrite])
+        );
+        assert_eq!(
+            sql(
+                &policy("prod", false),
+                "DELETE FROM t WHERE pg_sleep(1) IS NULL"
+            ),
+            V::Block(vec![R::UnboundedDelete])
+        );
+    }
+
+    #[test]
+    fn redis_scripts_and_unknown_commands() {
+        let g = SafetyGuard;
+        let (dev, prod) = (policy("dev", false), policy("prod", false));
+        for cmd in [
+            "EVAL \"return redis.call('FLUSHALL')\" 0",
+            "evalsha abc 0",
+            "EVAL_RO \"return 1\" 0",
+            "EVALSHA_RO abc 0",
+            "FCALL f 0",
+            "FCALL_RO f 0",
+            "SCRIPT LOAD \"return 1\"",
+            "FUNCTION LOAD \"#!lua name=x\"",
+        ] {
+            let name = cmd.split_whitespace().next().unwrap().to_ascii_uppercase();
+            assert_eq!(
+                g.evaluate_redis(&prod, cmd),
+                V::Block(vec![R::RedisScript(name.clone())]),
+                "{cmd}"
+            );
+            assert_eq!(
+                g.evaluate_redis(&dev, cmd),
+                V::RequireConfirm(vec![R::RedisScript(name)]),
+                "{cmd}"
+            );
+        }
+        assert_eq!(
+            g.evaluate_redis(&prod, "MULTI"),
+            V::Block(vec![R::RedisUnknownCommand("MULTI".into())])
+        );
+        assert_eq!(
+            g.evaluate_redis(&prod, "WEIRDCMD a b"),
+            V::Block(vec![R::RedisUnknownCommand("WEIRDCMD".into())])
+        );
+        assert_eq!(g.evaluate_redis(&dev, "WEIRDCMD a b"), V::Allow);
+        assert_eq!(
+            g.evaluate_redis(&prod, "HSET h f v"),
+            V::RequireConfirm(vec![R::ProdWrite])
+        );
+        assert_eq!(g.evaluate_redis(&prod, "SINTER a b"), V::Allow);
     }
 }

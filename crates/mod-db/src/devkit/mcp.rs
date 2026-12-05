@@ -665,12 +665,37 @@ mod tests {
             "EXPLAIN ANALYZE SELECT 1",
             "SELECT * FROM t FOR UPDATE",
             "PRAGMA foreign_keys=OFF",
+            "SELECT load_extension('/tmp/evil.so')",
         ] {
             assert_eq!(
                 call(
                     &h,
                     "run_readonly_query",
                     json!({"connection_id": "dev", "sql": sql})
+                )
+                .await["error"]["code"],
+                ERR_READ_ONLY,
+                "{sql}"
+            );
+        }
+        h.wb.upsert_connection(DbConnectionEntry::new(config("pg", "drv-postgres", "dev")))
+            .unwrap();
+        for sql in [
+            "SELECT pg_terminate_backend(4242)",
+            "SELECT pg_catalog.pg_cancel_backend(pid) FROM pg_stat_activity",
+            "SELECT set_config('statement_timeout', '0', false)",
+            "SELECT pg_read_file('/etc/passwd')",
+            "SELECT lo_import('/etc/passwd')",
+            "SELECT * FROM dblink('host=x', 'SELECT 1') AS t(a int)",
+            "SELECT pg_advisory_lock(1)",
+            "SELECT query_to_xml('SELECT pg_reload_conf()', true, true, '')",
+            "WITH x AS (SELECT pg_sleep(30)) SELECT * FROM x",
+        ] {
+            assert_eq!(
+                call(
+                    &h,
+                    "run_readonly_query",
+                    json!({"connection_id": "pg", "sql": sql})
                 )
                 .await["error"]["code"],
                 ERR_READ_ONLY,
