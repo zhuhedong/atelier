@@ -1,9 +1,29 @@
-//! Redis driver Sidecar (redis-rs, tokio-comp; no TLS in v1). Plan §3.9.
+//! Redis driver Sidecar (redis-rs, tokio-comp). Plan §3.9.
 //!
-//! Skeleton: capabilities are final (frozen in plan §3.3); every op still answers `unsupported`.
+//! - **No TLS in v1** (plan D6): only plain TCP; `tls`/`ssl` params or `rediss://` hosts are
+//!   rejected with `unsupported`.
+//! - Keys are enumerated with SCAN only; the KEYS command is never issued and is hard-blocked
+//!   (together with FLUSHALL/FLUSHDB and the other commands in [`command`]) for `ExecuteQuery`.
+//! - Ops: `TestConnection`, `ListSchemas`, `ExecuteQuery` (one redis-cli style command line,
+//!   plus the `ATELIER.BIGKEYS` pseudo command), `InspectSessions`, `KillSession`, `ScanKeys`,
+//!   `GetKeyDetail`. Everything else answers `unsupported`.
 
-use atelier_db_proto::{DbDriverRequest, DbDriverResponse, DriverCapabilities, EngineFamily};
-use drv_common::{DbDriver, field};
+pub mod command;
+pub mod connect;
+pub mod introspect;
+pub mod keys;
+pub mod query;
+pub mod sessions;
+pub mod value;
+
+use atelier_db_proto::{
+    ConnectionConfig, DbDriverRequest, DbDriverResponse, DriverCapabilities, EngineFamily,
+};
+use connect::{Outcome, Pool};
+use drv_common::{DbDriver, DriverError, DriverResult, codes, elapsed_ms, field};
+use redis::aio::MultiplexedConnection;
+use std::future::Future;
+use std::time::Instant;
 
 pub const DRIVER_ID: &str = "drv-redis";
 
@@ -42,11 +62,119 @@ pub fn capabilities() -> DriverCapabilities {
 }
 
 #[derive(Default)]
-pub struct RedisDriver {}
+pub struct RedisDriver {
+    pool: Pool,
+}
 
 impl RedisDriver {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Runs `f` on a (cached) connection; broken connections are evicted on failure.
+    async fn with_conn<T, F, Fut>(&mut self, cfg: &ConnectionConfig, f: F) -> DriverResult<T>
+    where
+        F: FnOnce(MultiplexedConnection) -> Fut,
+        Fut: Future<Output = Outcome<T>>,
+    {
+        let (key, conn) = self.pool.get(cfg).await?;
+        let r = f(conn).await;
+        self.pool.settle(key, r)
+    }
+
+    async fn dispatch(&mut self, req: DbDriverRequest) -> DriverResult<DbDriverResponse> {
+        let started = Instant::now();
+        Ok(match req {
+            DbDriverRequest::TestConnection { config } => {
+                let msg = self
+                    .with_conn(
+                        &config,
+                        |mut c| async move { introspect::ping(&mut c).await },
+                    )
+                    .await?;
+                drv_common::ok(msg, started)
+            }
+            DbDriverRequest::ListSchemas { config } => {
+                let db = u32::try_from(connect::parse_target(&config.params)?.db).unwrap_or(0);
+                let (databases, tables) = self
+                    .with_conn(&config, |mut c| async move {
+                        introspect::list(&mut c, db).await
+                    })
+                    .await?;
+                DbDriverResponse::Schemas { databases, tables }
+            }
+            DbDriverRequest::ExecuteQuery {
+                config,
+                sql,
+                limit,
+                offset,
+                read_only,
+            } => {
+                let prepared = query::prepare(&sql, read_only || config.read_only)?;
+                let p = &prepared;
+                let (table, affected, note) = self
+                    .with_conn(&config, |mut c| async move { query::run(&mut c, p).await })
+                    .await?;
+                let executed = match note {
+                    Some(n) => format!("{} {n}", prepared.display),
+                    None => prepared.display.clone(),
+                };
+                DbDriverResponse::QueryResult(query::page(
+                    table,
+                    limit,
+                    offset,
+                    affected,
+                    executed,
+                    elapsed_ms(started),
+                ))
+            }
+            DbDriverRequest::InspectSessions { config } => DbDriverResponse::Sessions(
+                self.with_conn(
+                    &config,
+                    |mut c| async move { sessions::inspect(&mut c).await },
+                )
+                .await?,
+            ),
+            DbDriverRequest::KillSession { config, session_id } => {
+                if config.read_only {
+                    return Err(DriverError::new(
+                        codes::READ_ONLY_VIOLATION,
+                        "KillSession is not allowed on a read-only connection",
+                    ));
+                }
+                let id = sessions::parse_client_id(&session_id)?;
+                self.with_conn(
+                    &config,
+                    |mut c| async move { sessions::kill(&mut c, id).await },
+                )
+                .await?;
+                drv_common::ok(format!("killed client {id}"), started)
+            }
+            DbDriverRequest::ScanKeys {
+                config,
+                pattern,
+                cursor,
+                count,
+            } => {
+                let pattern = &pattern;
+                let (next_cursor, keys) = self
+                    .with_conn(&config, |mut c| async move {
+                        keys::scan_keys(&mut c, pattern, cursor, count).await
+                    })
+                    .await?;
+                DbDriverResponse::KeysPage { next_cursor, keys }
+            }
+            DbDriverRequest::GetKeyDetail { config, key } => {
+                let key = &key;
+                DbDriverResponse::KeyDetail(
+                    self.with_conn(&config, |mut c| async move {
+                        keys::key_detail(&mut c, key).await
+                    })
+                    .await?,
+                )
+            }
+            other => drv_common::unsupported(DRIVER_ID, &other),
+        })
     }
 }
 
@@ -56,13 +184,153 @@ impl DbDriver for RedisDriver {
     }
 
     async fn handle(&mut self, req: DbDriverRequest) -> DbDriverResponse {
-        drv_common::unsupported(DRIVER_ID, &req)
+        self.dispatch(req).await.unwrap_or_else(Into::into)
+    }
+
+    async fn shutdown(&mut self) {
+        self.pool.clear();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use drv_common::testkit;
+
+    fn cfg(extra: &[(&str, &str)]) -> ConnectionConfig {
+        // Port 1 on loopback: nothing listens, so any accidental connection fails fast.
+        let mut p = vec![
+            ("host", "127.0.0.1"),
+            ("port", "1"),
+            ("password", "hunter2"),
+        ];
+        p.extend_from_slice(extra);
+        testkit::config(DRIVER_ID, &p)
+    }
+
+    fn exec(line: &str, read_only: bool) -> DbDriverRequest {
+        DbDriverRequest::ExecuteQuery {
+            config: cfg(&[]),
+            sql: line.into(),
+            limit: 0,
+            offset: 0,
+            read_only,
+        }
+    }
+
+    fn error_code(resp: DbDriverResponse) -> String {
+        match resp {
+            DbDriverResponse::Error { code, message } => {
+                assert!(!message.contains("hunter2"), "credential leaked: {message}");
+                code
+            }
+            other => panic!("expected error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_is_enforced_before_connecting() {
+        let (served, ()) = testkit::with_driver(RedisDriver::new(), |mut c| async move {
+            for (line, ro, code) in [
+                ("KEYS *", false, codes::BLOCKED_BY_POLICY),
+                ("FLUSHALL", false, codes::BLOCKED_BY_POLICY),
+                ("flushdb", true, codes::BLOCKED_BY_POLICY),
+                ("BLPOP q 0", false, codes::BLOCKED_BY_POLICY),
+                ("SET a b", true, codes::READ_ONLY_VIOLATION),
+                ("", false, codes::INVALID_REQUEST),
+                ("GET a\nGET b", false, codes::INVALID_REQUEST),
+                ("GET \"open", true, codes::INVALID_REQUEST),
+            ] {
+                assert_eq!(
+                    error_code(c.call(&exec(line, ro)).await.unwrap()),
+                    code,
+                    "{line}"
+                );
+            }
+            // config.read_only forces the allow list even when the request says otherwise.
+            let mut ro_cfg = cfg(&[]);
+            ro_cfg.read_only = true;
+            let req = DbDriverRequest::ExecuteQuery {
+                config: ro_cfg,
+                sql: "DEL k".into(),
+                limit: 0,
+                offset: 0,
+                read_only: false,
+            };
+            assert_eq!(
+                error_code(c.call(&req).await.unwrap()),
+                codes::READ_ONLY_VIOLATION
+            );
+        })
+        .await;
+        served.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unsupported_ops_and_param_errors() {
+        let (served, ()) = testkit::with_driver(RedisDriver::new(), |mut c| async move {
+            for req in [
+                DbDriverRequest::DescribeTable {
+                    config: cfg(&[]),
+                    table: "t".into(),
+                },
+                DbDriverRequest::ApplyStagedEdits {
+                    config: cfg(&[]),
+                    edits: vec![],
+                    dry_run: true,
+                },
+                DbDriverRequest::FindDocuments {
+                    config: cfg(&[]),
+                    collection: "c".into(),
+                    filter_json: "{}".into(),
+                    limit: 1,
+                },
+                DbDriverRequest::AggregatePipeline {
+                    config: cfg(&[]),
+                    collection: "c".into(),
+                    pipeline_json: "[]".into(),
+                },
+            ] {
+                assert_eq!(error_code(c.call(&req).await.unwrap()), codes::UNSUPPORTED);
+            }
+            let tls = DbDriverRequest::TestConnection {
+                config: cfg(&[("tls", "true")]),
+            };
+            assert_eq!(error_code(c.call(&tls).await.unwrap()), codes::UNSUPPORTED);
+            let no_host = DbDriverRequest::TestConnection {
+                config: testkit::config(DRIVER_ID, &[]),
+            };
+            assert_eq!(
+                error_code(c.call(&no_host).await.unwrap()),
+                codes::INVALID_REQUEST
+            );
+            let refused = DbDriverRequest::TestConnection { config: cfg(&[]) };
+            assert_eq!(
+                error_code(c.call(&refused).await.unwrap()),
+                codes::CONNECTION_FAILED
+            );
+            let bad_id = DbDriverRequest::KillSession {
+                config: cfg(&[]),
+                session_id: "1 OR 1".into(),
+            };
+            assert_eq!(
+                error_code(c.call(&bad_id).await.unwrap()),
+                codes::INVALID_REQUEST
+            );
+            let mut ro_cfg = cfg(&[]);
+            ro_cfg.read_only = true;
+            let ro_kill = DbDriverRequest::KillSession {
+                config: ro_cfg,
+                session_id: "7".into(),
+            };
+            assert_eq!(
+                error_code(c.call(&ro_kill).await.unwrap()),
+                codes::READ_ONLY_VIOLATION
+            );
+        })
+        .await;
+        served.unwrap();
+    }
 
     #[test]
     fn capabilities_contract() {
