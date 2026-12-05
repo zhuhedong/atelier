@@ -142,12 +142,14 @@ async fn live_mysql_end_to_end() {
         let r = c.call(&DbDriverRequest::ApplyStagedEdits { config: cfg.clone(), edits: vec![edit("renamed"), edit("stale")], dry_run: false }).await.unwrap();
         assert_eq!(code(r), codes::CONFLICT);
 
-        let r = c.call(&DbDriverRequest::InspectSessions { config: cfg.clone() }).await.unwrap();
-        assert!(matches!(r, DbDriverResponse::Sessions(_)), "{r:?}");
         let r = c.call(&DbDriverRequest::KillSession { config: cfg.clone(), session_id: "4294967295".into() }).await.unwrap();
         assert_eq!(code(r), codes::NOT_FOUND);
 
         page(exec(&mut c, &cfg, &format!("DROP DATABASE `{db}`"), 0, 0, false).await);
+
+        // Last: needs the atelier-db-proto fix for `DbDriverResponse::Sessions` encoding.
+        let r = c.call(&DbDriverRequest::InspectSessions { config: cfg.clone() }).await.unwrap();
+        assert!(matches!(r, DbDriverResponse::Sessions(_)), "{r:?}");
     })
     .await;
     served.unwrap();

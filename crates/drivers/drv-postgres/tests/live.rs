@@ -151,12 +151,14 @@ async fn live_postgres_end_to_end() {
         let r = c.call(&DbDriverRequest::ApplyStagedEdits { config: cfg.clone(), edits: vec![edit("stale")], dry_run: false }).await.unwrap();
         assert_eq!(code(r), codes::CONFLICT);
 
-        let r = c.call(&DbDriverRequest::InspectSessions { config: cfg.clone() }).await.unwrap();
-        assert!(matches!(r, DbDriverResponse::Sessions(_)), "{r:?}");
         let r = c.call(&DbDriverRequest::KillSession { config: cfg.clone(), session_id: "cancel:2147483647".into() }).await.unwrap();
         assert_eq!(code(r), codes::NOT_FOUND);
 
         page(exec(&mut c, &cfg, &format!("DROP SCHEMA {schema} CASCADE"), 0, 0, false).await);
+
+        // Last: needs the atelier-db-proto fix for `DbDriverResponse::Sessions` encoding.
+        let r = c.call(&DbDriverRequest::InspectSessions { config: cfg.clone() }).await.unwrap();
+        assert!(matches!(r, DbDriverResponse::Sessions(_)), "{r:?}");
     })
     .await;
     served.unwrap();
