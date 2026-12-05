@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream};
 use tokio::sync::{Mutex, watch};
 
 /// `DbDriverResponse::Error.code` values (plan §2.3; mirrors `drv_common::codes`).
@@ -384,15 +384,49 @@ fn valid_driver_id(id: &str) -> bool {
     })
 }
 
-async fn read_stderr(stderr: Box<dyn AsyncRead + Send + Unpin>, tail: StderrTail, cap: usize) {
-    let mut lines = BufReader::new(stderr).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let line: String = line.chars().take(2000).collect();
+/// Longest stderr line kept (bytes); the rest of a longer line is dropped while reading.
+const STDERR_LINE_MAX: usize = 4096;
+
+/// Reads driver stderr in fixed-size chunks (a line never grows past [`STDERR_LINE_MAX`]) and
+/// stores each line redacted, so `running()` never returns credential text.
+async fn read_stderr(mut stderr: Box<dyn AsyncRead + Send + Unpin>, tail: StderrTail, cap: usize) {
+    let push = |line: &mut Vec<u8>, truncated: &mut bool| {
+        while line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        let mut text = String::from_utf8_lossy(line).into_owned();
+        if *truncated {
+            text.push_str(" …[truncated]");
+        }
+        let text = redact_sql_secrets(&text);
+        line.clear();
+        *truncated = false;
         let mut t = lock(&tail);
         if t.len() >= cap.max(1) {
             t.pop_front();
         }
-        t.push_back(line);
+        t.push_back(text);
+    };
+    let mut buf = [0u8; 8192];
+    let mut line: Vec<u8> = Vec::with_capacity(256);
+    let mut truncated = false;
+    loop {
+        let n = match stderr.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        for &b in &buf[..n] {
+            if b == b'\n' {
+                push(&mut line, &mut truncated);
+            } else if line.len() < STDERR_LINE_MAX {
+                line.push(b);
+            } else {
+                truncated = true;
+            }
+        }
+    }
+    if !line.is_empty() || truncated {
+        push(&mut line, &mut truncated);
     }
 }
 
@@ -1249,6 +1283,10 @@ pub(crate) mod tests {
                             code: codes::QUERY_FAILED.into(),
                             message: "boom password=hunter2".into(),
                         },
+                        s if s.starts_with("FAIL ") => DbDriverResponse::Error {
+                            code: codes::QUERY_FAILED.into(),
+                            message: format!("syntax error at or near: {s}"),
+                        },
                         "WEIRD" => DbDriverResponse::Ok {
                             message: "?".into(),
                             latency_ms: 0,
@@ -1558,6 +1596,57 @@ pub(crate) mod tests {
             1
         );
         assert_eq!(hub.test_connection(&pg).await.unwrap(), ("ok".into(), 3));
+    }
+
+    #[tokio::test]
+    async fn stderr_is_redacted_and_bounded_per_line() {
+        let mut input =
+            b"ok line\r\nconnect postgres://app:hunter2@db failed\npassword=hunter2 x\n".to_vec();
+        input.extend(std::iter::repeat_n(b'a', 1 << 20));
+        input.extend(b" password=hunter2\nlast");
+        let tail: StderrTail = Arc::default();
+        read_stderr(Box::new(std::io::Cursor::new(input)), tail.clone(), 10).await;
+        let lines: Vec<String> = lock(&tail).iter().cloned().collect();
+        assert_eq!(lines.len(), 5, "{lines:?}");
+        assert_eq!(lines[0], "ok line");
+        assert!(lines.iter().all(|l| !l.contains("hunter2")), "{lines:?}");
+        assert!(lines[3].len() <= STDERR_LINE_MAX + 20);
+        assert!(lines[3].ends_with("[truncated]"));
+        assert_eq!(lines[4], "last");
+    }
+
+    struct StderrSpawner(InMemorySpawner, Vec<u8>);
+
+    impl DriverSpawner for StderrSpawner {
+        fn spawn(&self, driver_id: &str, path: &Path) -> std::io::Result<SpawnedDriver> {
+            let mut d = self.0.spawn(driver_id, path)?;
+            d.stderr = Some(Box::new(std::io::Cursor::new(self.1.clone())));
+            Ok(d)
+        }
+    }
+
+    #[tokio::test]
+    async fn running_never_returns_raw_stderr() {
+        let rec: Recorded = Arc::default();
+        let r2 = rec.clone();
+        let spawner = Arc::new(StderrSpawner(
+            InMemorySpawner::new(move |id, s| fake_driver(s, caps(id), r2.clone())),
+            b"warn: auth failed for password=hunter2\nAUTH default hunter2\n".to_vec(),
+        ));
+        let hub = DriverHub::new(test_cfg(), Arc::new(NoSecrets)).with_spawner(spawner);
+        hub.test_connection(&config("p", "drv-postgres", "dev"))
+            .await
+            .unwrap();
+        let mut tail = Vec::new();
+        for _ in 0..50 {
+            tail = hub.running().await[0].stderr_tail.clone();
+            if tail.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(tail.len(), 2, "{tail:?}");
+        assert!(tail.iter().all(|l| !l.contains("hunter2")), "{tail:?}");
     }
 
     #[tokio::test]

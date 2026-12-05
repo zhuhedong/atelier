@@ -9,7 +9,7 @@ use crate::connections::{
 use crate::dialect::Dialect;
 use crate::driver_hub::{DriverHub, HubError, Page, RequestOptions, SchemaSnapshot};
 use crate::error::DbError;
-use crate::safety::audit::{AuditEntry, AuditLog, AuditOutcome};
+use crate::safety::audit::{AuditEntry, AuditLog, AuditOutcome, safe_statement};
 use crate::safety::guard::{
     SafetyGuard, SafetyPolicy, SafetyReason, SafetyVerdict, ScriptVerdict, mongo_statement_info,
     redis_is_read_only, redis_statement_info, redis_words,
@@ -67,6 +67,8 @@ pub struct StatementRun {
 pub struct ScriptRun {
     pub verdict: ScriptVerdict,
     pub runs: Vec<StatementRun>,
+    /// At least one audit entry of this run could not be written.
+    pub audit_failed: bool,
 }
 
 impl ScriptRun {
@@ -86,6 +88,9 @@ pub struct StagedPreview {
     pub statements: Vec<String>,
     pub applied: bool,
     pub affected_rows: u64,
+    /// The audit entry of the commit could not be written.
+    #[serde(default)]
+    pub audit_failed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,7 +299,14 @@ impl DbWorkbench {
         verdict: &str,
         outcome: AuditOutcome,
         elapsed_ms: u64,
-    ) {
+    ) -> bool {
+        let outcome = match outcome {
+            AuditOutcome::Error { code, message } => AuditOutcome::Error {
+                code,
+                message: safe_statement(&message, &c.driver_id),
+            },
+            o => o,
+        };
         let entry = AuditEntry {
             id: uuid::Uuid::new_v4().to_string(),
             ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
@@ -302,14 +314,18 @@ impl DbWorkbench {
             connection_name: c.name.clone(),
             env: c.env.clone(),
             driver_id: c.driver_id.clone(),
-            statement: statement.to_string(),
+            statement: safe_statement(statement, &c.driver_id),
             read_only,
             verdict: verdict.to_string(),
             outcome,
             elapsed_ms,
         };
-        if let Err(e) = self.audit.append(&entry) {
-            tracing::warn!("audit append failed: {e}");
+        match self.audit.append(&entry) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("audit append failed: {e}");
+                false
+            }
         }
     }
 
@@ -386,6 +402,7 @@ impl DbWorkbench {
             SafetyVerdict::RequireConfirm(_) if !o.confirmed => Some(false),
             _ => None,
         };
+        let mut audit_ok = true;
         if let Some(blocked) = halt {
             let runs = verdict
                 .statements
@@ -412,7 +429,7 @@ impl DbWorkbench {
                             reasons: verdict.overall.reasons().to_vec(),
                         },
                     };
-                    self.record(cfg, &st.text, read_only, v.label(), audit, 0);
+                    audit_ok &= self.record(cfg, &st.text, read_only, v.label(), audit, 0);
                     StatementRun {
                         statement: st.clone(),
                         info: info.clone(),
@@ -420,7 +437,11 @@ impl DbWorkbench {
                     }
                 })
                 .collect();
-            return Ok(ScriptRun { verdict, runs });
+            return Ok(ScriptRun {
+                verdict,
+                runs,
+                audit_failed: !audit_ok,
+            });
         }
 
         let masking = self.masking(conn_id);
@@ -450,7 +471,7 @@ impl DbWorkbench {
             let elapsed = started.elapsed().as_millis() as u64;
             let outcome = match res {
                 Ok(mut page) => {
-                    self.record(
+                    audit_ok &= self.record(
                         cfg,
                         &st.text,
                         read_only,
@@ -475,7 +496,7 @@ impl DbWorkbench {
                 Err(e) => {
                     failed = true;
                     let (code, message) = hub_error_parts(&e);
-                    self.record(
+                    audit_ok &= self.record(
                         cfg,
                         &st.text,
                         read_only,
@@ -498,7 +519,11 @@ impl DbWorkbench {
         if ddl_ran {
             wlock(&self.schema_cache).remove(conn_id);
         }
-        Ok(ScriptRun { verdict, runs })
+        Ok(ScriptRun {
+            verdict,
+            runs,
+            audit_failed: !audit_ok,
+        })
     }
 
     /// Read-only re-query of a single statement (DataGrid windows). Writes are refused.
@@ -530,6 +555,7 @@ impl DbWorkbench {
             statements,
             applied,
             affected_rows,
+            audit_failed: false,
         })
     }
 
@@ -611,7 +637,7 @@ impl DbWorkbench {
         let started = Instant::now();
         match self.hub.apply_staged(cfg, edits, false).await {
             Ok((statements, applied, affected_rows)) => {
-                self.record(
+                let audited = self.record(
                     cfg,
                     &statements.join(";\n"),
                     false,
@@ -626,6 +652,7 @@ impl DbWorkbench {
                     statements,
                     applied,
                     affected_rows,
+                    audit_failed: !audited,
                 })
             }
             Err(e) => {
@@ -901,6 +928,7 @@ impl DbWorkbench {
             self.sqlite_restore(cfg).await;
         }
         run.runs.extend(tail.runs);
+        run.audit_failed |= tail.audit_failed;
         Ok(run)
     }
 
@@ -992,9 +1020,9 @@ impl DbWorkbench {
             "allow"
         };
         let started = Instant::now();
-        let res = run_transfer(&self.hub, &job, &cancel, progress).await;
+        let mut res = run_transfer(&self.hub, &job, &cancel, progress).await;
         let elapsed = started.elapsed().as_millis() as u64;
-        match &res {
+        let audited = match &res {
             Ok(r) => self.record(
                 target,
                 &summary,
@@ -1018,8 +1046,12 @@ impl DbWorkbench {
                     verdict,
                     AuditOutcome::Error { code, message },
                     elapsed,
-                );
+                )
             }
+        };
+        if let (false, Ok(r)) = (audited, &mut res) {
+            r.warnings
+                .push("the audit entry of this transfer could not be written".into());
         }
         if res.as_ref().is_ok_and(|r| r.created_table) {
             wlock(&self.schema_cache).remove(&target.id);
@@ -1662,6 +1694,103 @@ pub(crate) mod tests {
         assert!(wb.connection("late").is_none(), "memory must match disk");
         assert!(wb.remove_connection("dev").is_err());
         assert!(wb.connection("dev").is_some());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn audit_jsonl_never_holds_credentials() {
+        let (wb, _, dir) = workbench();
+        for (id, driver, env) in [
+            ("pg", "drv-postgres", "dev"),
+            ("my", "drv-mysql", "prod"),
+            ("rd", "drv-redis", "dev"),
+            ("mg", "drv-mongodb", "dev"),
+        ] {
+            wb.upsert_connection(DbConnectionEntry::new(config(id, driver, env)))
+                .unwrap();
+        }
+        wb.set_read_only_lock("my", true);
+        let confirmed = RunOptions {
+            confirmed: true,
+            ..Default::default()
+        };
+        let ok = wb
+            .run_script(
+                "pg",
+                "CREATE ROLE r LOGIN PASSWORD $$hunter2-a$$",
+                confirmed,
+            )
+            .await
+            .unwrap();
+        assert!(ok.succeeded() && !ok.audit_failed);
+        let failed = wb
+            .run_script(
+                "pg",
+                "FAIL CREATE ROLE r PASSWORD $pw$hunter2-b$pw$",
+                confirmed,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            failed.runs[0].outcome,
+            StatementOutcome::Failed { .. }
+        ));
+        let blocked = wb
+            .run_script("my", "ALTER USER u IDENTIFIED BY 'hunter2-c'", confirmed)
+            .await
+            .unwrap();
+        assert!(matches!(
+            blocked.runs[0].outcome,
+            StatementOutcome::Blocked(_)
+        ));
+        let redis = "MIGRATE h 6379 k 0 5000 AUTH hunter2-d\nCONFIG SET masterauth hunter2-e\nACL SETUSER u on >hunter2-f\nAUTH default hunter2-i";
+        assert!(
+            wb.run_script("rd", redis, confirmed)
+                .await
+                .unwrap()
+                .succeeded()
+        );
+        let mongo = r#"{"createUser": "u", "pwd": "hunter2-g", "roles": []}"#;
+        assert!(
+            wb.run_script("mg", mongo, confirmed)
+                .await
+                .unwrap()
+                .succeeded()
+        );
+
+        let mut jsonl = String::new();
+        for f in std::fs::read_dir(wb.audit().dir()).unwrap() {
+            jsonl.push_str(&std::fs::read_to_string(f.unwrap().path()).unwrap());
+        }
+        assert_eq!(jsonl.lines().count(), 8, "{jsonl}");
+        assert!(
+            jsonl.contains("CREATE ROLE r LOGIN PASSWORD '***'"),
+            "{jsonl}"
+        );
+        assert!(
+            !jsonl.contains("hunter2"),
+            "credential in audit JSONL: {jsonl}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn unwritable_audit_is_reported_in_results() {
+        let (wb, _, dir) = workbench();
+        let audit_dir = wb.audit().dir().to_path_buf();
+        std::fs::remove_dir_all(&audit_dir).ok();
+        std::fs::write(&audit_dir, b"not a directory").unwrap();
+        let run = wb
+            .run_script("dev", "SELECT 1", RunOptions::default())
+            .await
+            .unwrap();
+        assert!(run.succeeded());
+        assert!(run.audit_failed);
+        let blocked = wb
+            .run_script("prod", "DROP TABLE t", RunOptions::default())
+            .await
+            .unwrap();
+        assert!(blocked.audit_failed);
         std::fs::remove_dir_all(dir).ok();
     }
 }

@@ -1,7 +1,9 @@
 //! Append-only JSONL audit log (`<data_dir>/db/audit/audit-YYYYMM[-N].jsonl`, rolled at 20 MiB)
 //! and `redact_sql_secrets`. Blocked and unconfirmed statements are audited too.
 
-use super::guard::SafetyReason;
+use super::guard::{SafetyReason, redis_words};
+use super::splitter::{Tok, tokens};
+use crate::dialect::Dialect;
 use crate::error::DbError;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
@@ -208,7 +210,8 @@ impl AuditLog {
     }
 }
 
-const QUOTED: &str = r#"(?:'(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.)*")"#;
+const QUOTED: &str =
+    r#"(?:[Ee]?'(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.)*"|\$[A-Za-z_0-9]*\$.*?\$[A-Za-z_0-9]*\$)"#;
 
 static REDACTIONS: LazyLock<Vec<(regex::Regex, &'static str)>> = LazyLock::new(|| {
     let re = |p: String| regex::Regex::new(&p).expect("redaction regex");
@@ -218,7 +221,7 @@ static REDACTIONS: LazyLock<Vec<(regex::Regex, &'static str)>> = LazyLock::new(|
         // IDENTIFIED [WITH plugin] BY '...'
         (re(format!(r"(?i)(\bIDENTIFIED\s+(?:WITH\s+\S+\s+)?BY\s+){QUOTED}")), "${1}'***'"),
         // [ENCRYPTED] PASSWORD '...' / PASSWORD = '...'
-        (re(format!(r"(?i)(\bPASSWORD\s*(?:=\s*)?){QUOTED}")), "${1}'***'"),
+        (re(format!(r"(?i)(\bPASSWORD(?:\s+|\s*=\s*|\s*\(\s*)){QUOTED}")), "${1}'***'"),
         // key=value / key: value
         (
             re(r#"(?i)\b(password|passwd|pwd|secret|token|requirepass)(\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s;&,)}\]'"]+)"#.into()),
@@ -228,6 +231,17 @@ static REDACTIONS: LazyLock<Vec<(regex::Regex, &'static str)>> = LazyLock::new(|
         (re(r"(?im)^(\s*AUTH)\s+.*$".into()), "${1} ***"),
         (re(r"(?i)(\brequirepass\s+)\S+".into()), "${1}***"),
         (re(r"(?i)(\bACL\s+SETUSER\b.*?\s)>\S+".into()), "${1}>***"),
+        // Redis: MIGRATE … AUTH pw / AUTH2 user pw, CONFIG SET masterauth / *pass* value
+        (re(r"(?im)(\bMIGRATE\b.*?\bAUTH2?)\s+.*$".into()), "${1} ***"),
+        (
+            re(r"(?i)(\bCONFIG\s+SET\s+\S*(?:pass|auth)\S*\s+)\S+".into()),
+            "${1}***",
+        ),
+        // JSON / shell documents: "pwd": "…", 'password': …, token: …
+        (
+            re(r#"(?i)(["']?[A-Za-z0-9_$.-]*(?:pwd|passw|secret|token|passphrase)[A-Za-z0-9_$.-]*["']?\s*:\s*)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,}\]]+)"#.into()),
+            "${1}\"***\"",
+        ),
     ]
 });
 
@@ -241,6 +255,128 @@ pub fn redact_sql_secrets(sql: &str) -> String {
         }
     }
     s
+}
+
+fn sql_safe(stmt: &str, d: Dialect) -> String {
+    let (toks, _) = tokens(stmt, d);
+    let word = |i: usize| {
+        toks.get(i)
+            .filter(|t| t.kind == Tok::Word)
+            .map(|t| t.text(stmt).to_ascii_uppercase())
+    };
+    let mut cuts: Vec<(usize, usize)> = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        if t.kind != Tok::Str {
+            continue;
+        }
+        // Previous word, skipping `=` and `(` (`PASSWORD = '…'`, `PASSWORD('…')`).
+        let mut j = i;
+        while j > 0 && matches!(toks[j - 1].kind, Tok::Punct(b'=') | Tok::Punct(b'(')) {
+            j -= 1;
+        }
+        let Some(p) = j.checked_sub(1) else { continue };
+        let secret = match word(p).as_deref() {
+            Some("PASSWORD") => true,
+            Some("BY") => {
+                (p.saturating_sub(3)..p).any(|k| word(k).as_deref() == Some("IDENTIFIED"))
+            }
+            Some("AS") => {
+                (p.saturating_sub(3)..p).any(|k| word(k).as_deref() == Some("IDENTIFIED"))
+            }
+            _ => false,
+        };
+        if secret {
+            cuts.push((t.start, t.end));
+        }
+    }
+    let mut out = String::with_capacity(stmt.len());
+    let mut last = 0;
+    for (a, b) in cuts {
+        out.push_str(&stmt[last..a]);
+        out.push_str("'***'");
+        last = b;
+    }
+    out.push_str(&stmt[last..]);
+    out
+}
+
+fn redis_line_safe(line: &str) -> String {
+    let words = redis_words(line);
+    let Some(cmd) = words.first().map(|w| w.to_ascii_uppercase()) else {
+        return line.to_string();
+    };
+    let up = |i: usize| {
+        words
+            .get(i)
+            .map(|w| w.to_ascii_uppercase())
+            .unwrap_or_default()
+    };
+    let mut mask = vec![false; words.len()];
+    match cmd.as_str() {
+        "AUTH" => mask.iter_mut().skip(1).for_each(|m| *m = true),
+        "HELLO" | "MIGRATE" => {
+            for i in 1..words.len() {
+                match up(i).as_str() {
+                    "AUTH" if cmd == "MIGRATE" => {
+                        mask.iter_mut().skip(i + 1).take(1).for_each(|m| *m = true)
+                    }
+                    "AUTH" | "AUTH2" => mask.iter_mut().skip(i + 2).take(1).for_each(|m| *m = true),
+                    _ => {}
+                }
+            }
+        }
+        "CONFIG" if up(1) == "SET" => {
+            let mut i = 2;
+            while i + 1 < words.len() {
+                let param = up(i);
+                if param.contains("PASS") || param.contains("AUTH") {
+                    mask[i + 1] = true;
+                }
+                i += 2;
+            }
+        }
+        "ACL" if up(1) == "SETUSER" => {
+            for (i, w) in words.iter().enumerate().skip(3) {
+                if w.starts_with(['>', '<', '#', '!']) {
+                    mask[i] = true;
+                }
+            }
+        }
+        _ => return line.to_string(),
+    }
+    words
+        .iter()
+        .zip(mask)
+        .map(|(w, m)| match (m, w.chars().next()) {
+            (true, Some(c @ ('>' | '<' | '#' | '!'))) => format!("{c}***"),
+            (true, _) => "***".to_string(),
+            (false, _) if w.is_empty() || w.contains(char::is_whitespace) => format!("{w:?}"),
+            (false, _) => w.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Audit / history display of a statement, computed while its structure is still known:
+/// SQL string literals after `PASSWORD`, `IDENTIFIED BY` / `IDENTIFIED WITH … BY|AS`
+/// (including PG `$tag$` and `E''` strings) are masked by token, Redis commands carrying
+/// credentials (`AUTH`, `HELLO … AUTH`, `MIGRATE … AUTH|AUTH2`, `CONFIG SET *pass*|*auth*`,
+/// `ACL SETUSER … >pw`) by argument, and Mongo documents by key; [`redact_sql_secrets`] runs
+/// on the result as well.
+pub fn safe_statement(stmt: &str, driver_id: &str) -> String {
+    let structured = match driver_id {
+        "drv-redis" => stmt
+            .split('\n')
+            .map(redis_line_safe)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "drv-mongodb" => stmt.to_string(),
+        other => match Dialect::from_driver_id(other) {
+            Some(d) => sql_safe(stmt, d),
+            None => stmt.to_string(),
+        },
+    };
+    redact_sql_secrets(&structured)
 }
 
 #[cfg(test)]
@@ -390,5 +526,110 @@ mod tests {
         );
         assert_eq!(parse_file_name("audit-2026.jsonl"), None);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn safe_statement_masks_by_structure() {
+        for (stmt, driver, secret) in [
+            (
+                "CREATE ROLE r LOGIN PASSWORD $$hunter2$$",
+                "drv-postgres",
+                "hunter2",
+            ),
+            (
+                "ALTER ROLE r PASSWORD $pw$hunter2$pw$ VALID UNTIL 'infinity'",
+                "drv-postgres",
+                "hunter2",
+            ),
+            (
+                r"ALTER ROLE r PASSWORD E'hun\'ter2'",
+                "drv-postgres",
+                "ter2",
+            ),
+            (
+                "CREATE USER u IDENTIFIED BY 'hunter2'",
+                "drv-mysql",
+                "hunter2",
+            ),
+            (
+                "CREATE USER u IDENTIFIED WITH caching_sha2_password BY 'hunter2'",
+                "drv-mysql",
+                "hunter2",
+            ),
+            (
+                "ALTER USER u IDENTIFIED WITH mysql_native_password AS '*HASHHUNTER2'",
+                "drv-mysql",
+                "HUNTER2",
+            ),
+            (
+                "SET PASSWORD FOR u = PASSWORD('hunter2')",
+                "drv-mysql",
+                "hunter2",
+            ),
+            (
+                "CREATE USER u IDENTIFIED WITH plaintext_password BY 'hunter2'",
+                "drv-clickhouse",
+                "hunter2",
+            ),
+            ("AUTH default hunter2", "drv-redis", "hunter2"),
+            ("HELLO 3 AUTH default hunter2", "drv-redis", "hunter2"),
+            (
+                "MIGRATE h 6379 k 0 5000 AUTH hunter2",
+                "drv-redis",
+                "hunter2",
+            ),
+            (
+                "MIGRATE h 6379 \"\" 0 5000 AUTH2 admin hunter2 KEYS a b",
+                "drv-redis",
+                "hunter2",
+            ),
+            ("CONFIG SET masterauth hunter2", "drv-redis", "hunter2"),
+            (
+                "config set maxmemory 1mb requirepass hunter2",
+                "drv-redis",
+                "hunter2",
+            ),
+            (
+                "ACL SETUSER alice on >hunter2 ~* +@all",
+                "drv-redis",
+                "hunter2",
+            ),
+            (
+                r#"{"createUser": "u", "pwd": "hunter2", "roles": []}"#,
+                "drv-mongodb",
+                "hunter2",
+            ),
+            (
+                r#"{"updateUser":"u","pwd" : "hun\"ter2"}"#,
+                "drv-mongodb",
+                "ter2",
+            ),
+            (
+                r#"{'createUser': 'u', 'password': 'hunter2'}"#,
+                "drv-mongodb",
+                "hunter2",
+            ),
+            (
+                r#"{createUser: "u", pwd: "hunter2"}"#,
+                "drv-mongodb",
+                "hunter2",
+            ),
+        ] {
+            let out = safe_statement(stmt, driver);
+            assert!(!out.contains(secret), "{stmt} -> {out}");
+            assert!(out.contains("***"), "{out}");
+        }
+        assert_eq!(
+            safe_statement("SELECT 'PASSWORD' FROM t WHERE a = 'x'", "drv-postgres"),
+            "SELECT 'PASSWORD' FROM t WHERE a = 'x'"
+        );
+        assert_eq!(safe_statement("SET a 1", "drv-redis"), "SET a 1");
+        assert_eq!(
+            safe_statement(
+                r#"{"find": "users", "filter": {"name": "x"}}"#,
+                "drv-mongodb"
+            ),
+            r#"{"find": "users", "filter": {"name": "x"}}"#
+        );
     }
 }
