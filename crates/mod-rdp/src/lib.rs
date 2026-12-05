@@ -34,8 +34,9 @@ pub use framebuffer::{
     RdpFramebufferPublisher, ResizeDebouncer, swizzle_rgba_to_bgra_in_place,
 };
 pub use ironrdp_session::{
-    LiveIronRdpSession, RdpDialTarget, RdpSessionOptions, build_ironrdp_config,
-    cert_der_fingerprint_sha256, encode_key_actions_fastpath, ensure_rustls_crypto_provider,
+    IoShareDataDisposition, LiveIronRdpSession, RdpDialTarget, RdpSessionOptions,
+    build_ironrdp_config, cert_der_fingerprint_sha256, classify_active_io_share_data,
+    classify_finalization_share_data, encode_key_actions_fastpath, ensure_rustls_crypto_provider,
     key_actions_to_ironrdp_ops, preview_fastpath_event_count, quality_to_performance_flags,
     verify_tofu_fingerprint,
 };
@@ -523,10 +524,84 @@ mod tests {
         assert_eq!((w, h), (2, 2));
         assert_eq!(decoded, rgba);
 
+        // 2b. Windows 32bpp BGRX screenshot with all-zero alpha byte must decode opaque (alpha=255)
+        let mut zero_alpha_dib = dib.clone();
+        for px in zero_alpha_dib[40..].chunks_exact_mut(4) {
+            px[3] = 0;
+        }
+        let (_, _, opaque_decoded) = decode_dib_to_rgba(&zero_alpha_dib).expect("decode BGRX DIB");
+        assert!(opaque_decoded.chunks_exact(4).all(|px| px[3] == 255));
+
         // 3. RDPDR wildcard matching
         assert!(wildcard_match("*", "report.xlsx"));
         assert!(wildcard_match("*.log", "NGINX_ERROR.LOG"));
         assert!(wildcard_match("app_?.txt", "app_1.txt"));
         assert!(!wildcard_match("app_?.txt", "app_12.txt"));
+    }
+
+    #[test]
+    fn resize_reactivation_io_pdu_classification_prevents_ironrdp_013_disconnects() {
+        use ironrdp::pdu::rdp::finalization_messages::{
+            ControlAction, ControlPdu, FontPdu, MonitorLayoutPdu, SynchronizePdu,
+        };
+        use ironrdp::pdu::rdp::headers::ShareDataPdu;
+        use ironrdp::pdu::rdp::server_error_info::{
+            ErrorInfo, ProtocolIndependentCode, ServerSetErrorInfoPdu,
+        };
+
+        // Windows sends MonitorLayout / IME / StatusInfo during and right after MS-RDPEDISP resizes;
+        // ironrdp 0.13 must safely ignore them rather than disconnecting.
+        let monitor_layout = ShareDataPdu::MonitorLayout(MonitorLayoutPdu { monitors: Vec::new() });
+        assert_eq!(
+            classify_active_io_share_data(&monitor_layout),
+            IoShareDataDisposition::IgnoreSafely
+        );
+        assert_eq!(
+            classify_finalization_share_data(&monitor_layout),
+            IoShareDataDisposition::IgnoreSafely
+        );
+        assert_eq!(
+            classify_active_io_share_data(&ShareDataPdu::SetKeyboardImeStatus(Vec::new())),
+            IoShareDataDisposition::IgnoreSafely
+        );
+        assert_eq!(
+            classify_active_io_share_data(&ShareDataPdu::StatusInfoPdu(Vec::new())),
+            IoShareDataDisposition::IgnoreSafely
+        );
+
+        // Critical control & error PDUs must still reach IronRDP handlers
+        let err_pdu = ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(
+            ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::None),
+        ));
+        assert_eq!(
+            classify_active_io_share_data(&err_pdu),
+            IoShareDataDisposition::ForwardToActiveStage
+        );
+        assert_eq!(
+            classify_finalization_share_data(&err_pdu),
+            IoShareDataDisposition::ForwardToFinalization
+        );
+        assert_eq!(
+            classify_active_io_share_data(&ShareDataPdu::ShutdownDenied),
+            IoShareDataDisposition::ForwardToActiveStage
+        );
+        assert_eq!(
+            classify_finalization_share_data(&ShareDataPdu::Synchronize(SynchronizePdu {
+                target_user_id: 1001,
+            })),
+            IoShareDataDisposition::ForwardToFinalization
+        );
+        assert_eq!(
+            classify_finalization_share_data(&ShareDataPdu::Control(ControlPdu {
+                action: ControlAction::Cooperate,
+                grant_id: 0,
+                control_id: 0,
+            })),
+            IoShareDataDisposition::ForwardToFinalization
+        );
+        assert_eq!(
+            classify_finalization_share_data(&ShareDataPdu::FontMap(FontPdu::default())),
+            IoShareDataDisposition::ForwardToFinalization
+        );
     }
 }

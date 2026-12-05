@@ -714,8 +714,8 @@ fn open_dedicated_rdp_window(
         }
         RdpWindowMode::ShmPreview => (960, 540),
     };
-    let win_w = (init_w as f32 + 16.0).min(1680.0);
-    let win_h = (init_h as f32 + 84.0).min(1000.0);
+    let win_w = (init_w as f32).min(1680.0);
+    let win_h = (init_h as f32 + if asset.is_prod() { 62.0 } else { 40.0 }).min(1000.0);
 
     let win_title = if asset.is_prod() {
         format!(
@@ -853,6 +853,7 @@ fn spawn_live_ironrdp_thread(
                 // Keep tunnel broker & SSH session alive for the full lifetime of this RDP window
                 let tunnel_broker = TunnelBroker::default();
                 let mut _ssh_keepalive: Option<LiveSshSession> = None;
+                let mut created_shm_files: Vec<PathBuf> = Vec::new();
 
                 let target = if let Some(tun) = ssh_tunnel {
                     let ssh_res = tokio::select! {
@@ -945,6 +946,7 @@ fn spawn_live_ironrdp_thread(
                             host_wake.notify_waiters();
                             return;
                         };
+                        created_shm_files.push(shm_path.clone());
 
                         if stop.load(Ordering::Relaxed) {
                             let _ = tunnel_broker.reclaim_for_module("mod-rdp").await;
@@ -992,7 +994,7 @@ fn spawn_live_ironrdp_thread(
                                             if !stop.load(Ordering::Relaxed)
                                                 && let Ok(mut t) = telemetry.lock()
                                             {
-                                                t.status_text = format!("输入/控制异常：{err}");
+                                                t.status_text = format!("输入/控制异常：{err:#}");
                                             }
                                             window_wake.notify_waiters();
                                         }
@@ -1025,6 +1027,7 @@ fn spawn_live_ironrdp_thread(
                                                     uuid::Uuid::new_v4()
                                                 ));
                                                 if let Ok(new_pub) = RdpFramebufferPublisher::create("rdp-live", &new_shm, sw, sh) {
+                                                    created_shm_files.push(new_shm.clone());
                                                     publisher = new_pub;
                                                     cur_w = sw;
                                                     cur_h = sh;
@@ -1034,6 +1037,10 @@ fn spawn_live_ironrdp_thread(
                                                         t.shm_path = Some(new_shm);
                                                         t.width = sw;
                                                         t.height = sh;
+                                                        t.status_text = format!(
+                                                            "已连接 {}:{} ({sw}×{sh}) · 分辨率已平滑切换",
+                                                            asset.hostname, asset.port
+                                                        );
                                                     }
                                                     window_wake.notify_waiters();
                                                 }
@@ -1045,7 +1052,7 @@ fn spawn_live_ironrdp_thread(
                                             {
                                                 t.mode_label = "连接中断".into();
                                                 t.shm_path = None;
-                                                t.status_text = format!("IronRDP 会话结束：{err}");
+                                                t.status_text = format!("IronRDP 会话结束：{err:#}");
                                             }
                                             window_wake.notify_waiters();
                                             host_wake.notify_waiters();
@@ -1085,8 +1092,11 @@ fn spawn_live_ironrdp_thread(
                         host_wake.notify_waiters();
                     }
                 }
-                // Always reclaim ephemeral SSH tunnel on exit
+                // Always reclaim ephemeral SSH tunnel and temp SHM files on exit
                 let _ = tunnel_broker.reclaim_for_module("mod-rdp").await;
+                for p in created_shm_files {
+                    let _ = std::fs::remove_file(p);
+                }
             });
         })
         .ok();
@@ -1163,16 +1173,19 @@ pub struct RdpSessionWindowView {
     stop_tx: watch::Sender<bool>,
     window_closed: Arc<AtomicBool>,
     input_tx: Option<mpsc::UnboundedSender<RdpInputEvent>>,
-    window_wake: Arc<Notify>,
     host_wake: Arc<Notify>,
 
     // Optional collapsible Chinese / Unicode direct-type bar inside the remote window
     unicode_bar_open: bool,
     unicode_input: Entity<InputState>,
 
-    // Dynamic resolution debouncer (`MS-RDPEDISP`, 300ms)
+    // Dynamic resolution debouncer (`MS-RDPEDISP`, 500ms drag-stop debounce + anti-oscillation)
     resize_debouncer: ResizeDebouncer,
-    last_observed_canvas: (u16, u16),
+    initial_canvas_captured: bool,
+    last_observed_viewport: (u16, u16),
+    last_sent_resize: Option<(u16, u16)>,
+    last_resize_sent_at: Option<Instant>,
+    resize_timer_armed: Arc<AtomicBool>,
 
     canvas_focus: FocusHandle,
     canvas_bounds: Arc<Mutex<Bounds<Pixels>>>,
@@ -1233,12 +1246,15 @@ impl RdpSessionWindowView {
             stop_tx,
             window_closed,
             input_tx,
-            window_wake,
             host_wake,
             unicode_bar_open: false,
             unicode_input,
-            resize_debouncer: ResizeDebouncer::new(init_w, init_h, 300),
-            last_observed_canvas: (init_w, init_h),
+            resize_debouncer: ResizeDebouncer::new(init_w, init_h, 500),
+            initial_canvas_captured: false,
+            last_observed_viewport: (init_w, init_h),
+            last_sent_resize: None,
+            last_resize_sent_at: None,
+            resize_timer_armed: Arc::new(AtomicBool::new(false)),
             canvas_focus,
             canvas_bounds: Arc::new(Mutex::new(Bounds::default())),
             cached_frame_seq: 0,
@@ -1271,42 +1287,114 @@ impl RdpSessionWindowView {
         self.host_wake.notify_waiters();
     }
 
-    fn check_dynamic_resize(&mut self) {
+    fn compute_window_target_resolution(&self, window: &Window) -> Option<(u16, u16)> {
+        let vp = window.viewport_size();
+        let vw: f32 = vp.width.into();
+        let vh: f32 = vp.height.into();
+        let chrome_h = if self.asset.is_prod() { 62.0 } else { 40.0 };
+        let content_h = vh - chrome_h;
+        if vw < 320.0 || content_h < 240.0 {
+            return None;
+        }
+        // Align width to multiple of 4 and height to even for rock-solid Windows RDP compatibility.
+        let target_w = ((vw as u16) & !3).clamp(640, 4096);
+        let target_h = ((content_h as u16) & !1).clamp(480, 4096);
+        Some((target_w, target_h))
+    }
+
+    fn arm_resize_debounce_timer(&self, delay_ms: u64, cx: &mut Context<Self>) {
+        if self.resize_timer_armed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let armed = self.resize_timer_armed.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(delay_ms))
+                .await;
+            armed.store(false, Ordering::Release);
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn fit_window_now(&mut self, window: &Window) {
+        if self.input_tx.is_none() {
+            return;
+        }
+        let Some((w, h)) = self.compute_window_target_resolution(window) else {
+            return;
+        };
+        self.last_observed_viewport = (w, h);
+        self.initial_canvas_captured = true;
+        self.resize_debouncer.mark_applied(w, h);
+        self.last_sent_resize = Some((w, h));
+        self.last_resize_sent_at = Some(Instant::now());
+        self.send_input(RdpInputEvent::RequestResize {
+            width: w,
+            height: h,
+        });
+        self.toolbar_hint = format!("MS-RDPEDISP 已请求远端适配窗口分辨率 {w}×{h}");
+    }
+
+    fn check_dynamic_resize(&mut self, window: &Window, cx: &mut Context<Self>) {
         if !self.dynamic_resize_enabled || self.input_tx.is_none() {
             return;
         }
-        // Only send MS-RDPEDISP resizes after the first remote desktop frame arrives
-        // (guarantees DRDYNVC + DisplayControl channel negotiation has completed).
-        let connected_seq = self.telemetry.lock().ok().map(|t| t.seq).unwrap_or(0);
+        // Only send MS-RDPEDISP resizes after the first remote desktop frame arrives.
+        let (connected_seq, remote_w, remote_h) = self
+            .telemetry
+            .lock()
+            .ok()
+            .map(|t| (t.seq, t.width as u16, t.height as u16))
+            .unwrap_or((0, 0, 0));
         if connected_seq == 0 {
             return;
         }
-        let Some(bounds) = self.canvas_bounds.lock().ok().map(|g| *g) else {
+        let Some((target_w, target_h)) = self.compute_window_target_resolution(window) else {
             return;
         };
-        let bw: f32 = bounds.size.width.into();
-        let bh: f32 = bounds.size.height.into();
-        if bw < 320.0 || bh < 240.0 {
+        if !self.initial_canvas_captured {
+            self.last_observed_viewport = (target_w, target_h);
+            self.resize_debouncer.mark_applied(target_w, target_h);
+            self.initial_canvas_captured = true;
             return;
         }
-        let target_w = ((bw as u16) & !1).clamp(640, 8192);
-        let target_h = (bh as u16).clamp(480, 8192);
         let now = Instant::now();
-        if (target_w, target_h) != self.last_observed_canvas {
-            self.last_observed_canvas = (target_w, target_h);
+        let dw = target_w.abs_diff(self.last_observed_viewport.0);
+        let dh = target_h.abs_diff(self.last_observed_viewport.1);
+        if dw >= 12 || dh >= 12 {
+            self.last_observed_viewport = (target_w, target_h);
             self.resize_debouncer.request_resize(target_w, target_h, now);
-            let wake = self.window_wake.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(330));
-                wake.notify_waiters();
-            });
+            self.arm_resize_debounce_timer(530, cx);
         }
         if let Some((w, h)) = self.resize_debouncer.poll_ready(now) {
+            if let Some(prev_at) = self.last_resize_sent_at {
+                let elapsed = now.saturating_duration_since(prev_at);
+                if elapsed < Duration::from_millis(900) {
+                    // Cooldown still active: re-queue final size cleanly so we never lose the last drag position.
+                    self.resize_debouncer.request_resize(w, h, now);
+                    let wait_ms = (950u64).saturating_sub(elapsed.as_millis() as u64).max(150);
+                    self.arm_resize_debounce_timer(wait_ms, cx);
+                    return;
+                }
+            }
+            if self.last_sent_resize == Some((w, h)) {
+                return;
+            }
+            if remote_w.abs_diff(w) <= 8 && remote_h.abs_diff(h) <= 8 {
+                self.last_sent_resize = Some((w, h));
+                return;
+            }
+            self.last_sent_resize = Some((w, h));
+            self.last_resize_sent_at = Some(now);
             self.send_input(RdpInputEvent::RequestResize {
                 width: w,
                 height: h,
             });
             self.toolbar_hint = format!("MS-RDPEDISP 已请求远端调整分辨率为 {w}×{h}");
+        } else if let Some(rem_ms) = self.resize_debouncer.remaining_ms(now) {
+            // Re-arm timer if user dragged further after the initial timer was scheduled.
+            self.arm_resize_debounce_timer(rem_ms.max(40) + 30, cx);
         }
     }
 
@@ -1438,7 +1526,7 @@ impl Drop for RdpSessionWindowView {
 impl Render for RdpSessionWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh_gpu_frame(window);
-        self.check_dynamic_resize();
+        self.check_dynamic_resize(window, cx);
 
         let theme = cx.theme();
         let border = theme.border;
@@ -1513,6 +1601,16 @@ impl Render for RdpSessionWindowView {
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dynamic_resize_enabled = !this.dynamic_resize_enabled;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("win-rdp-fit")
+                            .xsmall()
+                            .ghost()
+                            .label("适配窗口")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.fit_window_now(window);
                                 cx.notify();
                             })),
                     )

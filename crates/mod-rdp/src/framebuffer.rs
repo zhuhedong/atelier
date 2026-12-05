@@ -41,6 +41,19 @@ impl ResizeDebouncer {
         }
         None
     }
+
+    /// Remaining milliseconds until a pending resize settles, or `None` if no resize is pending.
+    pub fn remaining_ms(&self, now: Instant) -> Option<u64> {
+        let (_, _, since) = self.pending?;
+        let elapsed = now.saturating_duration_since(since);
+        Some(self.debounce.saturating_sub(elapsed).as_millis() as u64)
+    }
+
+    /// Mark `(width, height)` as already applied and cancel any pending debounced resize.
+    pub fn mark_applied(&mut self, width: u16, height: u16) {
+        self.pending = None;
+        self.last_applied = ((width.clamp(640, 8192)) & !1, height.clamp(480, 8192));
+    }
 }
 
 /// Zero-copy double-buffered Shared Memory frame publisher with dirty-rectangle tracking.

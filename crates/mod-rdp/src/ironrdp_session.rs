@@ -11,8 +11,9 @@ use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use ironrdp::cliprdr::CliprdrClient;
 use ironrdp::connector::{
-    BitmapConfig, ClientConnector, Config, Credentials, DesktopSize,
-    connection_activation::ConnectionActivationState,
+    BitmapConfig, ClientConnector, Config, Credentials, DesktopSize, Sequence as _,
+    connection_activation::{ConnectionActivationSequence, ConnectionActivationState},
+    legacy::{IoChannelPdu, decode_io_channel, decode_send_data_indication, decode_share_control},
 };
 use ironrdp::displaycontrol::client::DisplayControlClient;
 use ironrdp::displaycontrol::pdu::MonitorLayoutEntry;
@@ -21,17 +22,22 @@ use ironrdp::graphics::image_processing::PixelFormat;
 use ironrdp::input::{
     Database as InputDatabase, MouseButton, MousePosition, Operation, Scancode, WheelRotations,
 };
+use ironrdp::pdu::Action;
 use ironrdp::pdu::geometry::Rectangle as _;
 use ironrdp::pdu::rdp::capability_sets::{BitmapCodecs, MajorPlatformType};
 use ironrdp::pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
+use ironrdp::pdu::rdp::headers::{ShareControlPdu, ShareDataPdu};
+use ironrdp::pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
 use ironrdp::rdpdr::Rdpdr;
 use ironrdp::rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
+use ironrdp::session::fast_path::ProcessorBuilder as FastPathProcessorBuilder;
 use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{ActiveStage, ActiveStageOutput};
 use ironrdp_tokio::{FramedWrite as _, TokioFramed};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::sync::Once;
+use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
@@ -231,9 +237,44 @@ impl Default for RdpSessionOptions {
     }
 }
 
+/// Classification of IO-channel `ShareDataPdu` packets for `ironrdp-session 0.7.0` /
+/// `ironrdp-connector 0.7.1` compatibility (avoids fatal disconnects on `MonitorLayout`,
+/// `SetKeyboardImeStatus`, `StatusInfoPdu`, etc. sent by Windows during `MS-RDPEDISP` resizes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IoShareDataDisposition {
+    /// Forward to `ActiveStage::process` (supported natively by `ironrdp-session 0.7.0`).
+    ForwardToActiveStage,
+    /// Forward to `ConnectionActivationSequence::step` during `ConnectionFinalization`.
+    ForwardToFinalization,
+    /// Non-fatal informational PDU not handled by `ironrdp 0.13` — ignore safely.
+    IgnoreSafely,
+}
+
+/// Classify a `ShareDataPdu` received during the normal active session stage.
+pub fn classify_active_io_share_data(pdu: &ShareDataPdu) -> IoShareDataDisposition {
+    match pdu {
+        ShareDataPdu::SaveSessionInfo(_)
+        | ShareDataPdu::SetKeyboardIndicators(_)
+        | ShareDataPdu::ServerSetErrorInfo(_)
+        | ShareDataPdu::ShutdownDenied => IoShareDataDisposition::ForwardToActiveStage,
+        _ => IoShareDataDisposition::IgnoreSafely,
+    }
+}
+
+/// Classify a `ShareDataPdu` received during `DeactivateAll` -> `ConnectionFinalization`.
+pub fn classify_finalization_share_data(pdu: &ShareDataPdu) -> IoShareDataDisposition {
+    match pdu {
+        ShareDataPdu::Synchronize(_)
+        | ShareDataPdu::Control(_)
+        | ShareDataPdu::FontMap(_)
+        | ShareDataPdu::ServerSetErrorInfo(_) => IoShareDataDisposition::ForwardToFinalization,
+        _ => IoShareDataDisposition::IgnoreSafely,
+    }
+}
+
 /// Connected pure-Rust IronRDP active session with:
 /// - `CLIPRDR` bidirectional text + image clipboard
-/// - `MS-RDPEDISP` dynamic window resize DVC
+/// - `MS-RDPEDISP` dynamic window resize DVC with safe `DeactivateAll` reactivation
 /// - `RDPDR` + `RDPSND` confined single-folder redirection (when explicitly authorized)
 /// - Full modifier-synchronized keyboard + Chinese/Unicode input + mouse + software cursor
 pub struct LiveIronRdpSession {
@@ -241,6 +282,7 @@ pub struct LiveIronRdpSession {
     pub desktop_width: u16,
     pub desktop_height: u16,
     pub rdpdr_active_share: Option<String>,
+    io_channel_id: u16,
     keymap: RdpKeymapConfig,
     framed: TokioFramed<ironrdp_tls::TlsStream<TcpStream>>,
     active_stage: ActiveStage,
@@ -248,6 +290,10 @@ pub struct LiveIronRdpSession {
     input_db: InputDatabase,
     clipboard_bridge: ClipboardBridgeHandle,
     cliprdr_rx: mpsc::UnboundedReceiver<CliprdrCommand>,
+    resize_in_flight: bool,
+    resize_started_at: Option<Instant>,
+    last_resize_completed_at: Option<Instant>,
+    pending_resize: Option<(u16, u16)>,
 }
 
 impl LiveIronRdpSession {
@@ -366,6 +412,7 @@ impl LiveIronRdpSession {
 
         let w = connection_result.desktop_size.width;
         let h = connection_result.desktop_size.height;
+        let io_channel_id = connection_result.io_channel_id;
         let image = DecodedImage::new(PixelFormat::RgbA32, w, h);
         let active_stage = ActiveStage::new(connection_result);
 
@@ -374,6 +421,7 @@ impl LiveIronRdpSession {
             desktop_width: w,
             desktop_height: h,
             rdpdr_active_share,
+            io_channel_id,
             keymap: options.keymap,
             framed: tls_framed,
             active_stage,
@@ -381,13 +429,19 @@ impl LiveIronRdpSession {
             input_db: InputDatabase::new(),
             clipboard_bridge,
             cliprdr_rx: clip_rx,
+            resize_in_flight: false,
+            resize_started_at: None,
+            last_resize_completed_at: None,
+            pending_resize: None,
         })
     }
 
-    /// Poll local OS clipboard for user copy actions and flush all pending CLIPRDR SVC messages.
+    /// Poll local OS clipboard for user copy actions, flush CLIPRDR, and dispatch any deferred resize.
     pub async fn poll_clipboard_and_flush(&mut self) -> Result<()> {
         self.clipboard_bridge.poll_local_os_clipboard();
-        self.flush_cliprdr_commands().await
+        self.flush_cliprdr_commands().await?;
+        let _ = self.flush_pending_resize().await?;
+        Ok(())
     }
 
     /// Drain pending CLIPRDR backend commands (`InitiateCopy`, `InitiatePaste`, `SubmitFormatData`).
@@ -419,6 +473,20 @@ impl LiveIronRdpSession {
         publisher: &mut RdpFramebufferPublisher,
     ) -> Result<Option<atelier_protocol::FrameReadySignal>> {
         let (action, payload) = self.framed.read_pdu().await.context("read IronRDP PDU")?;
+
+        // Pre-filter IO-channel `ShareDataPdu` variants that `ironrdp-session 0.7.0` rejects
+        // (most importantly `ShareDataPdu::MonitorLayout` emitted by Windows right after resize!).
+        if action == Action::X224
+            && let Ok(data_ctx) = decode_send_data_indication(&payload)
+            && data_ctx.channel_id == self.io_channel_id
+            && let Ok(IoChannelPdu::Data(share_ctx)) = decode_io_channel(data_ctx)
+            && classify_active_io_share_data(&share_ctx.pdu)
+                == IoShareDataDisposition::IgnoreSafely
+        {
+            self.flush_cliprdr_commands().await?;
+            return Ok(publisher.flush());
+        }
+
         let outputs = self
             .active_stage
             .process(&mut self.image, action, &payload)
@@ -435,32 +503,13 @@ impl LiveIronRdpSession {
                     self.blit_region_to_publisher(region, publisher)?;
                 }
                 ActiveStageOutput::DeactivateAll(mut connection_activation) => {
-                    let mut buf = ironrdp::core::WriteBuf::new();
-                    loop {
-                        ironrdp_tokio::single_sequence_step(
-                            &mut self.framed,
-                            &mut *connection_activation,
-                            &mut buf,
-                        )
+                    self.reactivate_after_deactivate_all(&mut connection_activation)
                         .await
-                        .context("IronRDP DeactivateAll reactivation step failed")?;
-                        if let ConnectionActivationState::Finalized { desktop_size, .. } =
-                            connection_activation.state
-                        {
-                            if desktop_size.width != self.desktop_width
-                                || desktop_size.height != self.desktop_height
-                            {
-                                self.desktop_width = desktop_size.width;
-                                self.desktop_height = desktop_size.height;
-                                self.image = DecodedImage::new(
-                                    PixelFormat::RgbA32,
-                                    self.desktop_width,
-                                    self.desktop_height,
-                                );
-                            }
-                            break;
-                        }
-                    }
+                        .context("IronRDP DeactivateAll reactivation failed")?;
+                    // Return immediately so caller can recreate the SHM buffer with the new dimensions
+                    // before any subsequent graphics frames are blitted.
+                    self.flush_cliprdr_commands().await?;
+                    return Ok(None);
                 }
                 ActiveStageOutput::Terminate(reason) => {
                     bail!("RDP session terminated by server: {reason}");
@@ -474,11 +523,179 @@ impl LiveIronRdpSession {
         Ok(publisher.flush())
     }
 
+    /// Safely drive the Deactivation-Reactivation Sequence (`MS-RDPBCGR 1.3.1.3`) across
+    /// `MS-RDPEDISP` dynamic resizes without failing on in-flight Fast-Path frames, SVC frames,
+    /// or `ShareDataPdu::MonitorLayout` (which `ironrdp-connector 0.7.1` doesn't handle).
+    async fn reactivate_after_deactivate_all(
+        &mut self,
+        connection_activation: &mut ConnectionActivationSequence,
+    ) -> Result<()> {
+        let mut buf = ironrdp::core::WriteBuf::new();
+
+        loop {
+            if let ConnectionActivationState::Finalized {
+                io_channel_id,
+                user_channel_id,
+                desktop_size,
+                enable_server_pointer,
+                pointer_software_rendering,
+            } = connection_activation.state
+            {
+                self.io_channel_id = io_channel_id;
+                self.desktop_width = desktop_size.width;
+                self.desktop_height = desktop_size.height;
+                self.image = DecodedImage::new(
+                    PixelFormat::RgbA32,
+                    self.desktop_width,
+                    self.desktop_height,
+                );
+                // Reset Fast-Path processor to discard any stale partial fragments / old pointer cache!
+                self.active_stage.set_fastpath_processor(
+                    FastPathProcessorBuilder {
+                        io_channel_id,
+                        user_channel_id,
+                        enable_server_pointer,
+                        pointer_software_rendering,
+                    }
+                    .build(),
+                );
+                self.resize_in_flight = false;
+                self.resize_started_at = None;
+                self.last_resize_completed_at = Some(Instant::now());
+                return Ok(());
+            }
+
+            // Pure client-send steps (`SendSynchronize`, `SendControlCooperate`, `SendRequestControl`, `SendFontList`)
+            if connection_activation.next_pdu_hint().is_none() {
+                buf.clear();
+                let written = connection_activation
+                    .step(&[], &mut buf)
+                    .context("reactivation client step")?;
+                if let Some(len) = written.size() {
+                    self.framed.write_all(&buf[..len]).await?;
+                }
+                continue;
+            }
+
+            // Waiting for server PDU (`CapabilitiesExchange` or `ConnectionFinalization::WaitForResponse`)
+            let (action, frame) = self
+                .framed
+                .read_pdu()
+                .await
+                .context("read PDU during reactivation")?;
+
+            // Drop in-flight Fast-Path graphics/pointer frames from the old desktop surface.
+            if action != Action::X224 {
+                continue;
+            }
+
+            let data_ctx = match decode_send_data_indication(&frame) {
+                Ok(ctx) => ctx,
+                Err(err) => {
+                    bail!("server disconnected during reactivation: {err}");
+                }
+            };
+
+            // Route in-flight SVC frames (`DRDYNVC` / `CLIPRDR` / `RDPDR` / `RDPSND`) to `active_stage`
+            // so virtual channels stay synchronized across resizes instead of crashing reactivation!
+            if data_ctx.channel_id != self.io_channel_id {
+                if let Ok(svc_outputs) =
+                    self.active_stage
+                        .process(&mut self.image, Action::X224, &frame)
+                {
+                    for out in svc_outputs {
+                        if let ActiveStageOutput::ResponseFrame(bytes) = out
+                            && !bytes.is_empty()
+                        {
+                            self.framed.write_all(&bytes).await?;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let Ok(ctrl_ctx) = decode_share_control(data_ctx) else {
+                continue;
+            };
+
+            match (&connection_activation.state, ctrl_ctx.pdu) {
+                (
+                    ConnectionActivationState::CapabilitiesExchange { .. },
+                    ShareControlPdu::ServerDemandActive(_),
+                ) => {
+                    buf.clear();
+                    let written = connection_activation
+                        .step(&frame, &mut buf)
+                        .context("reactivation DemandActive step")?;
+                    if let Some(len) = written.size() {
+                        self.framed.write_all(&buf[..len]).await?;
+                    }
+                }
+                (
+                    ConnectionActivationState::CapabilitiesExchange { .. },
+                    ShareControlPdu::Data(hdr),
+                ) => {
+                    if let ShareDataPdu::ServerSetErrorInfo(err_pdu) = hdr.share_data_pdu
+                        && !matches!(
+                            err_pdu.0,
+                            ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::None)
+                        )
+                    {
+                        bail!("server error during reactivation: {}", err_pdu.0.description());
+                    }
+                    // Ignore stray pre-reactivation IO data frames while waiting for ServerDemandActive.
+                }
+                (
+                    ConnectionActivationState::ConnectionFinalization { .. },
+                    ShareControlPdu::ServerDeactivateAll(_),
+                ) => {
+                    // Server issued a nested DeactivateAll (common during rapid display mode transitions).
+                    *connection_activation = connection_activation.reset_clone();
+                }
+                (
+                    ConnectionActivationState::ConnectionFinalization { .. },
+                    ShareControlPdu::ServerDemandActive(_),
+                ) => {
+                    *connection_activation = connection_activation.reset_clone();
+                    buf.clear();
+                    let written = connection_activation
+                        .step(&frame, &mut buf)
+                        .context("reactivation restarted DemandActive step")?;
+                    if let Some(len) = written.size() {
+                        self.framed.write_all(&buf[..len]).await?;
+                    }
+                }
+                (
+                    ConnectionActivationState::ConnectionFinalization { .. },
+                    ShareControlPdu::Data(hdr),
+                ) if classify_finalization_share_data(&hdr.share_data_pdu)
+                    == IoShareDataDisposition::ForwardToFinalization =>
+                {
+                    buf.clear();
+                    let written = connection_activation
+                        .step(&frame, &mut buf)
+                        .context("reactivation ConnectionFinalization step")?;
+                    if let Some(len) = written.size() {
+                        self.framed.write_all(&buf[..len]).await?;
+                    }
+                }
+                // Otherwise (`MonitorLayout`, `SaveSessionInfo`, `SetKeyboardIndicators`, etc.):
+                // safely skip so `ironrdp-connector 0.7.1` doesn't fail with "unexpected server message"!
+                _ => {}
+            }
+        }
+    }
+
     fn blit_region_to_publisher(
         &self,
         region: ironrdp::pdu::geometry::InclusiveRectangle,
         publisher: &mut RdpFramebufferPublisher,
     ) -> Result<()> {
+        let (pub_w, pub_h) = publisher.dimensions();
+        if pub_w != self.image.width() as u32 || pub_h != self.image.height() as u32 {
+            // Skip mismatched blit during a resolution transition until caller recreates SHM.
+            return Ok(());
+        }
         let rx = region.left as u32;
         let ry = region.top as u32;
         let rw = region.width() as u32;
@@ -499,8 +716,92 @@ impl LiveIronRdpSession {
         Ok(())
     }
 
-    /// Request dynamic remote desktop resize over `MS-RDPEDISP` DVC.
+    /// Check whether `Microsoft::Windows::RDS::DisplayControl` DVC is BOTH capabilities-ready
+    /// AND still open in `DrdynvcClient` (guards against `ironrdp-dvc 0.4.1` stale `channel_id`).
+    pub fn is_display_control_ready(&mut self) -> bool {
+        let Some(channel_id) = self
+            .active_stage
+            .get_dvc::<DisplayControlClient>()
+            .and_then(|dvc| {
+                let dc = dvc.channel_processor_downcast_ref::<DisplayControlClient>()?;
+                if dc.ready() {
+                    dvc.channel_id()
+                } else {
+                    None
+                }
+            })
+        else {
+            return false;
+        };
+        self.active_stage.get_dvc_by_channel_id(channel_id).is_some()
+    }
+
+    /// Dispatch a deferred resize once DVC is ready and the post-resize cooldown has elapsed.
+    pub async fn flush_pending_resize(&mut self) -> Result<bool> {
+        // Safety release if server ignored an earlier resize request for > 4s
+        if self.resize_in_flight
+            && self
+                .resize_started_at
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(4))
+        {
+            self.resize_in_flight = false;
+            self.resize_started_at = None;
+        }
+        if self.resize_in_flight {
+            return Ok(false);
+        }
+        if let Some(done_at) = self.last_resize_completed_at
+            && done_at.elapsed() < Duration::from_millis(600)
+        {
+            return Ok(false);
+        }
+        let Some((w, h)) = self.pending_resize else {
+            return Ok(false);
+        };
+        if !self.is_display_control_ready() {
+            return Ok(false);
+        }
+        self.pending_resize = None;
+        self.send_resize_now(w, h).await
+    }
+
+    /// Request dynamic remote desktop resize over `MS-RDPEDISP` DVC (serialized + coalesced).
     pub async fn request_resize(&mut self, width: u16, height: u16) -> Result<bool> {
+        // Align width to multiple of 4 and height to even for maximum Windows RDP compatibility.
+        let aligned_w = (width & !3).clamp(640, 4096);
+        let aligned_h = (height & !1).clamp(480, 4096);
+        let (adj_w, adj_h) =
+            MonitorLayoutEntry::adjust_display_size(aligned_w as u32, aligned_h as u32);
+        if adj_w == self.desktop_width as u32 && adj_h == self.desktop_height as u32 {
+            self.pending_resize = None;
+            return Ok(false);
+        }
+
+        // Release stale in-flight lock if server didn't reactivate within 4s
+        if self.resize_in_flight
+            && self
+                .resize_started_at
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(4))
+        {
+            self.resize_in_flight = false;
+            self.resize_started_at = None;
+        }
+
+        let cooldown_active = self
+            .last_resize_completed_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(600));
+
+        if self.resize_in_flight || cooldown_active || !self.is_display_control_ready() {
+            // Coalesce into latest requested size — will fire cleanly via `flush_pending_resize`.
+            self.pending_resize = Some((adj_w as u16, adj_h as u16));
+            return Ok(false);
+        }
+
+        self.pending_resize = None;
+        self.send_resize_now(adj_w as u16, adj_h as u16).await
+    }
+
+    async fn send_resize_now(&mut self, width: u16, height: u16) -> Result<bool> {
         let (adj_w, adj_h) = MonitorLayoutEntry::adjust_display_size(width as u32, height as u32);
         if adj_w == self.desktop_width as u32 && adj_h == self.desktop_height as u32 {
             return Ok(false);
@@ -512,6 +813,8 @@ impl LiveIronRdpSession {
             let bytes = res.context("encode MS-RDPEDISP resize PDU")?;
             if !bytes.is_empty() {
                 self.framed.write_all(&bytes).await?;
+                self.resize_in_flight = true;
+                self.resize_started_at = Some(Instant::now());
                 return Ok(true);
             }
         }
@@ -658,7 +961,11 @@ impl LiveIronRdpSession {
                     vec![Operation::UnicodeKeyReleased(ch)]
                 }
             }
-            RdpInputEvent::MouseMove { x, y } => vec![Operation::MouseMove(MousePosition { x, y })],
+            RdpInputEvent::MouseMove { x, y } => {
+                let cx = x.min(self.desktop_width.saturating_sub(1));
+                let cy = y.min(self.desktop_height.saturating_sub(1));
+                vec![Operation::MouseMove(MousePosition { x: cx, y: cy })]
+            }
             RdpInputEvent::MouseButton { button, press } => {
                 let mb = match button {
                     RdpMouseButton::Left => MouseButton::Left,
