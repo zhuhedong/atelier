@@ -1,0 +1,1 @@
+//! Crate-wide `DbError` (thiserror).

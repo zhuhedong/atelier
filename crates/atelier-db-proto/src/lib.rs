@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use zeroize::Zeroizing;
 
 pub const MAX_DRIVER_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
@@ -90,6 +91,12 @@ impl DbValue {
         }
     }
 
+    /// Renders a generic SQL-ish literal **for display only**.
+    ///
+    /// Must never be spliced into executable SQL: it does not escape backslashes (MySQL and
+    /// ClickHouse treat `\\` as an escape by default) and renders bytes as `X'..'`, which
+    /// PostgreSQL `bytea` does not accept. Drivers bind parameters; `mod-db` uses its own
+    /// dialect-aware literal renderer.
     pub fn to_sql_literal(&self) -> String {
         match self {
             DbValue::Null => "NULL".into(),
@@ -146,7 +153,8 @@ impl DbValue {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// `Debug` is implemented by hand: values of credential-like `params` keys are printed as `***`.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ConnectionConfig {
     pub id: String,
     pub name: String,
@@ -165,6 +173,46 @@ pub struct ConnectionConfig {
 
 fn default_env() -> String {
     "dev".into()
+}
+
+const REDACTED_PARAM_MARKERS: [&str; 5] = ["password", "pwd", "secret", "token", "key"];
+
+fn is_credential_param_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    REDACTED_PARAM_MARKERS.iter().any(|m| key.contains(m))
+}
+
+struct RedactedParams<'a>(&'a BTreeMap<String, String>);
+
+impl std::fmt::Debug for RedactedParams<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map()
+            .entries(self.0.iter().map(|(k, v)| {
+                let shown: &dyn std::fmt::Debug = if is_credential_param_key(k) {
+                    &"***"
+                } else {
+                    v
+                };
+                (k, shown)
+            }))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ConnectionConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionConfig")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("driver_id", &self.driver_id)
+            .field("env", &self.env)
+            .field("project_id", &self.project_id)
+            .field("params", &RedactedParams(&self.params))
+            .field("ssh_tunnel_host_id", &self.ssh_tunnel_host_id)
+            .field("read_only", &self.read_only)
+            .field("ai_exclude", &self.ai_exclude)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,12 +389,16 @@ pub enum DbDriverResponse {
 }
 
 /// Write a 4-byte BE length-prefixed MessagePack frame (used between `mod-db` and dynamic `drv-*` Sidecars).
+///
+/// The encode buffer may carry materialized credentials, so it is zeroized on drop.
 pub async fn write_driver_msg<W, T>(writer: &mut W, msg: &T) -> Result<()>
 where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
-    let bytes = rmp_serde::to_vec_named(msg).context("encode driver MessagePack frame")?;
+    let bytes = Zeroizing::new(
+        rmp_serde::to_vec_named(msg).context("encode driver MessagePack frame")?,
+    );
     if bytes.len() > MAX_DRIVER_FRAME_BYTES {
         bail!("driver frame too large: {} bytes", bytes.len());
     }
@@ -382,6 +434,57 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_config_debug_redacts_credential_params() {
+        let mut params = BTreeMap::new();
+        params.insert("host".to_string(), "db.internal".to_string());
+        params.insert("user".to_string(), "app".to_string());
+        params.insert("password".to_string(), "hunter2-pw".to_string());
+        params.insert("PWD".to_string(), "upper-pwd".to_string());
+        params.insert("client_secret".to_string(), "s3cr3t".to_string());
+        params.insert("Api_Token".to_string(), "tok-123".to_string());
+        params.insert("private_key".to_string(), "-----BEGIN KEY-----".to_string());
+        params.insert("password_secret_id".to_string(), "vault-id-9".to_string());
+        let cfg = ConnectionConfig {
+            id: "c1".into(),
+            name: "demo".into(),
+            driver_id: "drv-postgres".into(),
+            env: "prod".into(),
+            project_id: None,
+            params,
+            ssh_tunnel_host_id: None,
+            read_only: true,
+            ai_exclude: false,
+        };
+        let debug = format!("{cfg:?}");
+        let pretty = format!("{cfg:#?}");
+        for out in [&debug, &pretty] {
+            for secret in [
+                "hunter2-pw",
+                "upper-pwd",
+                "s3cr3t",
+                "tok-123",
+                "BEGIN KEY",
+                "vault-id-9",
+            ] {
+                assert!(!out.contains(secret), "leaked {secret} in {out}");
+            }
+            assert!(out.contains("db.internal"));
+            assert!(out.contains("\"app\""));
+            assert!(out.contains("\"password\": \"***\""));
+            assert!(out.contains("drv-postgres"));
+        }
+        assert!(debug.starts_with("ConnectionConfig {"));
+
+        let req = DbDriverRequest::TestConnection { config: cfg.clone() };
+        assert!(!format!("{req:?}").contains("hunter2-pw"));
+
+        // Wire format is unaffected: the real value still round-trips.
+        let bytes = rmp_serde::to_vec_named(&cfg).unwrap();
+        let back: ConnectionConfig = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(back.params["password"], "hunter2-pw");
+    }
 
     #[tokio::test]
     async fn driver_protocol_messagepack_roundtrip_and_lossless_values() {
