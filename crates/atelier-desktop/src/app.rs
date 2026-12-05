@@ -796,7 +796,7 @@ impl Focusable for AtelierApp {
 }
 
 impl Render for AtelierApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.last_idle_check.elapsed() >= Duration::from_secs(5) {
             self.last_idle_check = Instant::now();
             self.sync_vault_state();
