@@ -96,9 +96,7 @@ impl<'c> ReadOnlyAuthorizer<'c> {
             AuthAction::Select
             | AuthAction::Read { .. }
             | AuthAction::Function { .. }
-            | AuthAction::Recursive
-            | AuthAction::Transaction { .. }
-            | AuthAction::Savepoint { .. } => Authorization::Allow,
+            | AuthAction::Recursive => Authorization::Allow,
             AuthAction::Pragma {
                 pragma_name,
                 pragma_value,
@@ -784,6 +782,77 @@ mod tests {
             assert_eq!(err_code(&resp), codes::READ_ONLY_VIOLATION);
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn writable_metadata_never_creates_or_seeds() {
+        let dir = TempDir::new();
+        let missing = dir.file("sub/missing.db");
+        run(|mut c| async move {
+            for option in [("create_if_missing", "true"), ("demo_seed", "true")] {
+                let cfg = cfg(&[("path", &missing), option]);
+                for req in [
+                    DbDriverRequest::ListSchemas {
+                        config: cfg.clone(),
+                    },
+                    describe(&cfg, "customers"),
+                ] {
+                    assert_eq!(
+                        err_code(&c.call(&req).await.unwrap()),
+                        codes::CONNECTION_FAILED
+                    );
+                    assert!(!std::path::Path::new(&missing).parent().unwrap().exists());
+                }
+            }
+            let demo = cfg(&[("path", ":memory:"), ("demo_seed", "true")]);
+            let count = "SELECT count(*) FROM sqlite_schema";
+            assert_eq!(
+                sql_ok(&mut c, &demo, count).await.rows[0][0],
+                DbValue::Int64(0)
+            );
+            let result = c
+                .call(&DbDriverRequest::ListSchemas {
+                    config: demo.clone(),
+                })
+                .await
+                .unwrap();
+            assert!(
+                matches!(result, DbDriverResponse::Schemas { tables, .. } if tables.is_empty())
+            );
+            assert!(matches!(
+                c.call(&DbDriverRequest::TestConnection {
+                    config: demo.clone()
+                })
+                .await
+                .unwrap(),
+                DbDriverResponse::Ok { .. }
+            ));
+            assert_eq!(
+                sql_ok(&mut c, &demo, "SELECT count(*) FROM customers")
+                    .await
+                    .rows[0][0],
+                DbValue::Int64(50)
+            );
+        })
+        .await;
+    }
+
+    #[test]
+    fn read_only_transaction_control_preserves_active_transaction() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("BEGIN; SAVEPOINT pending").unwrap();
+        for sql in [
+            "COMMIT",
+            "ROLLBACK",
+            "SAVEPOINT other",
+            "RELEASE pending",
+            "ROLLBACK TO pending",
+        ] {
+            let err = super::execute(&conn, sql, 1, 0, true).unwrap_err();
+            assert_eq!(err.code, codes::READ_ONLY_VIOLATION);
+            assert!(!conn.is_autocommit());
+        }
+        conn.execute_batch("RELEASE pending; ROLLBACK").unwrap();
     }
 
     #[test]

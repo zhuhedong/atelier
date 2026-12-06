@@ -15,7 +15,7 @@
 //! creates the file or its directories and never seeds demo data (a missing file is
 //! `connection_failed`). That is the case for every request on a `config.read_only` connection,
 //! and for a read-only `ExecuteQuery` on a write-capable config whose connection is not open yet,
-//! `demo_seed` configs included: the demo database is created and seeded only by a write-capable
+//! `demo_seed` configs included: the demo database is created and seeded by a writable `TestConnection`
 //! request (`mod-db` sends a `TestConnection` before the first other request).
 
 use atelier_db_proto::ConnectionConfig;
@@ -99,9 +99,6 @@ pub fn open(o: &OpenOptions) -> DriverResult<Connection> {
         r.get::<_, i64>(0)
     })
     .map_err(connection_failed)?;
-    if o.demo_seed && !o.read_only {
-        crate::demo::seed_if_empty(&conn).map_err(query_failed)?;
-    }
     Ok(conn)
 }
 
