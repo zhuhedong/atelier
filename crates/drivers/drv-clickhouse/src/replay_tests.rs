@@ -597,3 +597,39 @@ async fn staged_mutations_precheck_then_apply() {
     assert_eq!(reqs[1].param("readonly"), None);
     assert!(bodies[2..].iter().all(|b| b.starts_with("SELECT count()")));
 }
+
+#[tokio::test]
+async fn redirects_are_not_followed_and_credentials_stay_put() {
+    let other = fake_http::start(|_| Reply::ok(rows(&["v"], &["String"], &[json!(["x"])]))).await;
+    for status in [301u16, 302, 303, 307, 308] {
+        let target = format!("{}/elsewhere", other.url);
+        let server = fake_http::start(move |_| Reply {
+            status,
+            headers: vec![("Location".into(), target.clone())],
+            body: String::new(),
+        })
+        .await;
+        run(&server, |mut c, config| async move {
+            let (code, message) = error(
+                c.call(&exec(&config, "SELECT 1", 10, 0, true))
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(code, codes::CONNECTION_FAILED, "{status}");
+            assert!(message.contains("redirect"), "{message}");
+            assert!(!message.contains(PASSWORD));
+            let (code, _) = error(
+                c.call(&DbDriverRequest::TestConnection { config })
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(code, codes::CONNECTION_FAILED);
+        })
+        .await;
+        assert_eq!(server.captured().len(), 2, "{status}");
+    }
+    assert!(
+        other.captured().is_empty(),
+        "the redirect target must never receive a request (or the credential headers)"
+    );
+}

@@ -1,7 +1,10 @@
 //! ClickHouse HTTP interface client (plan §3.8).
 //!
 //! Credentials travel only in `X-ClickHouse-User` / `X-ClickHouse-Key` headers (marked
-//! sensitive), never in the URL. Proxies are disabled (RFC-06: databases are reached directly).
+//! sensitive), never in the URL. Proxies are disabled (RFC-06: databases are reached directly),
+//! including system / environment proxies. Redirects are never followed: reqwest only strips
+//! well-known auth headers on cross-host redirects, not the `X-ClickHouse-*` ones, so a 3xx is
+//! reported as `connection_failed` instead.
 
 use atelier_db_proto::ConnectionConfig;
 use drv_common::{DriverError, DriverResult, codes, params};
@@ -138,6 +141,7 @@ impl ChClient {
         }
         let http = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .default_headers(headers)
             .build()
@@ -192,6 +196,15 @@ impl ChClient {
             .map_err(transport_error)?;
         if resp.status().is_success() {
             return Ok(resp);
+        }
+        if resp.status().is_redirection() {
+            return Err(DriverError::new(
+                codes::CONNECTION_FAILED,
+                format!(
+                    "ClickHouse HTTP {} redirect refused: redirects are not followed; point `url` at the final endpoint",
+                    resp.status()
+                ),
+            ));
         }
         let header_code = resp
             .headers()
