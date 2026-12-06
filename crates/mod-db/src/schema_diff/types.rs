@@ -327,17 +327,20 @@ pub fn column_nullable(d: Dialect, c: &ColumnDef) -> bool {
 }
 
 static NUMBER_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$").expect("number regex")
+    regex::Regex::new(r"^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$")
+        .expect("number regex")
 });
 static PG_CAST_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"(?i)::\s*[a-z_][a-z0-9_ ]*(\(\s*\d+(\s*,\s*\d+)?\s*\))?(\[\])?\s*$")
-        .expect("cast regex")
+    regex::Regex::new(
+        r"(?i)::\s*(text|character varying|varchar|bigint|integer|smallint|numeric|boolean)\s*$",
+    )
+    .expect("cast regex")
+});
+static PG_SEQUENCE_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i)^nextval\(\s*'(?:[^']|'')+'::regclass\s*\)$").expect("sequence regex")
 });
 static NOW_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(
-        r"(?i)^(current_timestamp|localtimestamp|now|now64)(\(\s*\d*\s*\))?$|^datetime\('now'\)$",
-    )
-    .expect("now regex")
+    regex::Regex::new(r"(?i)^(?:current_timestamp(?:\([0-6]?\))?|localtimestamp(?:\([0-6]\))?|now\(\)|now64\([0-9]?\)|datetime\('now'\))$").expect("now regex")
 });
 
 /// The first unknown (engine-specific) type inside `t`.
@@ -352,8 +355,26 @@ fn unknown_type(t: &LogicalType) -> Option<&str> {
 /// `'…'` literal value: `''` doubling everywhere, plus the usual backslash escapes for MySQL /
 /// ClickHouse. `None` for anything else (prefixes, concatenation, unknown escapes).
 fn parse_quoted(e: &str, from: Dialect) -> Option<String> {
+    // MySQL's driver uses the charset introducer for mode-independent text.
+    if from == Dialect::MySql
+        && e.get(..11)
+            .is_some_and(|p| p.eq_ignore_ascii_case("_utf8mb4 X'"))
+    {
+        let hex = e[11..].strip_suffix('\'')?;
+        if !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+            .collect::<Option<Vec<_>>>()?;
+        return String::from_utf8(bytes).ok();
+    }
+    let pg_escaped =
+        from == Dialect::Postgres && e.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("E'"));
+    let e = if pg_escaped { &e[1..] } else { e };
     let inner = e.strip_prefix('\'')?.strip_suffix('\'')?;
-    let backslash = matches!(from, Dialect::MySql | Dialect::ClickHouse);
+    let backslash = pg_escaped || matches!(from, Dialect::MySql | Dialect::ClickHouse);
     let mut out = String::with_capacity(inner.len());
     let mut it = inner.chars().peekable();
     while let Some(c) = it.next() {
@@ -407,21 +428,32 @@ fn convert_default(
     to: Dialect,
     lt: &LogicalType,
 ) -> Result<Option<String>, String> {
+    super::ddl::check_fragment(expr, from)?;
     let mut e = unwrap_parens(expr).to_string();
     if e.is_empty() {
-        return Ok(None);
+        return Err("empty default expression".into());
     }
-    if from == Dialect::Postgres {
-        while PG_CAST_RE.is_match(&e) {
-            e = unwrap_parens(&PG_CAST_RE.replace(&e, "")).to_string();
+    if from == Dialect::Postgres
+        && let Some(cast) = PG_CAST_RE.captures(&e)
+    {
+        let cast_type = parse_type(from, &cast[1]);
+        let compatible = match (lt, &cast_type) {
+            (LogicalType::Varchar(_), LogicalType::Varchar(_) | LogicalType::Text)
+            | (LogicalType::Text, LogicalType::Varchar(_))
+            | (LogicalType::Decimal { .. }, LogicalType::Decimal { .. }) => true,
+            _ => lt == &cast_type,
+        };
+        if !compatible {
+            return Err("cannot preserve default cast".into());
         }
+        e = unwrap_parens(&e[..cast.get(0).unwrap().start()]).to_owned();
     }
     let upper = e.to_ascii_uppercase();
     let boolean = |b: bool| to.literal(&DbValue::Bool(b));
     if upper == "NULL" {
         return Ok(Some("NULL".into()));
     }
-    if from == Dialect::Postgres && upper.starts_with("NEXTVAL(") {
+    if from == Dialect::Postgres && PG_SEQUENCE_RE.is_match(&e) {
         return Ok(None);
     }
     if NOW_RE.is_match(&e) {
@@ -467,12 +499,68 @@ fn convert_default(
             | LogicalType::Timestamp { .. }
     );
     if let Some(v) = quoted.filter(|_| text_like) {
+        if v.contains('\0') && matches!(to, Dialect::Postgres | Dialect::Sqlite) {
+            return Err("target does not support embedded NUL in a text literal".into());
+        }
         return Ok(Some(to.string_literal(&v)));
     }
-    if from == Dialect::MySql && text_like && !e.contains('(') {
-        return Ok(Some(to.string_literal(&e)));
-    }
+
     Err(format!("default `{expr}` cannot be converted to {to:?}"))
+}
+
+/// MySQL introspection can give back strings escaped for the default SQL
+/// mode. Re-encode them before executing on another session.
+pub(super) fn native_default(expr: &str, d: Dialect) -> String {
+    if d == Dialect::MySql
+        && let Some(value) = parse_quoted(unwrap_parens(expr), d)
+    {
+        return d.string_literal(&value);
+    }
+    expr.to_owned()
+}
+
+// Preserve common native expressions without allowing extra column definitions
+// or constraints after the expression. Other native syntax fails closed.
+fn native_scalar(expr: &str, d: Dialect) -> bool {
+    use crate::safety::splitter::{Tok, tokens};
+    let e = unwrap_parens(expr);
+    let upper = e.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CURRENT_DATE" | "CURRENT_TIME")
+        || matches!(
+            (d, upper.as_str()),
+            (Dialect::Postgres, "GEN_RANDOM_UUID()" | "RANDOM()")
+                | (Dialect::MySql, "UUID()" | "RAND()")
+                | (Dialect::Sqlite, "RANDOM()")
+        )
+    {
+        return true;
+    }
+    if let Some((name, arg)) = e.split_once('(')
+        && matches!(name.trim().to_ascii_uppercase().as_str(), "LOWER" | "UPPER")
+        && let Some(arg) = arg.strip_suffix(')')
+    {
+        // An escaped quote in a nested MySQL expression depends on SQL_MODE.
+        return !(d == Dialect::MySql && arg.contains('\\'))
+            && parse_quoted(arg.trim(), d).is_some();
+    }
+    let (tokens, _) = tokens(e, d);
+    !tokens.is_empty()
+        && tokens.len() % 2 == 1
+        && tokens.iter().enumerate().all(|(i, t)| {
+            if i % 2 == 0 {
+                t.kind == Tok::Num && NUMBER_RE.is_match(t.text(e))
+            } else {
+                matches!(t.kind, Tok::Punct(b'+' | b'-' | b'*' | b'/'))
+            }
+        })
+}
+
+pub(super) fn validate_default(expr: &str, d: Dialect, ty: &str) -> Result<(), String> {
+    super::ddl::check_fragment(expr, d)?;
+    if native_scalar(expr, d) {
+        return Ok(());
+    }
+    convert_default(expr, d, d, &parse_type(d, ty)).map(|_| ())
 }
 
 /// Re-types every column for `to`, converts defaults and drops engine and (for ClickHouse)
@@ -480,7 +568,14 @@ fn convert_default(
 /// no equivalent are an error rather than being copied into the target DDL.
 pub fn convert_schema(t: &TableSchema, from: Dialect, to: Dialect) -> Result<TableSchema, DbError> {
     if from == to {
-        return Ok(t.clone());
+        super::ddl::validate_table_ddl(t, from).map_err(DbError::Invalid)?;
+        let mut out = t.clone();
+        for c in &mut out.columns {
+            if let Some(e) = &mut c.default_expr {
+                *e = native_default(e, from);
+            }
+        }
+        return Ok(out);
     }
     let mut out = t.clone();
     out.engine = None;
@@ -752,6 +847,27 @@ mod tests {
                 "{from:?} {ty} {def:?} -> {to:?}"
             );
         }
+        for target in [MySql, Postgres] {
+            for invalid in ["pending", "NULL UNIQUE", "'x', extra int", "1 AS other"] {
+                assert!(conv(MySql, "varchar(10)", Some(invalid), target).is_err());
+            }
+            for value in ["NULL", "word", r"C:\root"] {
+                let source = MySql.string_literal(value);
+                let column = conv(MySql, "varchar(10)", Some(&source), target).unwrap();
+                assert_eq!(column.default_expr, Some(target.string_literal(value)));
+            }
+        }
+        for expr in ["(lower('ABC'))", "(1+2)", "CURRENT_DATE"] {
+            assert_eq!(
+                conv(Sqlite, "TEXT", Some(expr), Sqlite)
+                    .unwrap()
+                    .default_expr
+                    .as_deref(),
+                Some(expr)
+            );
+        }
+        let native = conv(MySql, "text", Some(r"'C:\\root'"), MySql).unwrap();
+        assert_eq!(native.default_expr, Some(MySql.string_literal(r"C:\root")));
         let ok =
             |from, ty: &str, def: &str, to| conv(from, ty, Some(def), to).unwrap().default_expr;
         assert_eq!(
@@ -789,11 +905,11 @@ mod tests {
             Some("TRUE")
         );
         assert_eq!(
-            ok(MySql, "varchar(10)", "pending", Postgres).as_deref(),
+            ok(MySql, "varchar(10)", "'pending'", Postgres).as_deref(),
             Some("'pending'")
         );
         assert_eq!(
-            ok(MySql, "varchar(10)", r"it's", ClickHouse).as_deref(),
+            ok(MySql, "varchar(10)", "'it''s'", ClickHouse).as_deref(),
             Some(r"'it\'s'")
         );
         assert_eq!(

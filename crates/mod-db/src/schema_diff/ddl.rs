@@ -115,10 +115,14 @@ pub fn check_fragment(s: &str, d: Dialect) -> Result<(), String> {
 /// [`check_fragment`] for every column type and default of `t`.
 pub fn validate_table_ddl(t: &TableSchema, d: Dialect) -> Result<(), String> {
     for c in &t.columns {
-        for frag in std::iter::once(c.data_type.as_str()).chain(c.default_expr.as_deref()) {
-            check_fragment(frag, d)
-                .map_err(|e| format!("column `{}`.`{}`: {e}", t.name, c.name))?;
-        }
+        check_fragment(&c.data_type, d)
+            .and_then(|()| {
+                c.default_expr
+                    .as_deref()
+                    .map(|e| super::types::validate_default(e, d, &c.data_type))
+                    .transpose()
+            })
+            .map_err(|e| format!("column `{}`.`{}`: {e}", t.name, c.name))?;
     }
     Ok(())
 }
@@ -131,7 +135,7 @@ pub fn column_sql(c: &ColumnDef, d: Dialect) -> String {
     }
     if let Some(def) = c.default_expr.as_deref().filter(|e| !e.trim().is_empty()) {
         s.push_str(" DEFAULT ");
-        s.push_str(def);
+        s.push_str(&super::types::native_default(def, d));
     }
     if let Some(comment) = c.comment.as_deref().filter(|c| !c.is_empty())
         && matches!(d, Dialect::MySql | Dialect::ClickHouse)
@@ -225,6 +229,14 @@ pub fn create_table_sql(t: &TableSchema, d: Dialect, inline_fks: bool) -> Vec<St
     if !pk.is_empty() && d != Dialect::ClickHouse {
         parts.push(format!("PRIMARY KEY ({})", ident_list(d, &pk)));
     }
+    if d == Dialect::Sqlite {
+        parts.extend(
+            t.indexes
+                .iter()
+                .filter(|i| i.unique && i.name.starts_with("sqlite_autoindex_"))
+                .map(|i| format!("UNIQUE ({})", ident_list(d, &i.columns))),
+        );
+    }
     if (inline_fks || d == Dialect::Sqlite) && d != Dialect::ClickHouse {
         parts.extend(group_foreign_keys(t).iter().map(|g| fk_clause(g, d)));
     }
@@ -258,6 +270,7 @@ pub fn create_table_sql(t: &TableSchema, d: Dialect, inline_fks: bool) -> Vec<St
     out.extend(
         t.indexes
             .iter()
+            .filter(|i| d != Dialect::Sqlite || !i.name.starts_with("sqlite_autoindex_"))
             .filter_map(|i| create_index_sql(&t.name, i, d)),
     );
     if d == Dialect::Postgres {

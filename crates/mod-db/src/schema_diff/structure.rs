@@ -419,7 +419,31 @@ fn sqlite_rebuild(a: &TableAlter, ph: &mut Phases, plan: &mut SyncPlan) {
     let tmp = format!("_atelier_new_{}", a.table);
     let mut new = a.source.clone();
     new.name = tmp.clone();
-    new.indexes.clear();
+    new.indexes
+        .retain(|i| i.name.starts_with("sqlite_autoindex_"));
+    // Autoindexes are not standalone schema objects. Do not silently remove a target
+    // UNIQUE constraint that the desired table does not reproduce during another change.
+    for constraint in a
+        .target
+        .indexes
+        .iter()
+        .filter(|i| i.unique && i.name.starts_with("sqlite_autoindex_"))
+    {
+        let reproduced = new.indexes.iter().any(|i| {
+            i.unique
+                && i.columns.len() == constraint.columns.len()
+                && i.columns
+                    .iter()
+                    .zip(&constraint.columns)
+                    .all(|(s, t)| s.eq_ignore_ascii_case(t))
+        });
+        if !reproduced {
+            plan.errors.push(format!(
+                "rebuild of `{}` would remove UNIQUE constraint `{}`",
+                a.table, constraint.name
+            ));
+        }
+    }
     ph.rebuild.push(create_table_sql(&new, d, true).remove(0));
     let common: Vec<String> = a
         .source
