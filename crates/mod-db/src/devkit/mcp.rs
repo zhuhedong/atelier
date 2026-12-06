@@ -466,7 +466,20 @@ fn sql_projection(sql: &str, d: Dialect) -> Projection {
     };
     // Prove the entire source is a single base name, optionally qualified and aliased.
     // Unknown syntax (including joins, function calls and alias column lists) masks all.
-    {
+    let unq = |t: &crate::safety::splitter::Token| {
+        let s = t.text(sql);
+        let inner = if let Some(v) = s.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+            v.replace("\"\"", "\"")
+        } else if let Some(v) = s.strip_prefix('`').and_then(|x| x.strip_suffix('`')) {
+            v.replace("``", "`")
+        } else if let Some(v) = s.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
+            v.replace("]]", "]")
+        } else {
+            s.to_string()
+        };
+        inner.to_lowercase()
+    };
+    let (table_path, table_alias) = {
         let ident = |i: usize| {
             toks.get(i)
                 .is_some_and(|t| matches!(t.kind, Tok::Word | Tok::QuotedIdent))
@@ -486,23 +499,41 @@ fn sql_projection(sql: &str, d: Dialect) -> Projection {
         if i >= end || !ident(i) {
             return Projection::MaskAll;
         }
+        let mut path = vec![unq(&toks[i])];
         i += 1;
         while i + 1 < end && punct(i, b'.') && ident(i + 1) {
+            path.push(unq(&toks[i + 1]));
             i += 2;
         }
-        if word(i).as_deref() == Some("AS") {
+        let alias = if word(i).as_deref() == Some("AS") {
             i += 1;
             if i >= end || !ident(i) {
                 return Projection::MaskAll;
             }
+            let a = unq(&toks[i]);
             i += 1;
+            Some(a)
         } else if i < end && ident(i) {
+            let a = unq(&toks[i]);
             i += 1;
-        }
+            Some(a)
+        } else {
+            None
+        };
         if i != end {
             return Projection::MaskAll;
         }
-    }
+        (path, alias)
+    };
+    let matches_relation_prefix = |prefix: &[String]| -> bool {
+        let alias_match = table_alias
+            .as_ref()
+            .is_some_and(|al| prefix.len() == 1 && prefix[0] == *al);
+        let path_match = !prefix.is_empty()
+            && prefix.len() <= table_path.len()
+            && table_path[table_path.len() - prefix.len()..] == *prefix;
+        alias_match || path_match
+    };
     let mut start = 1;
     while word(start).is_some_and(|w| matches!(w.as_str(), "DISTINCT" | "ALL")) {
         start += 1;
@@ -528,18 +559,33 @@ fn sql_projection(sql: &str, d: Dialect) -> Projection {
             }
             if t.last().is_some_and(|x| x.kind == Tok::Punct(b'*')) {
                 has_star = true;
-                // Only * or a dotted base identifier followed by .* is a known expansion.
+                // Only * or the FROM relation/alias followed by .* is a known expansion.
                 let prefix = &t[..t.len() - 1];
-                return !prefix.chunks(2).all(|pair| {
-                    matches!(pair, [name, dot] if matches!(name.kind, Tok::Word | Tok::QuotedIdent)
-                        && dot.kind == Tok::Punct(b'.'))
-                });
+                if prefix.is_empty() {
+                    return false;
+                }
+                if !prefix.len().is_multiple_of(2) {
+                    return true;
+                }
+                let mut segs = Vec::with_capacity(prefix.len() / 2);
+                for idx in (0..prefix.len()).step_by(2) {
+                    if matches!(prefix[idx].kind, Tok::Word | Tok::QuotedIdent)
+                        && prefix[idx + 1].kind == Tok::Punct(b'.')
+                    {
+                        segs.push(unq(&prefix[idx]));
+                    } else {
+                        return true;
+                    }
+                }
+                return !matches_relation_prefix(&segs);
             }
             // `a.b.c` chain, optionally `AS <same name>`.
             let mut k = 0;
+            let mut segs: Vec<String> = Vec::new();
             let mut last = None;
             while matches!(kind(k), Some(Tok::Word | Tok::QuotedIdent)) {
                 last = Some(&t[k]);
+                segs.push(unq(&t[k]));
                 if kind(k + 1) == Some(Tok::Punct(b'.')) {
                     k += 2;
                 } else {
@@ -548,11 +594,15 @@ fn sql_projection(sql: &str, d: Dialect) -> Projection {
                 }
             }
             let Some(last) = last else { return true };
-            let unq = |x: &crate::safety::splitter::Token| {
-                x.text(sql)
-                    .trim_matches(['"', '`', '[', ']'])
-                    .to_lowercase()
-            };
+            // Guard against PostgreSQL whole-row composite references (`SELECT u FROM users AS u`
+            // / `SELECT users FROM users`) and qualifiers that do not match the FROM relation.
+            if segs.len() == 1 {
+                if table_alias.as_ref() == Some(&segs[0]) || table_path.last() == Some(&segs[0]) {
+                    return true;
+                }
+            } else if !matches_relation_prefix(&segs[..segs.len() - 1]) {
+                return true;
+            }
             match &t[k..] {
                 [] => false,
                 [alias] if matches!(alias.kind, Tok::Word | Tok::QuotedIdent) => {
@@ -1175,6 +1225,18 @@ mod tests {
         assert_eq!(pg("SELECT *, 1 FROM users"), ByName);
         assert_eq!(pg("SELECT u.* FROM users u WHERE id = 1"), ByName);
         assert_eq!(pg("SELECT email AS email FROM users"), ByName);
+        assert_eq!(pg("SELECT public.users.email FROM public.users"), ByName);
+        assert_eq!(pg("SELECT u FROM users AS u"), MaskColumns(vec![true]));
+        assert_eq!(pg("SELECT users FROM users"), MaskColumns(vec![true]));
+        assert_eq!(
+            pg("SELECT id, u FROM users AS u"),
+            MaskColumns(vec![false, true])
+        );
+        assert_eq!(
+            pg("SELECT other.email FROM users AS u"),
+            MaskColumns(vec![true])
+        );
+        assert_eq!(pg("SELECT other.* FROM users AS u"), MaskAll);
         assert_eq!(pg("SHOW TABLES"), MaskAll);
         assert_eq!(pg("SELECT note"), MaskAll);
         assert_eq!(pg("TABLE users"), MaskAll);

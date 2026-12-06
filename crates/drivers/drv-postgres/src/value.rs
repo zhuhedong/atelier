@@ -53,6 +53,7 @@ pub fn decode(ty: &Type, raw: &[u8]) -> DbValue {
         Kind::Array(elem) => return decode_array(elem, raw).unwrap_or_else(|| fallback(raw)),
         Kind::Domain(inner) => return decode(inner, raw),
         Kind::Enum(_) => return fallback(raw),
+        Kind::Composite(_) => return DbValue::Bytes(raw.to_vec()),
         _ => {}
     }
     decode_scalar(ty, raw).unwrap_or_else(|| fallback(raw))
@@ -72,6 +73,7 @@ fn decode_scalar(ty: &Type, raw: &[u8]) -> Option<DbValue> {
         Type::NUMERIC => decode_numeric(raw)?,
         Type::MONEY => DbValue::Decimal(fmt_money(wire::int8_from_sql(raw).ok()?)),
         Type::BYTEA => DbValue::Bytes(wire::bytea_from_sql(raw).to_vec()),
+        Type::RECORD => DbValue::Bytes(raw.to_vec()),
         Type::CHAR => {
             let c = wire::char_from_sql(raw).ok()? as u8;
             DbValue::Text(char::from(c).to_string())
@@ -554,6 +556,26 @@ mod tests {
         assert_eq!(
             decode(&Type::POINT, &[0xff, 0xfe]),
             DbValue::Bytes(vec![0xff, 0xfe])
+        );
+        // Binary composite tuples (whole-row references) can be valid ASCII/UTF-8 bytes;
+        // they must stay opaque Bytes rather than falling back to plain Text.
+        let ascii_tuple = b"\x00\x00\x00\x01\x00\x00\x00\x19\x00\x00\x00\x07s3cr3t!";
+        let composite = Type::new(
+            "users".into(),
+            16385,
+            Kind::Composite(vec![tokio_postgres::types::Field::new(
+                "password".into(),
+                Type::TEXT,
+            )]),
+            "public".into(),
+        );
+        assert_eq!(
+            decode(&composite, ascii_tuple),
+            DbValue::Bytes(ascii_tuple.to_vec())
+        );
+        assert_eq!(
+            decode(&Type::RECORD, ascii_tuple),
+            DbValue::Bytes(ascii_tuple.to_vec())
         );
     }
 
