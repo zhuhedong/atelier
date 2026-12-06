@@ -13,9 +13,9 @@ use mod_rdp::{
     ClipboardPolicy, HostKeyModifiers, KeyAction, LiveIronRdpSession, RdpAsset, RdpAssetStore,
     RdpDialTarget, RdpDisplayMode, RdpFramebufferPublisher, RdpInputEvent, RdpKeymapConfig,
     RdpMouseButton, RdpQualityPreset, RdpSessionOptions, RdpdrFolderPolicy, ResizeDebouncer,
-    ctrl_alt_del_sequence, parse_rdp_file, parse_rdp_uri, prepare_native_launch,
-    preview_fastpath_event_count, spawn_native_client, swizzle_rgba_to_bgra_in_place,
-    win_key_sequence,
+    ctrl_alt_del_sequence, format_friendly_rdp_error, parse_rdp_file, parse_rdp_uri,
+    prepare_native_launch, preview_fastpath_event_count, spawn_native_client,
+    swizzle_rgba_to_bgra_in_place, win_key_sequence,
 };
 use mod_ssh::{AuthMethod, LiveSshSession, SshAssetStore, SshAuthSecret, TunnelBroker};
 use smallvec::smallvec;
@@ -368,9 +368,14 @@ impl RdpWorkspaceState {
         window: &mut Window,
         cx: &mut Context<AtelierApp>,
     ) {
-        let pw = self.pass_input.read(cx).value().to_string();
+        let pw = self
+            .pass_input
+            .read(cx)
+            .value()
+            .replace(['\r', '\n'], "");
         if pw.is_empty() {
-            self.feedback = "请先在密码框输入要加密保存的 RDP 密码".into();
+            self.feedback = "⚠ 请先在密码框输入要加密保存的 RDP 密码".into();
+            self.pass_input.update(cx, |inp, cx| inp.focus(window, cx));
             return;
         }
         let effective = self.build_effective_asset(cx);
@@ -505,16 +510,28 @@ impl RdpWorkspaceState {
         &mut self,
         vault: &Arc<Mutex<VaultManager>>,
         host_wake: Arc<Notify>,
+        window: &mut Window,
         cx: &mut Context<AtelierApp>,
     ) {
         let asset = self.build_effective_asset(cx);
         if asset.hostname.trim().is_empty() {
-            self.feedback = "请输入目标 Windows 主机 IP 或域名".into();
+            self.feedback = "⚠ 请输入目标 Windows 主机 IP 或域名".into();
+            self.host_input.update(cx, |inp, cx| inp.focus(window, cx));
+            return;
+        }
+        if asset.username.trim().is_empty() {
+            self.feedback = "⚠ 请输入目标 Windows 登录用户名（域账号支持 域名\\用户名）".into();
+            self.user_input.update(cx, |inp, cx| inp.focus(window, cx));
             return;
         }
 
-        // 1. Resolve RDP password: typed input first, else auto-fetch from `atelier-vault` (`vault:rdp`)
-        let typed_pw = self.pass_input.read(cx).value().to_string();
+        // 1. Resolve RDP password: typed input first (stripping accidental pasted \r\n),
+        //    else auto-fetch from `atelier-vault` (`vault:rdp`), else explicitly prompt user!
+        let typed_pw = self
+            .pass_input
+            .read(cx)
+            .value()
+            .replace(['\r', '\n'], "");
         let password = if !typed_pw.is_empty() {
             Zeroizing::new(typed_pw)
         } else if let Some(sec_id) = asset.auth_secret_id.as_deref() {
@@ -530,12 +547,16 @@ impl RdpWorkspaceState {
                 Some(pw) => pw,
                 None => {
                     self.feedback =
-                        "Vault 未解锁或未找到该主机凭据，请先解锁 Vault 或在密码框输入密码".into();
+                        "⚠ Vault 未解锁或未找到该主机凭据，请先到「安全与系统 → Vault」解锁或在密码框输入密码".into();
+                    self.pass_input.update(cx, |inp, cx| inp.focus(window, cx));
                     return;
                 }
             }
         } else {
-            Zeroizing::new(String::new())
+            self.feedback =
+                "⚠ 请输入登录密码（当前主机尚未绑定 Vault 记密，请先输入密码后再连接，或点「存入 Vault 记密」保存）".into();
+            self.pass_input.update(cx, |inp, cx| inp.focus(window, cx));
+            return;
         };
 
         // 2. Resolve optional `mod-ssh` 3389 tunnel
@@ -1096,9 +1117,10 @@ fn spawn_live_ironrdp_thread(
                                             if !stop.load(Ordering::Relaxed)
                                                 && let Ok(mut t) = telemetry.lock()
                                             {
+                                                let friendly = format_friendly_rdp_error(&format!("{err:#}"));
                                                 t.mode_label = "连接中断".into();
                                                 t.shm_path = None;
-                                                t.status_text = format!("IronRDP 会话结束：{err:#}");
+                                                t.status_text = format!("IronRDP 会话结束：{friendly}");
                                             }
                                             window_wake.notify_waiters();
                                             host_wake.notify_waiters();
@@ -1113,12 +1135,19 @@ fn spawn_live_ironrdp_thread(
                         if !stop.load(Ordering::Relaxed)
                             && let Ok(mut t) = telemetry.lock()
                         {
-                            t.mode_label = "连接失败".into();
+                            let raw = format!("{err:#}");
+                            let friendly = format_friendly_rdp_error(&raw);
+                            let is_auth_err = raw.to_ascii_lowercase().contains("0xc000006d")
+                                || raw.to_ascii_lowercase().contains("status_logon_failure")
+                                || raw.to_ascii_lowercase().contains("0xc0000234")
+                                || raw.to_ascii_lowercase().contains("0xc000015b");
+                            t.mode_label = if is_auth_err {
+                                "账号或密码错误".into()
+                            } else {
+                                "连接失败".into()
+                            };
                             t.shm_path = None;
-                            t.status_text = format!(
-                                "连接 {}:{} 失败：{err:#}",
-                                asset.hostname, asset.port
-                            );
+                            t.status_text = friendly;
                         }
                         window_wake.notify_waiters();
                         host_wake.notify_waiters();
@@ -1917,30 +1946,52 @@ impl Render for RdpSessionWindowView {
                     .size_full()
                     .into_any_element()
             } else {
+                let is_err = telem.mode_label.contains("失败")
+                    || telem.mode_label.contains("错误")
+                    || telem.mode_label.contains("中断")
+                    || telem.mode_label.contains("超时");
                 v_flex()
                     .size_full()
                     .items_center()
                     .justify_center()
-                    .gap_2()
                     .p_6()
                     .child(
-                        div()
-                            .text_base()
-                            .font_semibold()
-                            .text_color(rgb(0xF8FAFC))
-                            .child(telem.mode_label.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(0x94A3B8))
-                            .child(telem.status_text.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(self.toolbar_hint.clone()),
+                        v_flex()
+                            .max_w(px(660.0))
+                            .p_5()
+                            .gap_3()
+                            .rounded_lg()
+                            .bg(if is_err { rgb(0x2A0F14) } else { rgb(0x0F172A) })
+                            .border_1()
+                            .border_color(if is_err { rgb(0xDC2626) } else { rgb(0x334155) })
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(views::pill(
+                                        if is_err { "错误" } else { "状态" },
+                                        if is_err { rgb(0xDC2626) } else { rgb(0x2563EB) },
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_semibold()
+                                            .text_color(rgb(0xF8FAFC))
+                                            .child(telem.mode_label.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(if is_err { rgb(0xFECACA) } else { rgb(0xCBD5E1) })
+                                    .child(telem.status_text.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(self.toolbar_hint.clone()),
+                            ),
                     )
                     .into_any_element()
             });
@@ -2272,7 +2323,7 @@ pub fn render_rdp(app: &AtelierApp, cx: &mut Context<AtelierApp>) -> AnyElement 
                 .gap_2()
                 .child(div().flex_1().child(Input::new(&rdp.host_input)))
                 .child(div().w(px(180.0)).child(Input::new(&rdp.user_input)))
-                .child(div().w(px(210.0)).child(Input::new(&rdp.pass_input)))
+                .child(div().w(px(230.0)).child(Input::new(&rdp.pass_input).mask_toggle()))
                 .child(
                     Button::new("rdp-save-vault")
                         .small()
@@ -2384,10 +2435,11 @@ pub fn render_rdp(app: &AtelierApp, cx: &mut Context<AtelierApp>) -> AnyElement 
                     Button::new("rdp-open-live-win")
                         .primary()
                         .label("在新窗口连接 (IronRDP)")
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             let vault = this.vault.clone();
                             let wake = this.wake_notify.clone();
-                            this.rdp.open_live_ironrdp_window(&vault, wake, cx);
+                            this.rdp
+                                .open_live_ironrdp_window(&vault, wake, window, cx);
                             this.sync_vault_state();
                             cx.notify();
                         })),
@@ -2550,17 +2602,26 @@ pub fn render_rdp(app: &AtelierApp, cx: &mut Context<AtelierApp>) -> AnyElement 
         .overflow_hidden()
         .child(launch_card)
         .child(sessions_card)
-        .child(
+        .child({
+            let is_warn = rdp.feedback.starts_with('⚠')
+                || rdp.feedback.contains("失败")
+                || rdp.feedback.contains("拦截");
             h_flex()
                 .w_full()
                 .px_3()
                 .py_2()
                 .rounded_md()
-                .bg(card_bg)
+                .bg(if is_warn { rgb(0x451A03).into() } else { card_bg })
                 .border_1()
-                .border_color(border)
-                .child(div().text_xs().text_color(muted).truncate().child(rdp.feedback.clone())),
-        );
+                .border_color(if is_warn { rgb(0xF59E0B).into() } else { border })
+                .child(
+                    div()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(if is_warn { rgb(0xFDE68A).into() } else { muted })
+                        .child(rdp.feedback.clone()),
+                )
+        });
 
     h_flex()
         .size_full()

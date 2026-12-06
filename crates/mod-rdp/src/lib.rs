@@ -37,8 +37,9 @@ pub use ironrdp_session::{
     IoShareDataDisposition, LiveIronRdpSession, RdpDialTarget, RdpSessionOptions,
     build_ironrdp_config, cert_der_fingerprint_sha256, classify_active_io_share_data,
     classify_finalization_share_data, encode_key_actions_fastpath, ensure_rustls_crypto_provider,
-    is_retryable_x224_error, key_actions_to_ironrdp_ops, preview_fastpath_event_count,
-    quality_to_performance_flags, safe_mstshash_cookie, verify_tofu_fingerprint,
+    format_friendly_rdp_error, is_retryable_x224_error, key_actions_to_ironrdp_ops,
+    preview_fastpath_event_count, quality_to_performance_flags, safe_mstshash_cookie,
+    verify_tofu_fingerprint,
 };
 pub use keymap::{
     HostKeyModifiers, KeyAction, RdpInputEvent, RdpKeymapConfig, RdpMouseButton,
@@ -654,5 +655,11 @@ mod tests {
         assert!(safe_mstshash_cookie("中文账号").is_none());
         assert!(is_retryable_x224_error("[read frame by hint] custom error: not enough bytes"));
         assert!(!is_retryable_x224_error("invalid password"));
+
+        // Verify friendly Chinese RDP error code translations
+        assert!(format_friendly_rdp_error("STATUS_LOGON_FAILURE [0xc000006d]").contains("用户名或密码错误"));
+        assert!(format_friendly_rdp_error("0xc0000234").contains("账号已被锁定"));
+        assert!(format_friendly_rdp_error("0xc000015b").contains("无远程桌面权限"));
+        assert!(format_friendly_rdp_error("os error: Connection refused").contains("拒绝连接"));
     }
 }

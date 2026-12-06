@@ -126,6 +126,62 @@ pub fn is_retryable_x224_error(err_chain: &str) -> bool {
         || lower.contains("negotiation failure")
 }
 
+/// Translate common Windows CredSSP / NLA / TLS / TCP RDP error chains into crystal-clear,
+/// actionable Chinese diagnostics while preserving the underlying error code for debugging.
+pub fn format_friendly_rdp_error(raw_err: &str) -> String {
+    let lower = raw_err.to_ascii_lowercase();
+    if lower.contains("0xc000006d") || lower.contains("status_logon_failure") {
+        return format!(
+            "身份验证失败：用户名或密码错误（0xC000006D · STATUS_LOGON_FAILURE）。请核对账号（域账号需写 域名\\用户名）、密码（注意大小写锁定/输入法，可点密码框小眼睛核对），确认无误后建议点击「存入 Vault 记密」。\n[详情: {raw_err}]"
+        );
+    }
+    if lower.contains("0xc0000234") || lower.contains("status_account_locked_out") {
+        return format!(
+            "账号已被锁定（0xC0000234 · STATUS_ACCOUNT_LOCKED_OUT）：远端 Windows 因多次密码错误临时锁定了该账号，请稍后再试或联系管理员解锁。\n[详情: {raw_err}]"
+        );
+    }
+    if lower.contains("0xc0000071")
+        || lower.contains("0xc0000224")
+        || lower.contains("status_password_expired")
+        || lower.contains("status_password_must_change")
+    {
+        return format!(
+            "密码已过期或需要修改（0xC0000071 / 0xC0000224）：远端 Windows 要求先修改账号密码后才能远程登录。\n[详情: {raw_err}]"
+        );
+    }
+    if lower.contains("0xc0000072") || lower.contains("status_account_disabled") {
+        return format!(
+            "账号已被禁用（0xC0000072 · STATUS_ACCOUNT_DISABLED）：请确认远端 Windows 该账号处于启用状态。\n[详情: {raw_err}]"
+        );
+    }
+    if lower.contains("0xc000006e") || lower.contains("status_account_restriction") {
+        return format!(
+            "登录受策略限制（0xC000006E · STATUS_ACCOUNT_RESTRICTION）：远端 Windows 禁止空密码远程登录或限制了该账号的登录策略。\n[详情: {raw_err}]"
+        );
+    }
+    if lower.contains("0xc000015b") || lower.contains("status_logon_type_not_granted") {
+        return format!(
+            "无远程桌面权限（0xC000015B · STATUS_LOGON_TYPE_NOT_GRANTED）：请将该账号加入远端 Windows 的 Remote Desktop Users 组。\n[详情: {raw_err}]"
+        );
+    }
+    if lower.contains("0xc0000022") || lower.contains("status_access_denied") {
+        return format!(
+            "远端拒绝访问（0xC0000022 · STATUS_ACCESS_DENIED）：请确认账号权限及远端 NLA 安全策略。\n[详情: {raw_err}]"
+        );
+    }
+    if lower.contains("connection refused") || lower.contains("积极拒绝") {
+        return format!(
+            "目标端口拒绝连接：请确认远端 Windows 已开机、已开启远程桌面（3389）且端口映射正确。\n[详情: {raw_err}]"
+        );
+    }
+    if lower.contains("timed out") || lower.contains("超时") {
+        return format!(
+            "连接超时：请检查主机地址/端口、防火墙以及本机代理（如 FlClash）分流规则。\n[详情: {raw_err}]"
+        );
+    }
+    raw_err.to_string()
+}
+
 /// Build an `ironrdp::connector::Config` from an `RdpAsset` and ephemeral Vault secret.
 pub fn build_ironrdp_config(
     asset: &RdpAsset,
