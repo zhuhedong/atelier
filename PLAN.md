@@ -20,6 +20,7 @@
 | **RFC-04 数据库工作室** | [`docs/architecture/rfc_04_db.md`](docs/architecture/rfc_04_db.md) | 二级微内核（`mod-db` 零重驱动）+ 6 大动态驱动 + Navicat/DBX/DataGrip 全能力 |
 | **RFC-05 RDP 远程桌面** | [`docs/architecture/rfc_05_rdp.md`](docs/architecture/rfc_05_rdp.md) | 纯 Rust `IronRDP` + SHM 脏矩形流 + macOS 键位映射 + 本机客户端兜底 |
 | **RFC-06 主壳平台底座** | [`docs/architecture/rfc_06_host_platform.md`](docs/architecture/rfc_06_host_platform.md) | Vault、远程 AI、模块市场、双端 E2E 同步、Project/Env、网络分流、任务中心 |
+| **界面设计规范 v3** | [`docs/design/README.md`](docs/design/README.md) | **已定稿**：色板、字体、尺寸、图标、文案规则，以及 13 个界面原型（`docs/design/prototype/`）；尚未落到 `atelier-desktop` 代码 |
 
 ---
 
