@@ -6,7 +6,7 @@
 //! well-known auth headers on cross-host redirects, not the `X-ClickHouse-*` ones, so a 3xx is
 //! reported as `connection_failed` instead.
 
-use atelier_db_proto::ConnectionConfig;
+use atelier_db_proto::{ConnectionConfig, MAX_DRIVER_FRAME_BYTES};
 use drv_common::{DriverError, DriverResult, Secrets, codes, params};
 use reqwest::header::{HeaderMap, HeaderValue};
 use std::collections::{BTreeMap, HashMap};
@@ -16,6 +16,9 @@ use url::Url;
 pub const FORMAT: &str = "JSONCompactEachRowWithNamesAndTypes";
 const MAX_CACHED: usize = 8;
 const MAX_ERROR_BODY: usize = 64 * 1024;
+/// Longest response line (one row) accumulated before giving up: a longer row could not be sent
+/// in one driver frame anyway.
+pub const MAX_LINE_BYTES: usize = MAX_DRIVER_FRAME_BYTES;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChParams {
@@ -271,26 +274,38 @@ pub fn parse_json_row(line: &[u8]) -> DriverResult<Vec<serde_json::Value>> {
     })
 }
 
-/// Splits a streaming response body into `\n`-terminated lines (empty lines are skipped).
+/// Splits a streaming response body into `\n`-terminated lines (empty lines are skipped). A line
+/// longer than `max_line` bytes is `frame_too_large`; the reader stops there instead of
+/// buffering the rest of it.
 pub struct LineReader {
     resp: reqwest::Response,
     buf: Vec<u8>,
+    /// Prefix of `buf` already known to contain no `\n`.
+    scanned: usize,
+    max_line: usize,
     done: bool,
 }
 
 impl LineReader {
     pub fn new(resp: reqwest::Response) -> Self {
+        Self::with_max_line(resp, MAX_LINE_BYTES)
+    }
+
+    pub fn with_max_line(resp: reqwest::Response, max_line: usize) -> Self {
         Self {
             resp,
             buf: Vec::new(),
+            scanned: 0,
+            max_line,
             done: false,
         }
     }
 
     pub async fn next_line(&mut self) -> DriverResult<Option<Vec<u8>>> {
         loop {
-            if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-                let mut line: Vec<u8> = self.buf.drain(..=pos).collect();
+            if let Some(pos) = self.buf[self.scanned..].iter().position(|&b| b == b'\n') {
+                let mut line: Vec<u8> = self.buf.drain(..=self.scanned + pos).collect();
+                self.scanned = 0;
                 line.pop();
                 if line.last() == Some(&b'\r') {
                     line.pop();
@@ -298,12 +313,20 @@ impl LineReader {
                 if line.is_empty() {
                     continue;
                 }
+                if line.len() > self.max_line {
+                    return Err(self.too_large());
+                }
                 return Ok(Some(line));
+            }
+            self.scanned = self.buf.len();
+            if self.buf.len() > self.max_line {
+                return Err(self.too_large());
             }
             if self.done {
                 if self.buf.iter().all(u8::is_ascii_whitespace) {
                     return Ok(None);
                 }
+                self.scanned = 0;
                 return Ok(Some(std::mem::take(&mut self.buf)));
             }
             match self.resp.chunk().await.map_err(transport_error)? {
@@ -311,6 +334,20 @@ impl LineReader {
                 None => self.done = true,
             }
         }
+    }
+
+    /// Drops the partial line and ends the stream (later calls return `None`).
+    fn too_large(&mut self) -> DriverError {
+        self.buf = Vec::new();
+        self.scanned = 0;
+        self.done = true;
+        DriverError::new(
+            codes::FRAME_TOO_LARGE,
+            format!(
+                "a ClickHouse result row exceeds {} bytes; select fewer or shorter columns",
+                self.max_line
+            ),
+        )
     }
 
     /// Response header lookup (e.g. `X-ClickHouse-Summary`).

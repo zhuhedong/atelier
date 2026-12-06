@@ -684,3 +684,47 @@ async fn credential_literals_are_redacted_in_executed_sql_and_errors() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn line_reader_stops_at_the_line_limit() {
+    let mut body = String::from("[1]\n");
+    body.push_str(&"x".repeat(5000));
+    body.push_str("\n[2]\n");
+    let server = fake_http::start(move |_| Reply::ok(body.clone())).await;
+    let resp = reqwest::Client::new()
+        .post(&server.url)
+        .send()
+        .await
+        .unwrap();
+    let mut lines = crate::http::LineReader::with_max_line(resp, 1024);
+    assert_eq!(lines.next_line().await.unwrap().unwrap(), b"[1]");
+    let e = lines.next_line().await.unwrap_err();
+    assert_eq!(e.code, codes::FRAME_TOO_LARGE);
+    assert!(lines.next_line().await.unwrap().is_none(), "reader stops");
+}
+
+#[tokio::test]
+async fn oversized_row_is_frame_too_large() {
+    let huge = format!(
+        "{}{}\"]\n",
+        rows(&["s"], &["String"], &[]),
+        format_args!("[\"{}", "x".repeat(crate::http::MAX_LINE_BYTES))
+    );
+    let server = fake_http::start(move |_| Reply::ok(huge.clone())).await;
+    run(&server, |mut c, config| async move {
+        let (code, _) = error(
+            c.call(&exec(&config, "SELECT s FROM t", 10, 0, true))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(code, codes::FRAME_TOO_LARGE);
+        // The driver keeps serving.
+        let (code, _) = error(
+            c.call(&exec(&config, "SELECT 1; SELECT 2", 10, 0, true))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(code, codes::INVALID_REQUEST);
+    })
+    .await;
+}

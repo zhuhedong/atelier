@@ -38,23 +38,74 @@ async fn read_request<R: AsyncRead + Unpin>(r: &mut R) -> Result<Incoming> {
     })
 }
 
-/// Same framing as `atelier_db_proto::write_driver_msg`, but an oversized response is replaced
-/// by a `frame_too_large` error instead of failing the loop.
-async fn write_response<W: AsyncWrite + Unpin>(w: &mut W, resp: &DbDriverResponse) -> Result<()> {
-    let mut bytes =
-        Zeroizing::new(rmp_serde::to_vec_named(resp).context("encode driver response")?);
-    if bytes.len() > MAX_DRIVER_FRAME_BYTES {
-        let replacement = err(
-            codes::FRAME_TOO_LARGE,
-            format!(
-                "response of {} bytes exceeds the {MAX_DRIVER_FRAME_BYTES}-byte driver frame limit",
-                bytes.len()
-            ),
-        );
-        bytes = Zeroizing::new(rmp_serde::to_vec_named(&replacement)?);
+/// MessagePack output buffer capped at `limit` bytes: a write past the cap fails, so encoding
+/// stops as soon as the response is known not to fit instead of materialising all of it. Grows
+/// by copying into a fresh `Zeroizing` allocation so no unwiped intermediate buffer is left.
+struct FrameBuf {
+    buf: Zeroizing<Vec<u8>>,
+    limit: usize,
+    overflowed: bool,
+}
+
+impl FrameBuf {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Zeroizing::new(Vec::with_capacity(4096.min(limit))),
+            limit,
+            overflowed: false,
+        }
     }
+}
+
+impl std::io::Write for FrameBuf {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let needed = self.buf.len() + data.len();
+        if needed > self.limit {
+            self.overflowed = true;
+            return Err(std::io::Error::other("driver frame limit exceeded"));
+        }
+        if needed > self.buf.capacity() {
+            let cap = needed.max(self.buf.capacity() * 2).min(self.limit);
+            let mut bigger = Zeroizing::new(Vec::with_capacity(cap));
+            bigger.extend_from_slice(&self.buf);
+            self.buf = bigger;
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Encodes `resp` into at most `limit` bytes; `Ok(None)` when it does not fit.
+fn encode_bounded(resp: &DbDriverResponse, limit: usize) -> Result<Option<FrameBuf>> {
+    let mut out = FrameBuf::new(limit);
+    match rmp_serde::encode::write_named(&mut out, resp) {
+        Ok(()) => Ok(Some(out)),
+        Err(_) if out.overflowed => Ok(None),
+        Err(e) => Err(e).context("encode driver response"),
+    }
+}
+
+/// Same framing as `atelier_db_proto::write_driver_msg`, but an oversized response is replaced
+/// by a `frame_too_large` error instead of failing the loop. Encoding stops at the frame limit.
+async fn write_response<W: AsyncWrite + Unpin>(w: &mut W, resp: &DbDriverResponse) -> Result<()> {
+    let out = match encode_bounded(resp, MAX_DRIVER_FRAME_BYTES)? {
+        Some(out) => out,
+        None => {
+            let replacement = err(
+                codes::FRAME_TOO_LARGE,
+                format!("response exceeds the {MAX_DRIVER_FRAME_BYTES}-byte driver frame limit"),
+            );
+            encode_bounded(&replacement, MAX_DRIVER_FRAME_BYTES)?
+                .context("frame_too_large reply does not fit in a frame")?
+        }
+    };
+    let bytes = &out.buf;
     w.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
-    w.write_all(&bytes).await?;
+    w.write_all(bytes).await?;
     w.flush().await?;
     Ok(())
 }
@@ -501,6 +552,32 @@ mod tests {
         })
         .await;
         result.unwrap();
+    }
+
+    #[test]
+    fn encoding_stops_at_the_frame_limit() {
+        let row = vec![atelier_db_proto::DbValue::Text("y".repeat(1 << 20))];
+        let resp = DbDriverResponse::QueryResult(QueryResultPage {
+            columns: vec![],
+            rows: vec![row; 64],
+            affected_rows: 0,
+            elapsed_ms: 0,
+            has_more: false,
+            executed_sql: String::new(),
+        });
+        let limit = 4 << 20;
+        let mut out = FrameBuf::new(limit);
+        assert!(rmp_serde::encode::write_named(&mut out, &resp).is_err());
+        assert!(out.overflowed);
+        assert!(
+            out.buf.capacity() <= limit,
+            "buffer never grows past the limit: {}",
+            out.buf.capacity()
+        );
+        assert!(encode_bounded(&resp, limit).unwrap().is_none());
+        let small = crate::ok("fits", Instant::now());
+        let bytes = encode_bounded(&small, limit).unwrap().unwrap().buf;
+        assert_eq!(*bytes, rmp_serde::to_vec_named(&small).unwrap());
     }
 
     #[tokio::test]
