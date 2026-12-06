@@ -523,6 +523,16 @@ async fn kill_session_quotes_query_id() {
             error(c.call(&kill("  ")).await.unwrap()).0,
             codes::INVALID_REQUEST
         );
+        let mut ro = config.clone();
+        ro.read_only = true;
+        let r = c
+            .call(&DbDriverRequest::KillSession {
+                config: ro,
+                session_id: "q-1".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(error(r).0, codes::READ_ONLY_VIOLATION);
     })
     .await;
     let reqs = server.captured();

@@ -141,28 +141,32 @@ impl ClickHouseDriver {
                 edits,
                 dry_run,
             } => {
-                reject_read_only(&config)?;
+                reject_read_only(&config, "staged edits")?;
                 staged::validate(&edits)?;
                 staged::apply(self.pool.get(&config, secrets)?, &edits, dry_run).await?
             }
             DbDriverRequest::InspectSessions { config } => DbDriverResponse::Sessions {
                 sessions: sessions::inspect(self.pool.get(&config, secrets)?).await?,
             },
-            DbDriverRequest::KillSession { config, session_id } => drv_common::ok(
-                sessions::kill(self.pool.get(&config, secrets)?, &session_id).await?,
-                started,
-            ),
+            DbDriverRequest::KillSession { config, session_id } => {
+                reject_read_only(&config, "session kills")?;
+                drv_common::ok(
+                    sessions::kill(self.pool.get(&config, secrets)?, &session_id).await?,
+                    started,
+                )
+            }
             other => drv_common::unsupported(DRIVER_ID, &other),
         })
     }
 }
 
-/// Staged edits on a `read_only` connection are refused before any request (plan §2.4).
-fn reject_read_only(config: &ConnectionConfig) -> DriverResult<()> {
+/// Staged edits and session kills on a `read_only` connection are refused before any request
+/// (plan §2.4).
+fn reject_read_only(config: &ConnectionConfig, what: &str) -> DriverResult<()> {
     if config.read_only {
         return Err(DriverError::new(
             codes::READ_ONLY_VIOLATION,
-            "connection is read-only: staged edits are not allowed",
+            format!("connection is read-only: {what} are not allowed"),
         ));
     }
     Ok(())

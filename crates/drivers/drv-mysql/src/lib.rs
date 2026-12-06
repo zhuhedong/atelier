@@ -137,7 +137,7 @@ impl MySqlDriver {
                 edits,
                 dry_run,
             } => {
-                reject_read_only(&config)?;
+                reject_read_only(&config, "staged edits")?;
                 staged::validate(&edits)?;
                 let s = self.pool.get(&config, secrets).await?;
                 staged::apply(&mut s.conn, &edits, dry_run).await?
@@ -149,6 +149,7 @@ impl MySqlDriver {
                 }
             }
             DbDriverRequest::KillSession { config, session_id } => {
+                reject_read_only(&config, "session kills")?;
                 sessions::parse_session_id(&session_id)?;
                 let s = self.pool.get(&config, secrets).await?;
                 drv_common::ok(sessions::kill(s, &session_id).await?, started)
@@ -158,12 +159,13 @@ impl MySqlDriver {
     }
 }
 
-/// Staged edits on a `read_only` connection are refused before connecting (plan §2.4).
-fn reject_read_only(config: &ConnectionConfig) -> DriverResult<()> {
+/// Staged edits and session kills on a `read_only` connection are refused before connecting
+/// (plan §2.4).
+fn reject_read_only(config: &ConnectionConfig, what: &str) -> DriverResult<()> {
     if config.read_only {
         return Err(DriverError::new(
             codes::READ_ONLY_VIOLATION,
-            "connection is read-only: staged edits are not allowed",
+            format!("connection is read-only: {what} are not allowed"),
         ));
     }
     Ok(())
@@ -257,6 +259,19 @@ mod tests {
                 error_code(c.call(&staged).await.unwrap()).0,
                 codes::READ_ONLY_VIOLATION
             );
+            let mut ro_kill = cfg(&[]);
+            ro_kill.read_only = true;
+            for id in ["1", "cancel:1"] {
+                let kill = DbDriverRequest::KillSession {
+                    config: ro_kill.clone(),
+                    session_id: id.into(),
+                };
+                assert_eq!(
+                    error_code(c.call(&kill).await.unwrap()).0,
+                    codes::READ_ONLY_VIOLATION,
+                    "read-only connections refuse KillSession before connecting"
+                );
+            }
             let kill = DbDriverRequest::KillSession {
                 config: cfg(&[]),
                 session_id: "1 OR 1".into(),
