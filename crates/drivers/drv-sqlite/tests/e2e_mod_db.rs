@@ -1309,3 +1309,190 @@ async fn s19_read_only_requests_never_create_or_seed_the_demo() {
     assert!(!missing.exists() && !missing.parent().unwrap().exists());
     env.close().await;
 }
+
+async fn rebuild_plan(env: &Env) -> mod_db::schema_diff::structure::SyncPlan {
+    let o = DiffOptions::between(Dialect::Sqlite, Dialect::Sqlite);
+    let diff = diff_schemas(&env.tables("src").await, &env.tables("dst").await, &o);
+    let plan = plan_structure_sync(&diff, Dialect::Sqlite);
+    assert!(!plan.rebuilt_tables.is_empty(), "{plan:?}");
+    plan
+}
+
+async fn foreign_keys_on(env: &Env) -> DbValue {
+    env.scalar("dst", "PRAGMA foreign_keys").await
+}
+
+async fn leftover_tmp_tables(env: &Env) -> usize {
+    env.query(
+        "dst",
+        "SELECT name FROM sqlite_master WHERE substr(name, 1, 13) = '_atelier_new_'",
+    )
+    .await
+    .rows
+    .len()
+}
+
+#[tokio::test]
+async fn s20_sqlite_rebuild_copy_failure_rolls_back_and_restores_fks() {
+    let env = Env::new();
+    env.add_file("src", "dev");
+    env.add_file("dst", "dev");
+    env.exec(
+        "src",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL)",
+    )
+    .await;
+    env.exec(
+        "dst",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, NULL)",
+    )
+    .await;
+    let run = env
+        .wb
+        .apply_sync_plan("dst", &rebuild_plan(&env).await, true)
+        .await
+        .unwrap();
+    assert!(!run.succeeded());
+    assert!(
+        run.runs
+            .iter()
+            .any(|r| matches!(r.outcome, StatementOutcome::Failed { .. })),
+        "{:#?}",
+        outcomes(&run)
+    );
+    assert_eq!(foreign_keys_on(&env).await, DbValue::Int64(1));
+    assert_eq!(leftover_tmp_tables(&env).await, 0);
+    assert_eq!(
+        env.scalar("dst", "SELECT count(*) FROM t WHERE v IS NULL")
+            .await,
+        DbValue::Int64(1)
+    );
+    env.close().await;
+}
+
+#[tokio::test]
+async fn s21_sqlite_rebuild_fk_violation_rolls_back() {
+    let env = Env::new();
+    env.add_file("src", "dev");
+    env.add_file("dst", "dev");
+    env.exec(
+        "src",
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+         CREATE TABLE child (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id))",
+    )
+    .await;
+    env.exec(
+        "dst",
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+         CREATE TABLE child (id INTEGER PRIMARY KEY, pid INTEGER);
+         INSERT INTO parent VALUES (1);
+         INSERT INTO child VALUES (1, 99)",
+    )
+    .await;
+    let err = env
+        .wb
+        .apply_sync_plan("dst", &rebuild_plan(&env).await, true)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("foreign_key_check"), "{err}");
+    assert_eq!(foreign_keys_on(&env).await, DbValue::Int64(1));
+    assert_eq!(leftover_tmp_tables(&env).await, 0);
+    let child = env.wb.describe("dst", "child").await.unwrap();
+    assert!(child.foreign_keys.is_empty(), "the rebuild was rolled back");
+    assert_eq!(
+        env.scalar("dst", "SELECT pid FROM child WHERE id = 1")
+            .await,
+        DbValue::Int64(99)
+    );
+    env.close().await;
+}
+
+#[tokio::test]
+async fn s22_sqlite_rebuild_refuses_tables_with_triggers() {
+    let env = Env::new();
+    env.add_file("src", "dev");
+    env.add_file("dst", "dev");
+    env.exec(
+        "src",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL DEFAULT 'x'); CREATE TABLE log (m TEXT)",
+    )
+    .await;
+    env.exec(
+        "dst",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);
+         CREATE TABLE log (m TEXT);
+         CREATE TRIGGER trg AFTER INSERT ON t BEGIN INSERT INTO log VALUES ('x'); END;
+         INSERT INTO t VALUES (1, 'a')",
+    )
+    .await;
+    let err = env
+        .wb
+        .apply_sync_plan("dst", &rebuild_plan(&env).await, true)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("trigger"), "{err}");
+    assert_eq!(
+        env.scalar(
+            "dst",
+            "SELECT count(*) FROM sqlite_master WHERE type = 'trigger'"
+        )
+        .await,
+        DbValue::Int64(1)
+    );
+    assert_eq!(foreign_keys_on(&env).await, DbValue::Int64(1));
+    assert_eq!(
+        env.scalar("dst", "SELECT count(*) FROM log").await,
+        DbValue::Int64(1)
+    );
+    env.close().await;
+}
+
+#[tokio::test]
+async fn s23_sqlite_rebuild_success_is_atomic_and_converges() {
+    let env = Env::new();
+    env.add_file("src", "dev");
+    env.add_file("dst", "dev");
+    env.exec(
+        "src",
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL DEFAULT 'x', pid INTEGER REFERENCES parent(id))",
+    )
+    .await;
+    env.exec(
+        "dst",
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT, pid INTEGER);
+         INSERT INTO parent VALUES (1);
+         INSERT INTO t VALUES (1, 'a', 1), (2, 'b', NULL)",
+    )
+    .await;
+    let plan = rebuild_plan(&env).await;
+    assert_eq!(&plan.statements[..2], ["PRAGMA foreign_keys=OFF", "BEGIN"]);
+    assert_eq!(
+        &plan.statements[plan.statements.len() - 2..],
+        ["COMMIT", "PRAGMA foreign_keys=ON"]
+    );
+    let run = env.wb.apply_sync_plan("dst", &plan, true).await.unwrap();
+    assert!(run.succeeded(), "{:#?}", outcomes(&run));
+    assert_eq!(foreign_keys_on(&env).await, DbValue::Int64(1));
+    assert_eq!(leftover_tmp_tables(&env).await, 0);
+    assert_eq!(
+        env.scalar("dst", "SELECT count(*) FROM t").await,
+        DbValue::Int64(2)
+    );
+    let o = DiffOptions::between(Dialect::Sqlite, Dialect::Sqlite);
+    let again = diff_schemas(&env.tables("src").await, &env.tables("dst").await, &o);
+    assert!(again.is_empty(), "{:#?}", again.tables);
+    let bad = env
+        .run(
+            "dst",
+            "INSERT INTO t (id, v, pid) VALUES (3, 'c', 42)",
+            true,
+        )
+        .await;
+    assert!(
+        matches!(bad.runs[0].outcome, StatementOutcome::Failed { .. }),
+        "foreign keys are enforced again"
+    );
+    env.close().await;
+}
