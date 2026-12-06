@@ -15,6 +15,14 @@ members = [
     "crates/atelier-desktop",
     "crates/poc-cpui",
     "crates/poc-gpui",
+    "crates/mod-db",
+    "crates/drivers/drv-common",
+    "crates/drivers/drv-sqlite",
+    "crates/drivers/drv-postgres",
+    "crates/drivers/drv-mysql",
+    "crates/drivers/drv-clickhouse",
+    "crates/drivers/drv-redis",
+    "crates/drivers/drv-mongodb",
 ]
 
 [workspace.package]
@@ -84,3 +92,14 @@ atelier-host-core = { path = "crates/atelier-host-core" }
 atelier-db-proto = { path = "crates/atelier-db-proto" }
 mod-knowledge = { path = "crates/mod-knowledge" }
 mod-ssh = { path = "crates/mod-ssh" }
+
+# Track A: heavy DB drivers — ONLY crates/drivers/drv-* may depend on these (never mod-db)
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+postgres-protocol = "0.6"
+mysql_async = { version = "0.37", default-features = false, features = ["default-rustls-ring"] }
+redis = { version = "0.29", features = ["tokio-comp"] }
+mongodb = "3"
+
+# Internal crates (Track A)
+mod-db = { path = "crates/mod-db" }
+drv-common = { path = "crates/drivers/drv-common" }

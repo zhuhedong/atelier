@@ -44,7 +44,7 @@
 
 ---
 
-## 3. 当前已完成进度总览（14 个 Crate 已构建并全绿通过）
+## 3. 当前已完成进度总览（22 个 Crate 已构建并全绿通过）
 
 | 状态 | Crate 路径 | 职责与核心已实现能力 | 测试状态 |
 | :---: | :--- | :--- | :---: |
@@ -55,10 +55,18 @@
 | ✅ | `crates/atelier-modman` | GitHub Public Releases `registry.json`、镜像前缀改写、`semver` 兼容检查、依赖解析、SHA-256 + Ed25519 验签、防 Zip-Slip `.tar.zst` 原子安装与回滚、10 模块预览目录 | 已通过 |
 | ✅ | `crates/atelier-sync` | Mac ↔ Windows 端到端加密同步信封（Argon2id + zstd + ChaCha20-Poly1305）、本地目录冲突备份同步、WebDAV 推拉、一键加密备份与恢复 | 已通过 |
 | ✅ | `crates/atelier-host-core` | `HostEngine`（Sidecar 托管与 IPC 调度）、Stage-1 10k 模糊搜索（`/` `@` `#` `>`）、进程 RSS 指标、Project/Env 词表、`NetworkProfile` (`NO_PROXY`)、任务中心、场景预设、本地开发微工具（JSON/时间戳/JWT/Base64/UUID） | 已通过 |
-| ✅ | `crates/atelier-db-proto` | RFC-04 统一动态驱动协议：`DriverCapabilities`、无损 `DbValue`、`TableSchema`/`StagedRowEdit`/`SessionProcessInfo`/`KvEntryDetail`、`DbDriverRequest`/`DbDriverResponse` 帧编解码 | 已通过 |
+| ✅ | `crates/atelier-db-proto` | RFC-04 统一动态驱动协议：`DriverCapabilities`、无损 `DbValue`、`TableSchema`/`StagedRowEdit`/`SessionProcessInfo`/`KvEntryDetail`、`DbDriverRequest`/`DbDriverResponse` 帧编解码（Track A：`Sessions` 改为结构体变体 `Sessions { sessions }`，全部 13 个请求 + 10 个响应变体帧往返测试） | 已通过 |
 | ✅ | `crates/mod-knowledge` | 多 Space 文件优先 `.md` + 内嵌 `rusqlite` FTS5 CJK 一元/二元分词索引 + 字段加权 + RRF 混合检索、5 色 Text-Quote 划线、`atelier:ssh`/`atelier:db` Runbook 解析、SSRF 防护网页采集（微信/GitHub API/通用正文）、`roxmltree` RSS/OPML 与 `primed` 防洪峰、RAG、本地 MCP、Sidecar 入口 | 已通过 |
 | ✅ | `crates/mod-ssh` | `SshAssetStore` + 只读 `~/.ssh/config` 解析 + 4A Web Portal URI 解析、RFC 6238 TOTP、ANSI 剥离 4A Expect 自动应答状态机、高危命令 `SafetyGuard`、Xshell Highlight Sets、3 层防护多终端广播、`russh-sftp` + `<5MiB` mtime 校验 + Zmodem (`rz`/`sz`) 探测、`/proc` 监控解析（4A 自动静默）+ 脱敏日志、真实 `portable-pty` + `alacritty_terminal` 本地终端、真实 `russh 0.66` (`ring` + Legacy 算法开关 + TOFU) 与 `TunnelBroker` | 已通过 |
 | ✅ | `crates/atelier-desktop` | GPUI 正式主壳基础框架（Top Bar / Activity Rail / 总启动台 + 项目卡片 / `Ctrl+Shift+K` & `Cmd+K` 命令面板 / 开发微工具 / 模块市场 / 设置：Vault·AI·网络·进程诊断与任务中心 / 知识库与 SSH 占位槽位） | 已构建 |
+| ✅ | `crates/mod-db` | Track A 数据库工作室主控（零重驱动）：`DriverHub`（定位 / `DriverInstaller` 热安装 / `SidecarProcessGuard` 拉起 / 握手 / 串行请求 / 超时与杀进程取消 / 凭据与隧道注入 / 能力预检）、`DbWorkbench` 门面、`safety`（拆分器 / 分类 / 护栏 / JSONL 审计 / 脱敏 / Row Inspector）、`schema_diff`（类型 / DDL / Structure Diff & Sync / Data Diff / Transfer）、`ai_sql`、`devkit`（代码生成 / Faker / 导出 / ER 图 / 只读 MCP）、KV 与文档工具、Sidecar 入口 | 已通过 |
+| ✅ | `crates/drivers/drv-common` | 驱动共享层：`DbDriver::handle(req, &Secrets)`：serve 把凭据移入 Secrets、对 executed_sql 与错误做 redact、响应编码按帧上限截止；另有 `run_main`、错误码 `codes`、`params`、`sqltext` 词法、`paging::plan_page`、`redact`、`testkit` | 已通过 |
+| ✅ | `crates/drivers/drv-sqlite` | `rusqlite 0.34`（bundled + `column_decltype`）：执行 / 分页 / 引擎级只读（只读打开 + prepare 前 authorizer）、PK/复合 FK/索引/视图内省、Staged 乐观锁提交、确定性 Demo 库（5 表 303 行） | 已通过（含 `tests/e2e_mod_db.rs` 端到端验收） |
+| ✅ | `crates/drivers/drv-postgres` | `tokio-postgres 0.7`：内省、分页、`read_only` 事务、Staged、`pg_stat_activity` + `pg_blocking_pids`、cancel / terminate | 已通过（真机测试默认 ignored） |
+| ✅ | `crates/drivers/drv-mysql` | `mysql_async 0.37`（rustls/ring）：内省、分页、只读白名单 + `READ ONLY` 事务、Staged、`PROCESSLIST` + InnoDB 锁等待、`KILL [QUERY]` | 已通过（真机测试默认 ignored） |
+| ✅ | `crates/drivers/drv-clickhouse` | workspace `reqwest` HTTP JSONEachRow：类型解析、`readonly=2`、`system.tables` 元数据、mutation 版 Staged、`system.processes` + `KILL QUERY` | 已通过（真机测试默认 ignored） |
+| ✅ | `crates/drivers/drv-redis` | `redis 0.29`：`SCAN` 浏览（禁止 `KEYS`）、命令黑名单与只读白名单、按类型预览、`CLIENT LIST` / `SLOWLOG` / BigKeys 采样 | 已通过（真机测试默认 ignored） |
+| ✅ | `crates/drivers/drv-mongodb` | `mongodb 3`（rustls/ring）：库/集合/索引、`find` / `aggregate`（拒绝 `$out`/`$merge`）、命令白名单、BSON 无损映射、`currentOp` / `killOp` | 已通过（真机测试默认 ignored） |
 | ✅ | `crates/mod-demo` | Phase 0 压测参考 Sidecar（10k 目录 + 50k 表 + 30fps SHM + PTY） | 已通过 |
 | ✅ | `crates/poc-cpui` / `crates/poc-gpui` | Phase 0 UI 框架对比原型归档（保留可编译参考） | 已构建 |
 
@@ -80,21 +88,29 @@
   - `crates/drivers/drv-mongodb/**`
 - **共享文件改动**：仅向根 `Cargo.toml` 的 `members` 与 `[workspace.dependencies]` 追加新 crate 条目。
 - **核心任务清单（对标 RFC-04 V3）**：
-  - [ ] **`crates/mod-db`**（严格零内置重型 DB 驱动，仅依赖 `atelier-db-proto`、`atelier-ipc`、`atelier-protocol`、`atelier-ai`、`atelier-vault`、`csv`、`regex`、`sql` 纯文本工具）：
-    - [ ] `driver_hub.rs`：通过 `atelier-ipc::SidecarProcessGuard` 按需拉起 `drv-*` 子进程，使用 `atelier-db-proto::{write_driver_msg, read_driver_msg}` 通信（支持同目录发现或回调 `atelier-modman` 触发热下载）；
-    - [ ] `schema_diff.rs`：可视化表设计器 DDL 生成器（PG / MySQL / SQLite / ClickHouse 方言）、按外键拓扑排序的 **Structure Diff & Sync**、基于主键的 **Data Diff**、跨库无损 `DbValue` 流式 **Data Transfer**；
-    - [ ] `safety.rs`：生产安全护栏（顶部只读锁、静态拦截无 `WHERE` 的 `UPDATE`/`DELETE`、阻断 `DROP`/`TRUNCATE`/`FLUSHALL`/`dropDatabase`）、多语句 SQL 拆分器、SQL 执行审计历史（可序列化到本地 JSONL/SQLite，注：审计存储如需 SQLite 仅限轻量本地记录或由主壳/JSONL 承载以保持 `mod-db` 轻量零重驱动）、Row Inspector 辅助（10/13 位 Unix 时间戳自动换算、JSON/XML 美化）、演示脱敏模式（敏感列值渲染遮罩）；
-    - [ ] `ai_sql.rs`：DDL 裁剪（3–15 张表）+ 目标表 3–5 行自动脱敏采样（敏感列名掩码 `***`）+ 强校验 `ai_exclude`；
-    - [ ] `devkit.rs`：DDL 实体代码生成器（**Rust `serde`/`sqlx`、Go `gorm`、Java JPA、TypeScript、Python Pydantic**）、Faker 测试数据生成器、CSV / JSON / JSONL / SQL `INSERT` / Markdown 导出器、外键 ER 图（`GraphSurface` 节点与边）生成器、本地只读 MCP Server Handler（绑定 `127.0.0.1` + Token + 强制只读）；
-    - [ ] `main.rs`：`mod-db` 独立 Sidecar 入口（`run_db_sidecar` 上报 DB 连接目录与处理 `HostToModule`）。
-  - [ ] **6 大独立动态驱动 Sidecar（全部实现 `DbDriverRequest` -> `DbDriverResponse`）**：
-    - [ ] `crates/drivers/drv-sqlite`：`rusqlite`（workspace bundled），100% 真机可用本地 SQLite（SQL 执行、Schema/PK/FK/索引内省、Staged Diff 事务预览与提交、内置可快速生成 Demo 库供开箱测试）；
-    - [ ] `crates/drivers/drv-postgres`：`tokio-postgres = "0.7"`（`information_schema`、`pg_stat_activity` + 锁阻塞树、`EXPLAIN`、分页 SQL、Staged Diff）；
-    - [ ] `crates/drivers/drv-mysql`：`mysql_async = { version = "0.37", default-features = false, features = ["default-rustls-ring"] }`（兼容 MariaDB/TiDB、`information_schema`、`SHOW FULL PROCESSLIST`、分页 SQL、Staged Diff）；
-    - [ ] `crates/drivers/drv-redis`：`redis = { version = "0.29", features = ["tokio-comp"] }`（强制 `SCAN` 构造 `:` 前缀树严禁 `KEYS *`、`TYPE`/`TTL`/按类型读取、`SLOWLOG`/`CLIENT LIST`/非阻塞 `BigKeys` 采样、`FLUSHALL` 阻断）；
-    - [ ] `crates/drivers/drv-clickhouse`：复用 workspace `reqwest` HTTP JSONEachRow 协议（`system.tables` MergeTree 分区/压缩比元数据、`system.processes`、`KILL QUERY`、分页查询）；
-    - [ ] `crates/drivers/drv-mongodb`：`mongodb = "3"`（默认已走 `rustls/ring`；列出库/集合/索引、`find`、`aggregate` 管道分步预览、无损保留 `ObjectId`/`DateTime`/`Decimal128`）。
-  - [ ] **验收测试**：真实拉起 `drv-sqlite` 子进程通过 `mod-db::DriverHub` 跑通建表/外键/查询/Staged Diff/Structure Diff/Data Diff/实体代码生成/Faker/导出/脱敏采样/生产拦截/只读 MCP，且其余 5 个驱动具备能力矩阵与方言单测。
+  - [x] **`crates/mod-db`**（严格零内置重型 DB 驱动，仅依赖 `atelier-db-proto`、`atelier-ipc`、`atelier-protocol`、`atelier-ai`、`atelier-vault`、`csv`、`regex`、`sql` 纯文本工具）：
+    - [x] `driver_hub.rs`：通过 `atelier-ipc::SidecarProcessGuard` 按需拉起 `drv-*` 子进程，使用 `atelier-db-proto::{write_driver_msg, read_driver_msg}` 通信（支持同目录发现或回调 `atelier-modman` 触发热下载）；
+    - [x] `schema_diff.rs`：可视化表设计器 DDL 生成器（PG / MySQL / SQLite / ClickHouse 方言）、按外键拓扑排序的 **Structure Diff & Sync**、基于主键的 **Data Diff**、跨库无损 `DbValue` 流式 **Data Transfer**；
+    - [x] `safety.rs`：生产安全护栏（顶部只读锁、静态拦截无 `WHERE` 的 `UPDATE`/`DELETE`、阻断 `DROP`/`TRUNCATE`/`FLUSHALL`/`dropDatabase`）、多语句 SQL 拆分器、SQL 执行审计历史（可序列化到本地 JSONL/SQLite，注：审计存储如需 SQLite 仅限轻量本地记录或由主壳/JSONL 承载以保持 `mod-db` 轻量零重驱动）、Row Inspector 辅助（10/13 位 Unix 时间戳自动换算、JSON/XML 美化）、演示脱敏模式（敏感列值渲染遮罩）；
+    - [x] `ai_sql.rs`：DDL 裁剪（3–15 张表）+ 目标表 3–5 行自动脱敏采样（敏感列名掩码 `***`）+ 强校验 `ai_exclude`；
+    - [x] `devkit.rs`：DDL 实体代码生成器（**Rust `serde`/`sqlx`、Go `gorm`、Java JPA、TypeScript、Python Pydantic**）、Faker 测试数据生成器、CSV / JSON / JSONL / SQL `INSERT` / Markdown 导出器、外键 ER 图（`GraphSurface` 节点与边）生成器、本地只读 MCP Server Handler（绑定 `127.0.0.1` + Token + 强制只读）；
+    - [x] `main.rs`：`mod-db` 独立 Sidecar 入口（`run_db_sidecar` 上报 DB 连接目录与处理 `HostToModule`）。
+  - [x] **6 大独立动态驱动 Sidecar（全部实现 `DbDriverRequest` -> `DbDriverResponse`）**：
+    - [x] `crates/drivers/drv-sqlite`：`rusqlite`（workspace bundled），100% 真机可用本地 SQLite（SQL 执行、Schema/PK/FK/索引内省、Staged Diff 事务预览与提交、内置可快速生成 Demo 库供开箱测试）；
+    - [x] `crates/drivers/drv-postgres`：`tokio-postgres = "0.7"`（`information_schema`、`pg_stat_activity` + 锁阻塞树、`EXPLAIN`、分页 SQL、Staged Diff）；
+    - [x] `crates/drivers/drv-mysql`：`mysql_async = { version = "0.37", default-features = false, features = ["default-rustls-ring"] }`（兼容 MariaDB/TiDB、`information_schema`、`SHOW FULL PROCESSLIST`、分页 SQL、Staged Diff）；
+    - [x] `crates/drivers/drv-redis`：`redis = { version = "0.29", features = ["tokio-comp"] }`（强制 `SCAN` 构造 `:` 前缀树严禁 `KEYS *`、`TYPE`/`TTL`/按类型读取、`SLOWLOG`/`CLIENT LIST`/非阻塞 `BigKeys` 采样、`FLUSHALL` 阻断）；
+    - [x] `crates/drivers/drv-clickhouse`：复用 workspace `reqwest` HTTP JSONEachRow 协议（`system.tables` MergeTree 分区/压缩比元数据、`system.processes`、`KILL QUERY`、分页查询）；
+    - [x] `crates/drivers/drv-mongodb`：`mongodb = "3"`（默认已走 `rustls/ring`；列出库/集合/索引、`find`、`aggregate` 管道分步预览、无损保留 `ObjectId`/`DateTime`/`Decimal128`）。
+  - [x] **验收测试**：真实拉起 `drv-sqlite` 子进程通过 `mod-db::DriverHub` 跑通建表/外键/查询/Staged Diff/Structure Diff/Data Diff/实体代码生成/Faker/导出/脱敏采样/生产拦截/只读 MCP，且其余 5 个驱动具备能力矩阵与方言单测。
+  - **Track A 集成结果（分支 `feat/track-a`，2026-12-06，macOS x86_64 (Intel) + rustc 1.99.1；以下为交叉评审第 3 轮复审及回归修复后的结果）**：
+    - `cargo test --workspace --locked`：**421 passed / 0 failed / 10 ignored**（10 个 ignored 均为需真实数据库的 live 测试）。其中 `mod-db` 161（159 单测 + 2 红线）、`drv-common` 39、`drv-sqlite` 58（27 单测 + 27 端到端验收 + 4 stdio 二进制测试）、`drv-postgres` 20 + 2 ignored、`drv-mysql` 22 + 3 ignored、`drv-clickhouse` 31 + 2 ignored、`drv-redis` 39 + 2 ignored、`drv-mongodb` 24 + 1 ignored、`atelier-db-proto` 5。（评审前为 342 passed，第 1 轮修复后为 401 passed，第 2 轮修复后为 417 passed。）
+    - 端到端验收 `crates/drivers/drv-sqlite/tests/e2e_mod_db.rs`：真实拉起 `drv-sqlite` 子进程，27/27 通过，覆盖实施方案 §6.3 全部 17 个场景、错误码一致性（s18）、内置 Demo 懒初始化与只读配置不建库（s19）、MCP 元数据不建 SQLite 文件、MCP 显式 `mcp_enabled` 开关与不可见连接隔离（s15），以及 SQLite 重建表的复制失败 / 外键违规 / 触发器拒绝 / 成功 / 不回滚调用方活跃事务 / 保留复合 `UNIQUE` 且拒绝静默丢弃 / 删表前拒绝 `CHECK` 七个场景（s20–s26，均断言 `PRAGMA foreign_keys` 恢复为 1）。
+    - `cargo clippy --workspace --all-targets --locked`：仅基线 3 条警告（`atelier-ipc/src/transport.rs` 2 条、`poc-gpui/src/main.rs` 1 条），Track A 无新增。
+    - 红线：`cargo tree -p mod-db -e normal | rg -i "rusqlite|libsqlite3|postgres|mysql|redis|mongodb"` 无输出；`aarch64-apple-darwin` 与 `x86_64-pc-windows-msvc` 下 `cargo tree --workspace -i aws-lc-rs / openssl-sys` 均报 not found。
+    - 真机：PostgreSQL 16.2、MySQL 5.7.44、ClickHouse 25.12 / 26.8 LTS 的 live 测试在 proto 修复前除 InspectSessions 外全部通过（锁等待 `blocked_by`、cancel、kill 已真机验证）。
+    - **未验证项**：Windows 实机未跑（只做了 `x86_64-pc-windows-msvc` 依赖树检查）；proto 修复后 pg / mysql / clickhouse 走帧编码的 InspectSessions 未重跑真机；Redis、MongoDB 真机测试未跑。
+    - 实施依据：[`docs/architecture/track_a_impl_plan.md`](docs/architecture/track_a_impl_plan.md)。
 
 ---
 
@@ -214,6 +230,35 @@
    - 替换动态 `Arc<RenderImage>` 必须先 `window.drop_image(old_img)`。
 5. **跨平台 Local IPC (`interprocess 2.4`)**：
    - `interprocess::local_socket::tokio::{RecvHalf, SendHalf}` 已废弃，统一按 `crates/atelier-ipc` 的 `Arc<Stream>` 方案收发。
+6. **Track A 数据库驱动与协议（macOS x86_64 (Intel) + rustc 1.99.1 实测）**：
+   - **serde 内部标记枚举不能包含包着序列的 newtype 变体**：`#[serde(tag = "kind")]` 下 `Sessions(Vec<_>)` 编码时报 `cannot serialize tagged newtype variant ... containing a sequence`，驱动主循环随之退出。已改为结构体变体 `Sessions { sessions }`；`atelier-db-proto` 现有覆盖全部变体的帧往返测试，新增变体前先跑它。
+   - **`rusqlite 0.34` 没有默认 feature**：`Column::decl_type()` 需开启 `column_decltype`；`prepare` 会静默忽略第二条语句，多语句必须由调用方拆分或检测。
+   - **`DbValue::to_sql_literal` 只能用于展示**：它不转义反斜杠，Bytes 渲染成 `X'..'`（PG `bytea` 不认）。可执行 SQL 一律用 `mod_db::Dialect::literal` 或参数绑定。
+   - **ClickHouse 只读必须用 `readonly=2`**：`readonly=1` 会禁止修改 URL 中的其他 settings。
+   - **`mysql_async` 预处理语句下 `BIGINT UNSIGNED` 以有符号整数返回**：需按列类型映射为 `DbValue::UInt64`。
+   - **rustls 只支持 ECDHE**：用老 OpenSSL 构建的 MySQL 5.7 只提供 DHE/RSA 密钥交换，`ssl_mode=required` 会握手失败（驱动错误信息已给出提示）。
+   - **macOS Unix socket 路径上限 104 字节**：`generate_endpoint_name` 前缀过长会 bind 失败，测试里用不超过 12 个字符的前缀。
+   - **reqwest 默认跟随重定向**：跨主机重定向只清理标准认证头，自定义认证头（如 `X-ClickHouse-Key`）会被带到新主机；drv-clickhouse 已改为 `redirect::Policy::none()`。
+   - **SQLite 的配置型 PRAGMA 在 prepare 时就会生效**：只读检查必须在 prepare 之前（文本检查 + authorizer），不能 prepare 后再看 `Statement::readonly()`。
+   - **SQLite 的 `PRAGMA foreign_keys` 在事务内不生效**：重建表必须在 `BEGIN` 之前关、`COMMIT` 之后开，失败路径也要恢复。
+   - **通用 `PASSWORD '…'` 脱敏正则会误把 JSON 键的结束引号当成字面量开头**：要求 `PASSWORD` 后跟空白、`=` 或 `(`；能拿到结构时优先按 token / 参数 / 键脱敏（`mod_db::safety::audit::safe_statement`）。
+   - **字面量含义依赖会话设置**：MySQL `NO_BACKSLASH_ESCAPES`、PG `standard_conforming_strings` 都会改变 `'…\…'` 的值；`Dialect::string_literal` 对含反斜杠 / 控制字符的文本改用 `_utf8mb4 X'…'`（MySQL）和 `E'…'`（PG）。MySQL `information_schema.COLUMNS.COLUMN_DEFAULT` 对普通文本默认值不加引号（易与 SQL `NULL` 混淆），且 MySQL 5.7 禁止对 `TEXT`/`BLOB`/`JSON`/`GEOMETRY` 生成 `DEFAULT NULL`；`drv-mysql` 现按源方言合法 SQL 表达式输出 `ColumnDef.default_expr`，与 PG / SQLite / ClickHouse 对齐。
+   - **SQLite 整数除法 `1/2=0` 为真、PG 允许在 `FROM` 子句给表列改名（`FROM t AS u(a, b)`）**：静态护栏不能按浮点算术证明常量条件为假，无列引用或涉及方言/类型转换/运算的 `WHERE` 条件默认按无限定拦截（仅对可证明为假的字面量白名单如 `1=0`、`NULL` 及非 SQLite 的 `FALSE` 例外）；MCP 投影分析只对能证明未改名的单一基础关系放行按列名掩码，其余来源默认整列遮蔽。
+   - **v1 已知限制**：
+     - PG 只支持 `sslmode=disable`；Redis 不支持 TLS；MongoDB 不支持 Staged Edit；ClickHouse Staged 是非原子 mutation（`mutations_sync=2`），Prod 写入需确认；Sidecar 模式没有取密通道（`NoSecrets`，需要凭据的连接返回 `HubError::Secret`），凭据连接只能在库模式下用。
+     - SQLite 结构同步重建按独占驱动租约执行（开始前确认无活跃事务、绝不回滚他人事务、取消或清理失败时销毁子进程），保留 `sqlite_autoindex_*` 对应的表级 `UNIQUE` 约束；对含触发器、临时同名对象、`CHECK`、带 `ON DELETE/UPDATE` 等动作的 FK、生成列、`COLLATE`、`WITHOUT ROWID`/`STRICT`/`AUTOINCREMENT`、部分/表达式/排序索引或非声明序复合主键的表在删表前拒绝重建；引用被重建表的视图不做检查。
+     - `TruncateFirst` 仅在可证明源/目标不重叠时放行；当连接物理身份无法确定（含不同主机名/端口/隧道别名可能指向同一实例）时一律拒绝，提示改用 `Append` 或指向明确不同的库。
+     - 跨引擎建表遇到未知类型（enum、tsvector、SQLite 无声明类型列等）或无法转换的默认值直接报错；PG `nextval()` 默认值被丢弃；ClickHouse `ALIAS`/`MATERIALIZED` 列因 `TableSchema` 无法表达生成列语义，在 `DescribeTable` 返回 `unsupported`（`ListSchemas` 降级为仅表名）。
+     - MCP 需按连接显式开启 `mcp_enabled: true`（默认关闭，兼容旧配置反序列化）；未开启或 `ai_exclude` 的连接对列表和调用均不可见且与不存在连接返回一致的 `ERR_NOT_FOUND`。MCP 只对能证明未改名的单一基础关系放行按列名掩码，别名 / 计算列、PostgreSQL 整行引用（如 `SELECT u FROM users AS u`）及非目标表前缀均整列遮蔽（且 `drv-postgres` 对 `Kind::Composite` / `RECORD` 统一按不透明 `DbValue::Bytes` 返回），`FROM t AS u(a,b)` 列别名列表 / `JOIN` / 函数表 / `UNION` / CTE / 派生表等全部遮蔽；服务端视图改名的列无法识别。推荐给 MCP 启用的连接单独配置只读、最小权限数据库账号。
+     - 已知副作用函数（`pg_terminate_backend`、`SLEEP`、`url()`、`load_extension` 等）使语句按写操作处理，名单不可能完整；生产护栏对复杂 `WHERE` 条件采用保守白名单（列比较字面量、`IS NULL`、`IN (字面量列表 / SELECT ... FROM ...)` 及白名单恒假字面量；SQLite 未限定双引号列按 DQS 精确放行等值数字/非同名字符串并拦截不等于/范围比较，同时 `drv-sqlite` 在打开连接时关闭 `SQLITE_DBCONFIG_DQS_DML`），无法静态证明受限的表达式在 Prod 下按全表写拦截。
+     - Redis：Prod 下未知命令与脚本命令（EVAL / FCALL / SCRIPT / FUNCTION 等）拦截，驱动 Prod 使用命令白名单，`CONFIG GET` 敏感项拦截（驱动侧对值掩码）；审计、`drv-redis` `executed_sql` 与 `SLOWLOG` 共用敏感参数规则（`masteruser` 及含 `pass`/`auth`/`secret`/`key`/`token` 的 `CONFIG SET`、`AUTH`、`HELLO ... AUTH`、`MIGRATE ... AUTH/AUTH2`、`ACL SETUSER`），stderr 截断行整体替换为 `[redacted] [truncated]`；建议给驱动账号配 Redis ACL。
+     - 保存、加载与 Hub 物化均按驱动严格校验连接 URL（拒绝非法格式、userinfo 及未允许查询项）；含明文凭据或非法 URL 的已存连接在加载时被隔离（`DbWorkbench::quarantined_connections()`），不会被发送或回写，需改为 Vault 引用后重新添加。
+     - ClickHouse 不跟随 HTTP 重定向（遇到 3xx 直接报错）；元数据 `query_rows` 按累计字节预算与单行上限（`PAGE_BYTE_BUDGET`）限流，超限返回 `frame_too_large`。
+     - SQLite 只读语义：在驱动层，`config.read_only` 连接用 `SQLITE_OPEN_READ_ONLY` 打开，只读 `ExecuteQuery` 在 prepare 前经文本检查与 authorizer（含拒绝事务控制 `Transaction`/`Savepoint`），所有 `ListSchemas`/`DescribeTable` 元数据请求以只读方式打开，在任何情况下都不建文件、不写库；在 `mod-db` 层，MCP 与只读锁均以 `read_only=true` 发送元数据请求并拦截事务控制语句；对非只读配置的内置 `db_demo_sqlite` 连接，在首个非 `TestConnection` 请求前发一次可写 `TestConnection` 懒初始化（当连接 `read_only=true`、开启只读锁或经 MCP 访问时不触发，其他连接不自动触发）。
+   - **已知残留**：
+     - redis-rs / mongodb / tokio-postgres / mysql_async 内部各自保留密码的普通 `String` 副本，驱动无法擦除；ClickHouse 缓存的 `reqwest::Client` 持有默认认证头（`X-ClickHouse-Key`）副本直至缓存淘汰或进程退出（标记为 sensitive 仅抑制 Debug 输出，未 zeroize）。
+     - Redis 大回复（如 `LRANGE big 0 -1`）会先整体读入内存，redis-rs 不支持流式。
+     - MCP Token 比较采用 256 字节定长循环（不含额外密码学依赖）；MCP 的副作用函数名单与列来源掩码只是缓解措施，生产（尤其开启 `mcp_enabled` 的连接）必须配只读、最小权限的数据库账号。
 
 ---
 
