@@ -828,6 +828,11 @@ impl Ctx<'_> {
                 });
                 StatementInfo::simple(K::Pragma, assigns || side_effect)
             }
+            "SET"
+                if (i + 1..end).any(|j| self.is(j, "TRANSACTION") || self.is(j, "AUTOCOMMIT")) =>
+            {
+                StatementInfo::simple(K::Transaction, false)
+            }
             "SET" | "RESET" => {
                 let global = (i + 1..end).any(|j| {
                     ["GLOBAL", "PERSIST", "PERSIST_ONLY", "PASSWORD"]
@@ -942,6 +947,10 @@ impl Ctx<'_> {
         if from >= to {
             return false;
         }
+        // AND inside CASE / BETWEEN need not be a conjunction of row filters.
+        if (from..to).any(|i| self.is(i, "CASE") || self.is(i, "BETWEEN") || self.is(i, "XOR")) {
+            return true;
+        }
         let depth = self.toks[from].depth;
         split_at_word(self, from, to, depth, "OR")
             .into_iter()
@@ -967,354 +976,92 @@ impl Ctx<'_> {
                 return self.is_trivial(from + 1, to - 1);
             }
         }
-        if !self.references_columns(from, to) {
-            // A condition without any column reference keeps all rows unless it is provably
-            // false; unrecognised constant expressions do not count as a row limit.
-            return const_eval::truth(self, from, to) != Some(false);
+        let tokens = &self.toks[from..to];
+        // Only an equality of two small, exact decimal integers can establish falsity
+        // without knowing either engine coercions or session settings.
+        if let [lhs, op, rhs] = tokens
+            && op.kind == Tok::Punct(b'=')
+            && lhs.kind == Tok::Num
+            && rhs.kind == Tok::Num
+            && let (Ok(left), Ok(right)) = (
+                lhs.text(self.sql).parse::<u32>(),
+                rhs.text(self.sql).parse::<u32>(),
+            )
+        {
+            return left == right;
         }
-        let t = &self.toks[from..to];
-        let txt = |k: usize| t[k].text(self.sql);
-        match t.len() {
-            1 => {
-                t[0].is_word(self.sql, "TRUE")
-                    || (t[0].kind == Tok::Num && txt(0).parse::<f64>().is_ok_and(|v| v != 0.0))
-            }
-            2 => {
-                t[0].is_word(self.sql, "NOT")
-                    && (t[1].is_word(self.sql, "FALSE")
-                        || (t[1].kind == Tok::Num && txt(1).parse::<f64>() == Ok(0.0)))
-            }
-            _ => {
-                let (a, b) = (&t[0], &t[t.len() - 1]);
-                let op: String = t[1..t.len() - 1]
-                    .iter()
-                    .map(|x| match x.kind {
-                        Tok::Punct(c) => Some(c as char),
-                        _ => None,
-                    })
-                    .collect::<Option<String>>()
-                    .unwrap_or_default();
-                if op.is_empty() {
-                    // `<literal> IS NOT NULL`
-                    return t.len() == 4
-                        && matches!(a.kind, Tok::Num | Tok::Str)
-                        && t[1].is_word(self.sql, "IS")
-                        && t[2].is_word(self.sql, "NOT")
-                        && t[3].is_word(self.sql, "NULL");
-                }
-                if a.kind == Tok::Num && b.kind == Tok::Num {
-                    let (Ok(x), Ok(y)) = (
-                        a.text(self.sql).parse::<f64>(),
-                        b.text(self.sql).parse::<f64>(),
-                    ) else {
-                        return false;
-                    };
-                    return match op.as_str() {
-                        "=" | "==" | "<=>" => x == y,
-                        "<>" | "!=" => x != y,
-                        "<" => x < y,
-                        ">" => x > y,
-                        "<=" => x <= y,
-                        ">=" => x >= y,
-                        _ => false,
-                    };
-                }
-                matches!(op.as_str(), "=" | "==" | "<=>" | ">=" | "<=")
-                    && a.kind == b.kind
-                    && matches!(a.kind, Tok::Str | Tok::Word | Tok::QuotedIdent)
-                    && a.text(self.sql).eq_ignore_ascii_case(b.text(self.sql))
-            }
+        if tokens.len() == 1 {
+            // SQLite resolves FALSE as a column first if one exists.
+            return !(self.is(from, "NULL")
+                || (self.d != Dialect::Sqlite && self.is(from, "FALSE")));
         }
-    }
-}
 
-const CONSTANT_WORDS: [&str; 20] = [
-    "TRUE",
-    "FALSE",
-    "NULL",
-    "NOT",
-    "AND",
-    "OR",
-    "XOR",
-    "IS",
-    "IN",
-    "BETWEEN",
-    "LIKE",
-    "DIV",
-    "MOD",
-    "SELECT",
-    "EXISTS",
-    "CURRENT_DATE",
-    "CURRENT_TIME",
-    "CURRENT_TIMESTAMP",
-    "LOCALTIME",
-    "LOCALTIMESTAMP",
-];
-
-impl Ctx<'_> {
-    /// Some identifier in `toks[from..to]` may name a column (function names do not count).
-    fn references_columns(&self, from: usize, to: usize) -> bool {
-        (from..to).any(|j| match self.toks[j].kind {
-            Tok::QuotedIdent => true,
-            Tok::Word => {
-                let w = upper_word(self.sql, &self.toks[j]);
-                !CONSTANT_WORDS.contains(&w.as_str()) && !self.punct(j + 1, b'(')
+        // Recognise a column in operand position only. A type name, collation,
+        // function argument or keyword inside an arbitrary expression proves nothing.
+        let column = |i: usize| match self.toks[i].kind {
+            Tok::QuotedIdent => {
+                !(self.d == Dialect::Sqlite && self.toks[i].text(self.sql).starts_with('"'))
             }
+            Tok::Word => !matches!(
+                self.word(i).as_deref(),
+                Some(
+                    "TRUE"
+                        | "FALSE"
+                        | "NULL"
+                        | "CURRENT_DATE"
+                        | "CURRENT_TIME"
+                        | "CURRENT_TIMESTAMP"
+                        | "CURRENT_USER"
+                        | "SESSION_USER"
+                        | "SYSTEM_USER"
+                        | "USER"
+                        | "CURRENT_ROLE"
+                        | "CURRENT_SCHEMA"
+                        | "CURRENT_CATALOG"
+                        | "LOCALTIME"
+                        | "LOCALTIMESTAMP"
+                        | "SYSDATE"
+                        | "UTC_DATE"
+                        | "UTC_TIME"
+                        | "UTC_TIMESTAMP"
+                )
+            ),
             _ => false,
-        })
-    }
-}
-
-/// Tiny evaluator for column-free conditions (`2>1`, `1+1=2`, `NOT 0`, `NULL IS NULL`, …) with
-/// SQL three-valued logic. `None` = not understood.
-mod const_eval {
-    use super::{Ctx, Tok, upper_word};
-
-    #[derive(Clone, Debug, PartialEq)]
-    enum V {
-        Num(f64),
-        Str(String),
-        Null,
-    }
-
-    #[derive(Clone, Debug, PartialEq)]
-    enum Item {
-        Val(V),
-        Op(String),
-        Open,
-        Close,
-    }
-
-    fn items(c: &Ctx<'_>, from: usize, to: usize) -> Option<Vec<Item>> {
-        let mut out: Vec<Item> = Vec::new();
-        let mut last_punct_end = None;
-        for j in from..to {
-            let t = &c.toks[j];
-            let text = t.text(c.sql);
-            let item = match t.kind {
-                Tok::Num => Item::Val(V::Num(text.parse().ok()?)),
-                Tok::Str => {
-                    let inner = text.strip_prefix('\'')?.strip_suffix('\'')?;
-                    if inner.contains('\\') {
-                        return None;
-                    }
-                    Item::Val(V::Str(inner.replace("''", "'")))
-                }
-                Tok::Word => match upper_word(c.sql, t).as_str() {
-                    "TRUE" => Item::Val(V::Num(1.0)),
-                    "FALSE" => Item::Val(V::Num(0.0)),
-                    "NULL" => Item::Val(V::Null),
-                    w @ ("NOT" | "AND" | "OR" | "IS") => Item::Op(w.into()),
-                    _ => return None,
-                },
-                Tok::Punct(b'(') => Item::Open,
-                Tok::Punct(b')') => Item::Close,
-                Tok::Punct(p) => {
-                    if last_punct_end == Some(t.start)
-                        && let Some(Item::Op(prev)) = out.last_mut()
-                    {
-                        prev.push(p as char);
-                        last_punct_end = Some(t.end);
-                        continue;
-                    }
-                    last_punct_end = Some(t.end);
-                    Item::Op((p as char).to_string())
-                }
-                _ => return None,
-            };
-            if !matches!(t.kind, Tok::Punct(_)) {
-                last_punct_end = None;
-            }
-            out.push(item);
-        }
-        Some(out)
-    }
-
-    struct P {
-        it: Vec<Item>,
-        i: usize,
-    }
-
-    impl P {
-        fn op(&self, ops: &[&str]) -> Option<String> {
-            match self.it.get(self.i) {
-                Some(Item::Op(o)) if ops.contains(&o.as_str()) => Some(o.clone()),
-                _ => None,
-            }
-        }
-
-        fn or(&mut self) -> Option<V> {
-            let mut l = self.and()?;
-            while self.op(&["OR", "||"]).is_some() {
-                self.i += 1;
-                let r = self.and()?;
-                l = match (logic(&l)?, logic(&r)?) {
-                    (Some(true), _) | (_, Some(true)) => V::Num(1.0),
-                    (Some(false), Some(false)) => V::Num(0.0),
-                    _ => V::Null,
-                };
-            }
-            Some(l)
-        }
-
-        fn and(&mut self) -> Option<V> {
-            let mut l = self.not()?;
-            while self.op(&["AND", "&&"]).is_some() {
-                self.i += 1;
-                let r = self.not()?;
-                l = match (logic(&l)?, logic(&r)?) {
-                    (Some(false), _) | (_, Some(false)) => V::Num(0.0),
-                    (Some(true), Some(true)) => V::Num(1.0),
-                    _ => V::Null,
-                };
-            }
-            Some(l)
-        }
-
-        fn not(&mut self) -> Option<V> {
-            if self.op(&["NOT", "!"]).is_some() {
-                self.i += 1;
-                return Some(match logic(&self.not()?)? {
-                    Some(b) => V::Num(if b { 0.0 } else { 1.0 }),
-                    None => V::Null,
-                });
-            }
-            self.cmp()
-        }
-
-        fn cmp(&mut self) -> Option<V> {
-            let l = self.add()?;
-            if self.op(&["IS"]).is_some() {
-                self.i += 1;
-                let negate = self.op(&["NOT"]).is_some();
-                if negate {
-                    self.i += 1;
-                }
-                let r = match self.it.get(self.i) {
-                    Some(Item::Val(v)) => v.clone(),
-                    _ => return None,
-                };
-                self.i += 1;
-                let is = match r {
-                    V::Null => l == V::Null,
-                    V::Num(n) => logic(&l)? == Some(n != 0.0),
-                    V::Str(_) => return None,
-                };
-                return Some(V::Num(if is != negate { 1.0 } else { 0.0 }));
-            }
-            let Some(op) = self.op(&["=", "==", "<>", "!=", "<", ">", "<=", ">=", "<=>"]) else {
-                return Some(l);
-            };
-            self.i += 1;
-            let r = self.add()?;
-            let b = |x: bool| V::Num(if x { 1.0 } else { 0.0 });
-            Some(match (&l, &r) {
-                _ if op == "<=>" => match (&l, &r) {
-                    (V::Null, V::Null) => b(true),
-                    (V::Null, _) | (_, V::Null) => b(false),
-                    (V::Num(x), V::Num(y)) => b(x == y),
-                    (V::Str(x), V::Str(y)) => b(x == y),
-                    _ => return None,
-                },
-                (V::Null, _) | (_, V::Null) => V::Null,
-                (V::Num(x), V::Num(y)) => b(match op.as_str() {
-                    "=" | "==" => x == y,
-                    "<>" | "!=" => x != y,
-                    "<" => x < y,
-                    ">" => x > y,
-                    "<=" => x <= y,
-                    _ => x >= y,
-                }),
-                (V::Str(x), V::Str(y)) => match op.as_str() {
-                    "=" | "==" if x == y => b(true),
-                    "<>" | "!=" if x == y => b(false),
-                    _ => return None,
-                },
-                _ => return None,
-            })
-        }
-
-        fn add(&mut self) -> Option<V> {
-            let mut l = self.mul()?;
-            while let Some(op) = self.op(&["+", "-"]) {
-                self.i += 1;
-                let r = self.mul()?;
-                l = arith(&l, &r, |x, y| if op == "+" { x + y } else { x - y })?;
-            }
-            Some(l)
-        }
-
-        fn mul(&mut self) -> Option<V> {
-            let mut l = self.unary()?;
-            while let Some(op) = self.op(&["*", "/", "%"]) {
-                self.i += 1;
-                let r = self.unary()?;
-                if op != "*" && r == V::Num(0.0) {
-                    return None;
-                }
-                l = arith(&l, &r, |x, y| match op.as_str() {
-                    "*" => x * y,
-                    "/" => x / y,
-                    _ => x % y,
-                })?;
-            }
-            Some(l)
-        }
-
-        fn unary(&mut self) -> Option<V> {
-            if let Some(op) = self.op(&["-", "+"]) {
-                self.i += 1;
-                let v = self.unary()?;
-                return arith(&V::Num(0.0), &v, |_, y| if op == "-" { -y } else { y });
-            }
-            match self.it.get(self.i)?.clone() {
-                Item::Val(v) => {
-                    self.i += 1;
-                    Some(v)
-                }
-                Item::Open => {
-                    self.i += 1;
-                    let v = self.or()?;
-                    if self.it.get(self.i) != Some(&Item::Close) {
-                        return None;
-                    }
-                    self.i += 1;
-                    Some(v)
-                }
-                _ => None,
-            }
-        }
-    }
-
-    fn arith(l: &V, r: &V, f: impl Fn(f64, f64) -> f64) -> Option<V> {
-        match (l, r) {
-            (V::Null, _) | (_, V::Null) => Some(V::Null),
-            (V::Num(x), V::Num(y)) => Some(V::Num(f(*x, *y))),
-            _ => None,
-        }
-    }
-
-    /// `Some(None)` = SQL NULL; `None` = cannot tell (strings are engine-specific).
-    fn logic(v: &V) -> Option<Option<bool>> {
-        match v {
-            V::Num(n) => Some(Some(*n != 0.0)),
-            V::Null => Some(None),
-            V::Str(_) => None,
-        }
-    }
-
-    /// `Some(false)` when the condition selects no row (false or NULL), `Some(true)` when it
-    /// selects every row, `None` when it is not understood.
-    pub(super) fn truth(c: &Ctx<'_>, from: usize, to: usize) -> Option<bool> {
-        let mut p = P {
-            it: items(c, from, to)?,
-            i: 0,
         };
-        let v = p.or()?;
-        if p.i != p.it.len() {
-            return None;
+        let mut operand_end = from + 1;
+        if self.punct(operand_end, b'.') && operand_end + 1 < to && column(operand_end + 1) {
+            operand_end += 2;
         }
-        Some(logic(&v)?.unwrap_or(false))
+        if !column(from) {
+            return true;
+        }
+        if self.is(operand_end, "IN")
+            && self.punct(operand_end + 1, b'(')
+            && self.punct(to - 1, b')')
+            && (operand_end + 2..to - 1).all(|i| self.toks[i].depth > self.toks[from].depth)
+        {
+            return false;
+        }
+        let rhs = to - 1;
+        if rhs == operand_end + 1 && self.is(operand_end, "IS") && self.is(rhs, "NULL") {
+            return false;
+        }
+        let op_end = if rhs >= operand_end + 2
+            && self.toks[rhs].kind == Tok::Num
+            && matches!(self.toks[rhs - 1].kind, Tok::Punct(b'-' | b'+'))
+        {
+            rhs - 2
+        } else {
+            if rhs <= operand_end || !matches!(self.toks[rhs].kind, Tok::Num | Tok::Str) {
+                return true;
+            }
+            rhs - 1
+        };
+        if op_end < operand_end {
+            return true;
+        }
+        let op = &self.sql[self.toks[operand_end].start..self.toks[op_end].end];
+        !matches!(op, "=" | "==" | "!=" | "<>" | "<" | ">" | "<=" | ">=")
     }
 }
 
@@ -1718,6 +1465,10 @@ mod tests {
             ("DELETE FROM t WHERE id = id", true),
             ("DELETE FROM t WHERE 1=1 AND id = 5", false),
             ("DELETE FROM t WHERE id = 5", false),
+            ("DELETE FROM t WHERE id = -5", false),
+            ("DELETE FROM t WHERE deleted_at IS NULL", false),
+            ("DELETE FROM t WHERE deleted_at IS NOT NULL", true),
+            ("DELETE FROM t WHERE 1/2=0", true),
             ("DELETE FROM t WHERE 1=0", false),
             ("DELETE FROM t WHERE 1+1=2", true),
             ("DELETE FROM t WHERE -1 < 0", true),
@@ -1731,12 +1482,12 @@ mod tests {
             ("DELETE FROM t WHERE 0x1", true),
             ("DELETE FROM t WHERE abs(-1) > 0", true),
             ("DELETE FROM t WHERE EXISTS (SELECT 1)", true),
-            ("DELETE FROM t WHERE 1+1=3", false),
+            ("DELETE FROM t WHERE 1+1=3", true),
             ("DELETE FROM t WHERE NULL", false),
             ("DELETE FROM t WHERE id = 5 AND 2 > 1", false),
             (
                 "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.id = 1)",
-                false,
+                true,
             ),
             (
                 "UPDATE t SET a = (SELECT 1 FROM u WHERE 1=1) WHERE id = 2",

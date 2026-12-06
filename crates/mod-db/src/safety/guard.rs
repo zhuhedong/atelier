@@ -562,6 +562,9 @@ impl SafetyGuard {
         if info.malformed {
             return SafetyVerdict::Block(vec![SafetyReason::MalformedStatement]);
         }
+        if p.read_only && info.effective == StatementKind::Transaction {
+            return SafetyVerdict::Block(vec![SafetyReason::ReadOnlyLocked]);
+        }
         if !info.is_write {
             return SafetyVerdict::Allow;
         }
@@ -948,6 +951,22 @@ mod tests {
             ),
             V::RequireConfirm(vec![R::UnboundedDelete])
         );
+    }
+
+    #[test]
+    fn prod_blocks_dialect_dependent_constant_conditions() {
+        for predicate in [
+            "1/2=0",
+            "CAST(1 AS INTEGER)=1",
+            "1::int=1",
+            "'a' COLLATE nocase='A'",
+        ] {
+            for dialect in Dialect::ALL {
+                let script = format!("DELETE FROM t WHERE {predicate}");
+                let verdict = SafetyGuard.evaluate_sql(&policy("prod", false), dialect, &script);
+                assert_eq!(verdict.overall, V::Block(vec![R::UnboundedDelete]));
+            }
+        }
     }
 
     #[test]
