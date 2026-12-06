@@ -12,6 +12,7 @@ members = [
     "crates/mod-demo",
     "crates/mod-knowledge",
     "crates/mod-ssh",
+    "crates/mod-rdp",
     "crates/atelier-desktop",
     "crates/poc-cpui",
     "crates/poc-gpui",
@@ -92,6 +93,7 @@ atelier-host-core = { path = "crates/atelier-host-core" }
 atelier-db-proto = { path = "crates/atelier-db-proto" }
 mod-knowledge = { path = "crates/mod-knowledge" }
 mod-ssh = { path = "crates/mod-ssh" }
+mod-rdp = { path = "crates/mod-rdp" }
 
 # Track A: heavy DB drivers — ONLY crates/drivers/drv-* may depend on these (never mod-db)
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }

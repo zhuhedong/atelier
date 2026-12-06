@@ -24,6 +24,7 @@ pub enum MainSection {
     Launcher,
     KnowledgeSlot,
     SshSlot,
+    Rdp,
     DevTools,
     ModuleStore,
     Settings,
@@ -34,6 +35,7 @@ impl MainSection {
         (Self::Launcher, "总启动台", "HOME"),
         (Self::KnowledgeSlot, "知识聚合", "NOTE"),
         (Self::SshSlot, "SSH 终端", "SSH"),
+        (Self::Rdp, "RDP 桌面", "RDP"),
         (Self::DevTools, "开发微工具", "TOOL"),
         (Self::ModuleStore, "模块市场", "MOD"),
         (Self::Settings, "安全与系统", "SYS"),
@@ -133,6 +135,9 @@ pub struct AtelierApp {
     pub knowledge: views::knowledge::KnowledgeViewState,
     pub ssh: views::ssh::SshViewState,
     pub pending_db_sql: Option<(String, String)>,
+
+    // Real interactive RDP Desktop workspace (`mod-rdp`)
+    pub rdp: views::rdp::RdpWorkspaceState,
 
     _subscriptions: Vec<Subscription>,
     last_idle_check: Instant,
@@ -258,6 +263,7 @@ impl AtelierApp {
 
         let knowledge = views::knowledge::KnowledgeViewState::new(&paths, window, cx);
         let ssh = views::ssh::SshViewState::new(&paths, window, cx);
+        let rdp = views::rdp::RdpWorkspaceState::new(&paths.data_dir, window, cx);
 
         let default_json_out = atelier_host_core::devtools::format_json(
             r#"{"workbench":"Atelier","arch":"microkernel","platforms":["macOS","Windows"]}"#,
@@ -315,6 +321,7 @@ impl AtelierApp {
             knowledge,
             ssh,
             pending_db_sql: None,
+            rdp,
             _subscriptions: vec![sub_search],
             last_idle_check: Instant::now(),
         }
@@ -514,7 +521,10 @@ impl AtelierApp {
                 self.active_section = MainSection::SshSlot;
                 self.ssh.select_host_by_title(title);
             }
-            CatalogKind::Database | CatalogKind::RdpHost => {
+            CatalogKind::RdpHost => {
+                self.active_section = MainSection::Rdp;
+            }
+            CatalogKind::Database => {
                 self.active_section = MainSection::ModuleStore;
             }
             _ => {}
@@ -535,6 +545,7 @@ impl AtelierApp {
             self.active_section = match p.active_section.as_str() {
                 "knowledge" => MainSection::KnowledgeSlot,
                 "ssh" => MainSection::SshSlot,
+                "rdp" => MainSection::Rdp,
                 "devtools" => MainSection::DevTools,
                 "store" => MainSection::ModuleStore,
                 "settings" => MainSection::Settings,
@@ -899,6 +910,7 @@ impl Render for AtelierApp {
             self.last_idle_check = Instant::now();
             self.sync_vault_state();
         }
+        self.rdp.prune_closed_sessions();
 
         self.knowledge.drain_async_events(window, cx);
         self.ssh.drain_async_events(window, cx);
@@ -913,6 +925,7 @@ impl Render for AtelierApp {
             MainSection::Launcher => views::launcher::render_launcher(self, &metrics, cx),
             MainSection::KnowledgeSlot => views::knowledge::render_knowledge(self, cx),
             MainSection::SshSlot => views::ssh::render_ssh(self, cx),
+            MainSection::Rdp => views::rdp::render_rdp(self, cx),
             MainSection::DevTools => views::devtools::render_devtools(self, cx),
             MainSection::ModuleStore => views::store::render_module_store(self, cx),
             MainSection::Settings => views::settings::render_settings(self, &metrics, cx),

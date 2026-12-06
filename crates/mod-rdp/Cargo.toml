@@ -1,0 +1,36 @@
+[package]
+name = "mod-rdp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+atelier-protocol.workspace = true
+atelier-ipc.workspace = true
+atelier-vault.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+zeroize.workspace = true
+sha2.workspace = true
+base64.workspace = true
+hex.workspace = true
+
+# Pure-Rust IronRDP protocol stack + rustls/ring TLS (no OpenSSL / no aws-lc-rs, compatible with workspace russh 0.66)
+# Note: `picky` is pinned to `=7.0.0-rc.17` to stay on `picky-asn1-x509@0.14` / `rsa@0.9`
+# and avoid upstream `picky-7.0.0-rc.18+` breaking `Mldsa` / `rsa@=0.10.0-rc.18` conflicts with `russh 0.66`.
+ironrdp = { version = "0.13", features = ["connector", "session", "graphics", "input", "cliprdr", "displaycontrol", "dvc", "svc", "rdpdr", "rdpsnd"] }
+ironrdp-tokio = { version = "0.7", features = ["reqwest-rustls-ring"] }
+ironrdp-tls = { version = "0.3", features = ["rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+picky = "=7.0.0-rc.17"
+arboard = "3"

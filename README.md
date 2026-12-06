@@ -22,23 +22,23 @@
 > - **[`PLAN.md`](PLAN.md)** — 完整工程开发计划与任务看板
 > - **[`AGENTS.md`](AGENTS.md)** — 多智能体（Antigravity / Claude Code / Codex / Cursor 等）防冲突协作规范
 
-## 当前已完成 Crates（14 个 Crate，全工作区测试通过）
+## 当前已完成 Crates（15 个 Crate，全工作区测试通过）
 
 - **底座与协议**：`atelier-protocol`、`atelier-ipc`、`atelier-vault`、`atelier-ai`、`atelier-modman`、`atelier-sync`、`atelier-host-core`、`atelier-db-proto`
-- **核心 Sidecar 引擎**：`mod-knowledge`、`mod-ssh`、`mod-demo`
+- **核心 Sidecar 引擎**：`mod-knowledge`、`mod-ssh`、`mod-rdp`、`mod-demo`
 - **桌面主壳与原型参考**：`atelier-desktop`（正式 GPUI 主壳）、`poc-gpui`、`poc-cpui`
 
 ## 快速运行（Windows & macOS 通用）
 
 ```bash
-# 运行全部 14 个 Crate 的自动化测试
+# 运行全部 15 个 Crate 的自动化测试
 cargo test --workspace
 
 # 静态检查（零警告目标）
 cargo clippy --workspace --all-targets
 
 # 构建并启动正式 GPUI 主壳与 Sidecar
-cargo build --release -p mod-demo -p mod-knowledge -p mod-ssh -p atelier-desktop
+cargo build --release -p mod-demo -p mod-knowledge -p mod-ssh -p mod-rdp -p atelier-desktop
 ./target/release/atelier-desktop      # Windows: .\target\release\atelier-desktop.exe
 ```
 
