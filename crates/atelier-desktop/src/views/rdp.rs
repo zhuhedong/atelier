@@ -967,7 +967,7 @@ fn spawn_live_ironrdp_thread(
                         return;
                     }
                     res = tokio::time::timeout(
-                        Duration::from_secs(15),
+                        Duration::from_secs(25),
                         LiveIronRdpSession::connect_with_options(&asset, &target, password, options),
                     ) => res,
                 };
@@ -1130,7 +1130,7 @@ fn spawn_live_ironrdp_thread(
                             t.mode_label = "连接超时".into();
                             t.shm_path = None;
                             t.status_text = format!(
-                                "连接 {}:{} 超时（15s）",
+                                "连接 {}:{} 超时（25s）",
                                 asset.hostname, asset.port
                             );
                         }

@@ -24,6 +24,7 @@ use ironrdp::input::{
 };
 use ironrdp::pdu::Action;
 use ironrdp::pdu::geometry::Rectangle as _;
+use ironrdp::pdu::nego::NegoRequestData;
 use ironrdp::pdu::rdp::capability_sets::{BitmapCodecs, MajorPlatformType};
 use ironrdp::pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
 use ironrdp::pdu::rdp::headers::{ShareControlPdu, ShareDataPdu};
@@ -99,6 +100,32 @@ pub fn quality_to_performance_flags(preset: RdpQualityPreset) -> PerformanceFlag
     }
 }
 
+/// Build a spec-compliant ASCII `mstshash` X.224 cookie (max 9 ASCII printable non-space chars,
+/// matching `mstsc.exe` and `[MS-RDPBCGR] 2.2.1.1.1`) so strict gateways never drop X.224 with EOF.
+pub fn safe_mstshash_cookie(username: &str) -> Option<NegoRequestData> {
+    let cleaned: String = username
+        .chars()
+        .filter(|c| c.is_ascii_graphic() && !matches!(c, '\r' | '\n' | '\\'))
+        .take(9)
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(NegoRequestData::cookie(cleaned))
+    }
+}
+
+/// Detect whether an IronRDP X.224 negotiation failure is a peer-closed EOF / reset / protocol mismatch
+/// that benefits from automatic retry or pure-TLS fallback.
+pub fn is_retryable_x224_error(err_chain: &str) -> bool {
+    let lower = err_chain.to_ascii_lowercase();
+    lower.contains("not enough bytes")
+        || lower.contains("unexpected eof")
+        || lower.contains("connection reset")
+        || lower.contains("connection aborted")
+        || lower.contains("negotiation failure")
+}
+
 /// Build an `ironrdp::connector::Config` from an `RdpAsset` and ephemeral Vault secret.
 pub fn build_ironrdp_config(
     asset: &RdpAsset,
@@ -146,7 +173,7 @@ pub fn build_ironrdp_config(
             MajorPlatformType::UNIX
         },
         hardware_id: None,
-        request_data: None,
+        request_data: safe_mstshash_cookie(&asset.username),
         autologon: false,
         enable_audio_playback: false,
         performance_flags: quality_to_performance_flags(asset.quality),
@@ -325,58 +352,112 @@ impl LiveIronRdpSession {
     ) -> Result<Self> {
         ensure_rustls_crypto_provider();
         let tcp_addr = format!("{}:{}", target.tcp_host, target.tcp_port);
-        let tcp = TcpStream::connect(&tcp_addr)
-            .await
-            .with_context(|| format!("RDP TCP connect failed: {tcp_addr}"))?;
-        let _ = tcp.set_nodelay(true);
-        let client_addr = tcp.local_addr().context("read local TCP addr")?;
 
-        let config = build_ironrdp_config(
-            asset,
-            password,
-            options.desktop_width,
-            options.desktop_height,
-            100,
-        );
+        // Resilient 3-stage X.224 negotiation:
+        // 1) Standard CredSSP/NLA + TLS
+        // 2) Short retry on transient NAT / FRP / TUN / Windows session-cleanup EOF
+        // 3) Pure-TLS fallback (`enable_credssp = false`) for non-NLA / strict gateways that close TCP on HYBRID_EX
+        let attempts: &[(bool, u64)] = &[(true, 0), (true, 300), (false, 250)];
+        let mut last_x224_err: Option<(String, String)> = None;
+        let mut negotiated = None;
 
-        let (clip_tx, clip_rx) = mpsc::unbounded_channel::<CliprdrCommand>();
-        let clipboard_bridge = ClipboardBridgeHandle::new(options.clipboard_policy.clone(), clip_tx);
-        let clip_backend = AtelierCliprdrBackend::new(
-            options.temp_dir.to_string_lossy().to_string(),
-            clipboard_bridge.clone(),
-        );
+        for (idx, &(enable_credssp, delay_ms)) in attempts.iter().enumerate() {
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            let tcp = TcpStream::connect(&tcp_addr)
+                .await
+                .with_context(|| format!("RDP TCP 连接失败: {tcp_addr}"))?;
+            let _ = tcp.set_nodelay(true);
+            let client_addr = tcp.local_addr().context("read local TCP addr")?;
+            let peer_label = tcp
+                .peer_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_else(|_| tcp_addr.clone());
 
-        // 1. Always attach CLIPRDR (policy can be toggled live at runtime)
-        // 2. Always attach DRDYNVC + MS-RDPEDISP DisplayControl for dynamic window resize
-        let dvc = DrdynvcClient::new()
-            .with_dynamic_channel(DisplayControlClient::new(|_caps| Ok(Vec::new())));
+            let mut config = build_ironrdp_config(
+                asset,
+                password.clone(),
+                options.desktop_width,
+                options.desktop_height,
+                100,
+            );
+            config.enable_credssp = enable_credssp;
 
-        let mut connector = ClientConnector::new(config, client_addr)
-            .with_static_channel(CliprdrClient::new(Box::new(clip_backend)))
-            .with_static_channel(dvc);
+            let (clip_tx, clip_rx) = mpsc::unbounded_channel::<CliprdrCommand>();
+            let clipboard_bridge =
+                ClipboardBridgeHandle::new(options.clipboard_policy.clone(), clip_tx);
+            let clip_backend = AtelierCliprdrBackend::new(
+                options.temp_dir.to_string_lossy().to_string(),
+                clipboard_bridge.clone(),
+            );
 
-        // 3. Attach RDPDR (+ required RDPSND per MS-RDPEFS Appendix A<1>) ONLY when user explicitly authorized a folder
-        let rdpdr_active_share = if let Some((dev_id, share_name)) =
-            active_drive_announcement(&options.folder_policy)
-        {
-            let rdpdr = Rdpdr::new(
-                Box::new(AtelierRdpdrBackend::new(options.folder_policy.clone())),
-                "ATELIER".to_string(),
-            )
-            .with_drives(Some(vec![(dev_id, share_name.clone())]));
-            connector = connector
-                .with_static_channel(rdpdr)
-                .with_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
-            Some(share_name)
-        } else {
-            None
+            // 1. Always attach CLIPRDR (policy can be toggled live at runtime)
+            // 2. Always attach DRDYNVC + MS-RDPEDISP DisplayControl for dynamic window resize
+            let dvc = DrdynvcClient::new()
+                .with_dynamic_channel(DisplayControlClient::new(|_caps| Ok(Vec::new())));
+
+            let mut connector = ClientConnector::new(config, client_addr)
+                .with_static_channel(CliprdrClient::new(Box::new(clip_backend)))
+                .with_static_channel(dvc);
+
+            // 3. Attach RDPDR (+ required RDPSND per MS-RDPEFS Appendix A<1>) ONLY when user explicitly authorized a folder
+            let rdpdr_active_share = if let Some((dev_id, share_name)) =
+                active_drive_announcement(&options.folder_policy)
+            {
+                let rdpdr = Rdpdr::new(
+                    Box::new(AtelierRdpdrBackend::new(options.folder_policy.clone())),
+                    "ATELIER".to_string(),
+                )
+                .with_drives(Some(vec![(dev_id, share_name.clone())]));
+                connector = connector
+                    .with_static_channel(rdpdr)
+                    .with_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
+                Some(share_name)
+            } else {
+                None
+            };
+
+            let mut framed = TokioFramed::new(tcp);
+            match ironrdp_tokio::connect_begin(&mut framed, &mut connector).await {
+                Ok(should_upgrade) => {
+                    negotiated = Some((
+                        framed,
+                        connector,
+                        should_upgrade,
+                        clipboard_bridge,
+                        clip_rx,
+                        rdpdr_active_share,
+                    ));
+                    break;
+                }
+                Err(err) => {
+                    let err_msg = format!("{err:#}");
+                    let retryable = is_retryable_x224_error(&err_msg);
+                    last_x224_err = Some((peer_label, err_msg));
+                    if !retryable || idx + 1 == attempts.len() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let Some((
+            framed,
+            mut connector,
+            should_upgrade,
+            clipboard_bridge,
+            clip_rx,
+            rdpdr_active_share,
+        )) = negotiated
+        else {
+            let (peer_label, raw_err) = last_x224_err.unwrap_or_else(|| {
+                (tcp_addr.clone(), "unknown X.224 negotiation error".into())
+            });
+            bail!(
+                "X.224 握手被对端直接关闭（已连上 {tcp_addr} → {peer_label}，已自动重试并尝试纯 TLS 降级）。常见原因：1) 本机代理/TUN（如 FlClash）拦截或节点异常，建议将目标域名加入直连规则；2) 端口转发/FRP 后端未在线或端口非 RDP 服务；3) 远端 Windows 正在清理旧会话或限制并发。原始错误：{raw_err}"
+            );
         };
-
-        let mut framed = TokioFramed::new(tcp);
-
-        let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
-            .await
-            .context("IronRDP X.224 negotiate failed")?;
 
         let initial_stream = framed.into_inner_no_leftover();
         let (tls_stream, server_cert) =

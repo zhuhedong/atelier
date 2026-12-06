@@ -37,8 +37,8 @@ pub use ironrdp_session::{
     IoShareDataDisposition, LiveIronRdpSession, RdpDialTarget, RdpSessionOptions,
     build_ironrdp_config, cert_der_fingerprint_sha256, classify_active_io_share_data,
     classify_finalization_share_data, encode_key_actions_fastpath, ensure_rustls_crypto_provider,
-    key_actions_to_ironrdp_ops, preview_fastpath_event_count, quality_to_performance_flags,
-    verify_tofu_fingerprint,
+    is_retryable_x224_error, key_actions_to_ironrdp_ops, preview_fastpath_event_count,
+    quality_to_performance_flags, safe_mstshash_cookie, verify_tofu_fingerprint,
 };
 pub use keymap::{
     HostKeyModifiers, KeyAction, RdpInputEvent, RdpKeymapConfig, RdpMouseButton,
@@ -645,5 +645,14 @@ mod tests {
         ))]);
         let released = db.release_all();
         assert_eq!(released.len(), 1);
+
+        // Verify MS-RDPBCGR mstshash cookie sanitization & retryable X.224 EOF classifier
+        assert!(matches!(
+            safe_mstshash_cookie("Administrator"),
+            Some(ironrdp::pdu::nego::NegoRequestData::Cookie(c)) if c.0 == "Administr"
+        ));
+        assert!(safe_mstshash_cookie("中文账号").is_none());
+        assert!(is_retryable_x224_error("[read frame by hint] custom error: not enough bytes"));
+        assert!(!is_retryable_x224_error("invalid password"));
     }
 }
