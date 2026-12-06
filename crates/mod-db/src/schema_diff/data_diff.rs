@@ -561,26 +561,25 @@ pub async fn diff_table_data(
         diff.table = dst_table.to_string();
         return Ok(diff);
     }
-    let mergeable = key_idx.len() == 1
-        && schema
+    let target_schema = hub.describe_table(dst, dst_table).await?;
+    let key_type = |schema: &atelier_db_proto::TableSchema, dialect| {
+        schema
             .columns
             .iter()
             .find(|c| c.name.eq_ignore_ascii_case(&keys[0]))
-            .map(|c| parse_type(sd, &c.data_type))
-            .is_some_and(|t| {
-                t.is_integer()
-                    || t == LogicalType::Uuid
-                    || matches!(
-                        t,
-                        LogicalType::Decimal {
-                            scale: Some(0) | None,
-                            ..
-                        }
-                    )
-            });
-    if !mergeable {
+            .map(|c| parse_type(dialect, &c.data_type))
+    };
+    let src_key = key_type(&schema, sd);
+    let dst_key = key_type(&target_schema, dd);
+    // Integer widths can differ: both sides use exact numeric order. Decimal
+    // keys (including varying scale) are checked again on the wire below.
+    let numeric = |t: &LogicalType| t.is_integer() || matches!(t, LogicalType::Decimal { .. });
+    let numeric_keys =
+        src_key.as_ref().is_some_and(numeric) && dst_key.as_ref().is_some_and(numeric);
+    let uuid_keys = src_key == Some(LogicalType::Uuid) && dst_key == Some(LogicalType::Uuid);
+    if key_idx.len() != 1 || !(numeric_keys || uuid_keys) {
         return Err(DbError::Invalid(format!(
-            "`{src_table}` exceeds {} rows; large data diff needs a single numeric or UUID key",
+            "`{src_table}` exceeds {} rows; large data diff needs compatible numeric or UUID keys on both tables",
             o.max_in_memory_rows
         )));
     }
@@ -609,11 +608,30 @@ pub async fn diff_table_data(
     };
     let check = |prev: &mut Option<DbValue>, cur: &Option<Vec<DbValue>>, side: &str| {
         if let Some(r) = cur {
-            if prev
-                .as_ref()
-                .is_some_and(|p| key_ord(p, &r[k]) == Ordering::Equal)
-            {
-                return Err(collision(side, std::slice::from_ref(&r[k])));
+            let key = r
+                .get(k)
+                .ok_or_else(|| DbError::Invalid(format!("missing {side} merge key")))?;
+            let valid = if numeric_keys {
+                matches!(key, DbValue::Int64(_) | DbValue::UInt64(_))
+                    || matches!(key, DbValue::Decimal(s) if parse_dec(s).is_some())
+            } else {
+                matches!(key, DbValue::Text(_) | DbValue::Uuid(_))
+            };
+            if !valid {
+                return Err(DbError::Invalid(format!(
+                    "{side} key value is incompatible with ordered merge"
+                )));
+            }
+            if let Some(p) = prev {
+                match key_ord(p, key) {
+                    Ordering::Equal => return Err(collision(side, std::slice::from_ref(key))),
+                    Ordering::Greater => {
+                        return Err(DbError::Invalid(format!(
+                            "{side} keys are not in merge order"
+                        )));
+                    }
+                    Ordering::Less => {}
+                }
             }
             *prev = Some(r[k].clone());
         }
@@ -956,14 +974,19 @@ mod tests {
                             DbDriverRequest::DescribeTable { table, .. } => {
                                 DbDriverResponse::TableDetail(TableSchema {
                                     database: "main".into(),
-                                    name: table,
+                                    name: table.clone(),
                                     engine: None,
                                     row_estimate: None,
                                     comment: None,
                                     columns: vec![
                                         ColumnDef {
                                             name: "id".into(),
-                                            data_type: "INTEGER".into(),
+                                            data_type: if table == "text_keys" {
+                                                "TEXT"
+                                            } else {
+                                                "INTEGER"
+                                            }
+                                            .into(),
                                             nullable: false,
                                             primary_key: true,
                                             default_expr: None,
@@ -1004,7 +1027,11 @@ mod tests {
                                     .take(limit)
                                     .map(|&i| {
                                         vec![
-                                            V::Int64(i),
+                                            if sql.contains("text_keys") {
+                                                V::Text(i.to_string())
+                                            } else {
+                                                V::Int64(i)
+                                            },
                                             V::Text(if id != "drv-sqlite" && i == 3 {
                                                 "x".into()
                                             } else {
@@ -1064,6 +1091,19 @@ mod tests {
             assert_eq!(diff.changed.len(), 1);
             assert_eq!(diff.identical, 3);
         }
+        let mut options = DataDiffOptions {
+            page_size: 2,
+            ..Default::default()
+        };
+        let hash = diff_table_data(&hub, &src, "t", &dst, "text_keys", &options)
+            .await
+            .unwrap();
+        assert_eq!(hash.identical, 3);
+        options.max_in_memory_rows = 2;
+        let err = diff_table_data(&hub, &src, "t", &dst, "text_keys", &options)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("both tables"));
         let seen = seen.lock().unwrap();
         assert!(seen.iter().all(|(_, l, _, ro)| *ro && *l == 2));
         assert!(

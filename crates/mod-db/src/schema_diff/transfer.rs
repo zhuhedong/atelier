@@ -181,74 +181,92 @@ fn norm_host(h: &str) -> String {
     }
 }
 
-/// Best-effort physical database behind a connection, as `(database key, default namespace)`;
-/// `None` when it cannot be told from the parameters.
-fn database_identity(c: &ConnectionConfig) -> Option<(String, String)> {
-    let lower = |s: &str| s.to_lowercase();
+/// Local file IDs also catch hard links. On platforms without a stable file ID
+/// in std, a canonical path can establish equality, but cannot prove inequality.
+fn sqlite_identity(path: &str) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path).ok()?;
+        Some(format!("file:{}:{}", m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(std::fs::canonicalize(path).ok()?.to_str()?.to_owned())
+    }
+}
+
+/// Returns the endpoint, database and default schema (if known).
+fn database_identity(c: &ConnectionConfig) -> Option<(String, String, Option<String>)> {
+    let db = |key, default| param(c, key).unwrap_or(default).to_owned();
+    let endpoint = |default_port| {
+        let port = param(c, "port").map_or(Some(default_port), |s| s.parse::<u16>().ok())?;
+        Some(format!(
+            "{}:{port}",
+            norm_host(param(c, "host").unwrap_or("127.0.0.1"))
+        ))
+    };
     match c.driver_id.as_str() {
         "drv-sqlite" => {
             let path = param(c, "path")?;
-            let key = if path == ":memory:" {
-                format!("sqlite-memory:{}", c.id)
+            let id = if path == ":memory:" {
+                format!("memory:{}", c.id)
             } else {
-                let canon = std::fs::canonicalize(path)
-                    .map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned());
-                format!("sqlite:{canon}")
+                sqlite_identity(path)?
             };
-            Some((key, "main".into()))
+            Some((id, String::new(), Some("main".into())))
         }
-        "drv-postgres" => Some((
-            format!(
-                "pg:{}:{}/{}",
-                norm_host(param(c, "host")?),
-                param(c, "port").unwrap_or("5432"),
-                param(c, "dbname").unwrap_or("postgres")
-            ),
-            "public".into(),
-        )),
+        // search_path is session-dependent for unqualified PostgreSQL names.
+        "drv-postgres" => Some((endpoint(5432)?, db("dbname", "postgres"), None)),
         "drv-mysql" => Some((
-            format!(
-                "mysql:{}:{}",
-                norm_host(param(c, "host")?),
-                param(c, "port").unwrap_or("3306")
-            ),
-            lower(param(c, "database").unwrap_or("")),
+            endpoint(3306)?,
+            String::new(),
+            param(c, "database").map(str::to_lowercase),
         )),
         "drv-clickhouse" => Some((
-            format!(
-                "clickhouse:{}",
-                lower(param(c, "url").unwrap_or("http://localhost:8123")).trim_end_matches('/')
-            ),
-            lower(param(c, "database").unwrap_or("default")),
+            db("url", "http://127.0.0.1:8123")
+                .trim_end_matches('/')
+                .to_lowercase(),
+            String::new(),
+            Some(db("database", "default").to_lowercase()),
         )),
         _ => None,
     }
 }
 
-/// `(same database, same table)` for two connections and table names (`name` or `ns.name`).
+/// Different hostnames, ports and tunnels may reach the same server. Return
+/// unknown unless the configuration proves the relationship.
 fn physical_overlap(
     src: &ConnectionConfig,
     src_table: &str,
     dst: &ConnectionConfig,
     dst_table: &str,
-) -> (bool, bool) {
-    let (s, d) = (database_identity(src), database_identity(dst));
-    let same_db = src.driver_id == dst.driver_id
-        && (src.id == dst.id || matches!((&s, &d), (Some(a), Some(b)) if a.0 == b.0));
-    if !same_db {
-        return (false, false);
+) -> Option<(bool, bool)> {
+    if src.driver_id != dst.driver_id {
+        return Some((false, false));
     }
-    let qualify = |id: &Option<(String, String)>, t: &str| {
-        let (ns, name) = t
-            .split_once('.')
-            .map_or((None, t), |(n, rest)| (Some(n), rest));
-        let ns = ns.map_or_else(
-            || id.as_ref().map(|i| i.1.clone()).unwrap_or_default(),
-            str::to_lowercase,
-        );
-        (ns, name.to_lowercase())
+    let (se, sd, sn) = database_identity(src)?;
+    let (de, dd, dn) = database_identity(dst)?;
+    if se != de {
+        if src.driver_id == "drv-sqlite"
+            && (cfg!(unix) || se.starts_with("memory:") || de.starts_with("memory:"))
+        {
+            return Some((false, false));
+        }
+        return None;
+    }
+    if sd != dd {
+        return Some((false, false));
+    }
+    let qualify = |t: &str, default: Option<String>| {
+        t.split_once('.').map_or_else(
+            || (default, t.to_lowercase()),
+            |(ns, name)| (Some(ns.to_lowercase()), name.to_lowercase()),
+        )
     };
-    (true, qualify(&s, src_table) == qualify(&d, dst_table))
+    let (sn, st) = qualify(src_table, sn);
+    let (dn, dt) = qualify(dst_table, dn);
+    Some((true, st == dt && (sn.is_none() || dn.is_none() || sn == dn)))
 }
 
 /// Runs the transfer. Policy checks (read-only / prod confirmation) are done by
@@ -269,16 +287,16 @@ pub async fn run_transfer(
             &job.source_table,
             &job.target,
             &job.target_table,
-        );
+        ).ok_or_else(|| DbError::Invalid("cannot establish physical database identity for TruncateFirst; use Append or point to a distinct database".into()))?;
         if same_table && job.source_sql.is_none() {
             return Err(DbError::Invalid(format!(
-                "source and target are the same table `{}`; TruncateFirst would delete rows not yet read",
+                "source and target are the same table `{}`; TruncateFirst would delete rows not yet read; use Append or point to a distinct database",
                 job.target_table
             )));
         }
         if same_db && job.source_sql.is_some() {
             return Err(DbError::Invalid(
-                "TruncateFirst with a custom source query on the target's database is refused: the query may read the target table".into(),
+                "TruncateFirst with a custom source query on the target's database is refused: the query may read the target table; use Append or point to a distinct database".into(),
             ));
         }
     }
@@ -650,11 +668,11 @@ pub(crate) mod tests {
             assert!(matches!(err, DbError::Invalid(_)), "{err:?}");
         }
         assert!(writes.lock().unwrap().is_empty());
+        assert_eq!(physical_overlap(&a, "items", &other, "items"), None);
         assert_eq!(
-            physical_overlap(&a, "items", &other, "items"),
-            (false, false)
+            physical_overlap(&a, "items", &a, "copy"),
+            Some((true, false))
         );
-        assert_eq!(physical_overlap(&a, "items", &a, "copy"), (true, false));
 
         let pg = |id: &str, host: &str, db: &str| {
             let mut c = config(id, "drv-postgres", "dev");
@@ -669,12 +687,28 @@ pub(crate) mod tests {
                 &pg("p2", "127.0.0.1", "shop"),
                 "public.t"
             ),
-            (true, true)
+            Some((true, true))
         );
         assert_eq!(
             physical_overlap(&pg("p1", "db1", "shop"), "t", &pg("p2", "db1", "crm"), "t"),
-            (false, false)
+            Some((false, false))
         );
+        let mut defaults = config("original", "drv-postgres", "dev");
+        defaults.params.clear();
+        let explicit = pg("alias", "127.0.0.1", "postgres");
+        assert_eq!(
+            physical_overlap(&defaults, "items", &explicit, "items"),
+            Some((true, true))
+        );
+        let unknown = pg("alias", "unresolved-host", "postgres");
+        for job in [
+            run(&defaults, "items", &explicit, "items", None),
+            run(&defaults, "items", &unknown, "items", None),
+            run(&a, "items", &other, "items", None),
+        ] {
+            let err = run_transfer(&hub, &job, &cancel, |_| {}).await.unwrap_err();
+            assert!(err.to_string().contains("Append"));
+        }
         let pg_job = run(
             &pg("p1", "localhost", "shop"),
             "t",
@@ -687,7 +721,7 @@ pub(crate) mod tests {
         append.mode = TransferMode::Append;
         assert_eq!(
             physical_overlap(&append.source, "items", &append.target, "items"),
-            (true, true)
+            Some((true, true))
         );
         std::fs::remove_dir_all(dir).ok();
     }
