@@ -19,9 +19,9 @@ pub struct Prepared {
     pub display: String,
 }
 
-pub fn prepare(line: &str, read_only: bool) -> drv_common::DriverResult<Prepared> {
+pub fn prepare(line: &str, read_only: bool, prod: bool) -> drv_common::DriverResult<Prepared> {
     let args = command::tokenize(line)?;
-    command::check_policy(&args, read_only)?;
+    command::check_policy(&args, read_only, prod)?;
     if upper(&args, 0) == BIGKEYS {
         command::parse_bigkeys(&args)?;
     }
@@ -53,6 +53,7 @@ pub async fn run(
         ("SLOWLOG", "GET") => value::slowlog_table(&value::parse_slowlog(&reply)?),
         ("CLIENT", "LIST") => value::client_list_table(&text_or_err(&reply, "CLIENT LIST")?),
         ("INFO", _) => value::info_table(&text_or_err(&reply, "INFO")?),
+        ("CONFIG", "GET") => value::config_get_table(&reply)?,
         _ => value::reply_table(&reply)?,
     };
     Ok((table, 0, None))
@@ -143,18 +144,21 @@ mod tests {
     #[test]
     fn prepare_checks_policy_before_connecting() {
         assert_eq!(
-            prepare("KEYS *", false).err().unwrap().code,
+            prepare("KEYS *", false, false).err().unwrap().code,
             codes::BLOCKED_BY_POLICY
         );
         assert_eq!(
-            prepare("SET a b", true).err().unwrap().code,
+            prepare("SET a b", true, false).err().unwrap().code,
             codes::READ_ONLY_VIOLATION
         );
         assert_eq!(
-            prepare("ATELIER.BIGKEYS * 0", true).err().unwrap().code,
+            prepare("ATELIER.BIGKEYS * 0", true, false)
+                .err()
+                .unwrap()
+                .code,
             codes::INVALID_REQUEST
         );
-        let p = prepare("GET \"a b\"", true).unwrap();
+        let p = prepare("GET \"a b\"", true, false).unwrap();
         assert_eq!(p.display, "GET \"a b\"");
     }
 }

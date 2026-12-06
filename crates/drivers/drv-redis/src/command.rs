@@ -218,10 +218,181 @@ const READ_ONLY_SUB: &[(&str, &str)] = &[
     ("CONFIG", "GET"),
 ];
 
-/// Applies the hard block list, then (when `read_only`) the allow list.
-pub fn check_policy(args: &[Vec<u8>], read_only: bool) -> DriverResult<()> {
+/// Script and function entry points: the driver cannot review the commands they run, so they
+/// are refused on read-only requests and on prod connections.
+const SCRIPTING: &[&str] = &[
+    "EVAL",
+    "EVALSHA",
+    "EVAL_RO",
+    "EVALSHA_RO",
+    "FCALL",
+    "FCALL_RO",
+    "SCRIPT",
+    "FUNCTION",
+];
+
+/// Single-word commands allowed on a prod connection (on top of [`READ_ONLY`]); anything not
+/// listed here or in [`PROD_SUB`] is refused there. Server administration (`CONFIG SET`, `ACL`,
+/// `MODULE`, `SAVE`, …), key migration (`MIGRATE`, `RESTORE`, `MOVE`, `SWAPDB`) and `PUBLISH`
+/// are deliberately absent.
+const PROD: &[&str] = &[
+    // strings
+    "SET",
+    "SETNX",
+    "SETEX",
+    "PSETEX",
+    "SETRANGE",
+    "GETSET",
+    "GETDEL",
+    "GETEX",
+    "APPEND",
+    "INCR",
+    "INCRBY",
+    "INCRBYFLOAT",
+    "DECR",
+    "DECRBY",
+    "MSET",
+    "MSETNX",
+    "SUBSTR",
+    "LCS",
+    // keys
+    "DEL",
+    "UNLINK",
+    "EXPIRE",
+    "PEXPIRE",
+    "EXPIREAT",
+    "PEXPIREAT",
+    "EXPIRETIME",
+    "PEXPIRETIME",
+    "PERSIST",
+    "RENAME",
+    "RENAMENX",
+    "TOUCH",
+    "RANDOMKEY",
+    "SORT_RO",
+    // hashes
+    "HSET",
+    "HSETNX",
+    "HMSET",
+    "HDEL",
+    "HINCRBY",
+    "HINCRBYFLOAT",
+    "HEXISTS",
+    "HKEYS",
+    "HVALS",
+    "HSTRLEN",
+    "HRANDFIELD",
+    // lists
+    "LPUSH",
+    "RPUSH",
+    "LPUSHX",
+    "RPUSHX",
+    "LPOP",
+    "RPOP",
+    "LSET",
+    "LREM",
+    "LTRIM",
+    "LINSERT",
+    "LPOS",
+    "LMOVE",
+    "LMPOP",
+    "RPOPLPUSH",
+    // sets
+    "SADD",
+    "SREM",
+    "SPOP",
+    "SMOVE",
+    "SRANDMEMBER",
+    "SMISMEMBER",
+    "SINTER",
+    "SINTERCARD",
+    "SUNION",
+    "SDIFF",
+    // sorted sets
+    "ZADD",
+    "ZREM",
+    "ZINCRBY",
+    "ZRANK",
+    "ZREVRANK",
+    "ZCOUNT",
+    "ZLEXCOUNT",
+    "ZRANGEBYSCORE",
+    "ZRANGEBYLEX",
+    "ZREVRANGE",
+    "ZREVRANGEBYSCORE",
+    "ZREVRANGEBYLEX",
+    "ZREMRANGEBYRANK",
+    "ZREMRANGEBYSCORE",
+    "ZREMRANGEBYLEX",
+    "ZPOPMIN",
+    "ZPOPMAX",
+    "ZMPOP",
+    "ZMSCORE",
+    "ZRANDMEMBER",
+    // streams (blocking XREAD / XREADGROUP are hard-blocked above)
+    "XADD",
+    "XDEL",
+    "XTRIM",
+    "XREVRANGE",
+    "XREAD",
+    "XREADGROUP",
+    "XACK",
+    "XPENDING",
+    "XCLAIM",
+    "XAUTOCLAIM",
+    // hyperloglog, geo, bitmaps
+    "PFADD",
+    "PFCOUNT",
+    "GEOADD",
+    "GEOPOS",
+    "GEODIST",
+    "GEOHASH",
+    "GEOSEARCH",
+    "BITCOUNT",
+    "BITPOS",
+    "GETBIT",
+    "SETBIT",
+    // server (read-only)
+    "TIME",
+    "LASTSAVE",
+    "ECHO",
+];
+
+/// `<COMMAND> <SUBCOMMAND>` pairs allowed on a prod connection (on top of [`READ_ONLY_SUB`]).
+const PROD_SUB: &[(&str, &str)] = &[
+    ("SLOWLOG", "RESET"),
+    ("CLIENT", "INFO"),
+    ("CLIENT", "ID"),
+    ("CLIENT", "GETNAME"),
+    ("OBJECT", "FREQ"),
+    ("OBJECT", "IDLETIME"),
+    ("OBJECT", "REFCOUNT"),
+    ("MEMORY", "STATS"),
+    ("XINFO", "STREAM"),
+    ("XINFO", "GROUPS"),
+    ("XINFO", "CONSUMERS"),
+    ("XGROUP", "CREATE"),
+    ("XGROUP", "CREATECONSUMER"),
+    ("XGROUP", "DELCONSUMER"),
+    ("XGROUP", "DESTROY"),
+    ("XGROUP", "SETID"),
+];
+
+/// `true` for the prod environment names `mod-db` recognises (`prod`, `production`, `prd`).
+pub fn is_prod_env(env: &str) -> bool {
+    matches!(
+        env.trim().to_ascii_lowercase().as_str(),
+        "prod" | "production" | "prd"
+    )
+}
+
+/// Applies, in order: the hard block list; the scripting ban (read-only requests and prod
+/// connections); the read-only allow list (when `read_only`); the prod allow list (when `prod`,
+/// unknown commands are refused).
+pub fn check_policy(args: &[Vec<u8>], read_only: bool, prod: bool) -> DriverResult<()> {
     let name = upper(args, 0);
     let sub = upper(args, 1);
+    let blocked = |m: String| Err(DriverError::new(codes::BLOCKED_BY_POLICY, m));
     if BLOCKED.contains(&name.as_str())
         || BLOCKED_SUB.contains(&(name.as_str(), sub.as_str()))
         || ((name == "XREAD" || name == "XREADGROUP")
@@ -232,18 +403,39 @@ pub fn check_policy(args: &[Vec<u8>], read_only: bool) -> DriverResult<()> {
         } else {
             name
         };
-        return Err(DriverError::new(
-            codes::BLOCKED_BY_POLICY,
-            format!("`{shown}` is blocked by the driver policy"),
+        return blocked(format!("`{shown}` is blocked by the driver policy"));
+    }
+    if (read_only || prod) && SCRIPTING.contains(&name.as_str()) {
+        return blocked(format!(
+            "`{name}` is blocked on read-only requests and prod connections: scripts and \
+             functions cannot be reviewed by the driver"
         ));
     }
-    if read_only
-        && !READ_ONLY.contains(&name.as_str())
-        && !READ_ONLY_SUB.contains(&(name.as_str(), sub.as_str()))
-    {
+    let read_allowed = READ_ONLY.contains(&name.as_str())
+        || READ_ONLY_SUB.contains(&(name.as_str(), sub.as_str()));
+    if read_only && !read_allowed {
         return Err(DriverError::new(
             codes::READ_ONLY_VIOLATION,
             format!("`{name}` is not allowed on a read-only request"),
+        ));
+    }
+    if prod
+        && !read_allowed
+        && !PROD.contains(&name.as_str())
+        && !PROD_SUB.contains(&(name.as_str(), sub.as_str()))
+    {
+        let shown = if args.len() > 1
+            && PROD_SUB
+                .iter()
+                .chain(READ_ONLY_SUB)
+                .any(|(c, _)| *c == name)
+        {
+            format!("{name} {sub}")
+        } else {
+            name
+        };
+        return blocked(format!(
+            "`{shown}` is not on the driver's allow list for prod connections"
         ));
     }
     Ok(())
@@ -468,17 +660,17 @@ mod tests {
         ] {
             let args = tokenize(line).unwrap();
             assert_eq!(
-                code(check_policy(&args, false)),
+                code(check_policy(&args, false, false)),
                 codes::BLOCKED_BY_POLICY,
                 "{line}"
             );
             assert_eq!(
-                code(check_policy(&args, true)),
+                code(check_policy(&args, true, false)),
                 codes::BLOCKED_BY_POLICY,
                 "{line}"
             );
         }
-        let err = check_policy(&tokenize("script flush").unwrap(), false).unwrap_err();
+        let err = check_policy(&tokenize("script flush").unwrap(), false, false).unwrap_err();
         assert!(err.message.contains("SCRIPT FLUSH"));
         // Non-blocking forms stay allowed.
         for line in [
@@ -487,7 +679,7 @@ mod tests {
             "CLUSTER INFO",
         ] {
             assert_eq!(
-                code(check_policy(&tokenize(line).unwrap(), false)),
+                code(check_policy(&tokenize(line).unwrap(), false, false)),
                 "ok",
                 "{line}"
             );
@@ -537,7 +729,7 @@ mod tests {
             "atelier.bigkeys",
         ] {
             assert_eq!(
-                code(check_policy(&tokenize(line).unwrap(), true)),
+                code(check_policy(&tokenize(line).unwrap(), true, false)),
                 "ok",
                 "{line}"
             );
@@ -552,16 +744,105 @@ mod tests {
             "CONFIG SET maxmemory 1",
             "MEMORY PURGE",
             "OBJECT FREQ k",
-            "EVAL \"return 1\" 0",
             "SORT l STORE x",
         ] {
             let args = tokenize(line).unwrap();
             assert_eq!(
-                code(check_policy(&args, true)),
+                code(check_policy(&args, true, false)),
                 codes::READ_ONLY_VIOLATION,
                 "{line}"
             );
-            assert_eq!(code(check_policy(&args, false)), "ok", "{line}");
+            assert_eq!(code(check_policy(&args, false, false)), "ok", "{line}");
+        }
+    }
+
+    #[test]
+    fn scripts_and_functions_are_blocked_on_read_only_and_prod() {
+        for line in [
+            "EVAL \"return redis.call('FLUSHALL')\" 0",
+            "evalsha abc 0",
+            "EVAL_RO \"return 1\" 0",
+            "EVALSHA_RO abc 0",
+            "FCALL f 0",
+            "FCALL_RO f 0",
+            "SCRIPT LOAD \"return 1\"",
+            "SCRIPT EXISTS abc",
+            "FUNCTION LOAD x",
+            "FUNCTION LIST",
+        ] {
+            let args = tokenize(line).unwrap();
+            for (ro, prod) in [(true, false), (false, true), (true, true)] {
+                assert_eq!(
+                    code(check_policy(&args, ro, prod)),
+                    codes::BLOCKED_BY_POLICY,
+                    "{line} ro={ro} prod={prod}"
+                );
+            }
+            assert_eq!(code(check_policy(&args, false, false)), "ok", "{line}");
+        }
+    }
+
+    #[test]
+    fn prod_allows_only_listed_commands() {
+        for line in [
+            "GET k",
+            "SET k v EX 10",
+            "DEL a b",
+            "HSET h f v",
+            "ZADD z 1 m",
+            "XADD s * f v",
+            "CONFIG GET maxmemory",
+            "SLOWLOG RESET",
+            "XINFO STREAM s",
+            "ATELIER.BIGKEYS",
+            "set k v",
+        ] {
+            assert_eq!(
+                code(check_policy(&tokenize(line).unwrap(), false, true)),
+                "ok",
+                "{line}"
+            );
+        }
+        for line in [
+            "CONFIG SET dir /tmp",
+            "CONFIG REWRITE",
+            "CONFIG RESETSTAT",
+            "ACL SETUSER bob on",
+            "MODULE LOAD /tmp/x.so",
+            "MIGRATE h 6379 k 0 5000",
+            "RESTORE k 0 payload",
+            "SWAPDB 0 1",
+            "MOVE k 1",
+            "SAVE",
+            "BGSAVE",
+            "CLIENT KILL ID 1",
+            "CLIENT NO-EVICT on",
+            "PUBLISH ch m",
+            "SORT l STORE x",
+            "OBJECT HELP",
+            "XGROUP HELP",
+            "CLUSTER INFO",
+            "NOSUCHCOMMAND a b",
+            "LATENCY RESET",
+        ] {
+            let e = check_policy(&tokenize(line).unwrap(), false, true).unwrap_err();
+            assert_eq!(e.code, codes::BLOCKED_BY_POLICY, "{line}");
+            assert!(e.message.contains("prod"), "{}", e.message);
+        }
+        // A read-only request on prod still reports the read-only violation for writes.
+        assert_eq!(
+            code(check_policy(&tokenize("SET k v").unwrap(), true, true)),
+            codes::READ_ONLY_VIOLATION
+        );
+    }
+
+    #[test]
+    fn prod_env_names() {
+        for env in ["prod", "PROD", " production ", "prd"] {
+            assert!(is_prod_env(env), "{env}");
+        }
+        for env in ["dev", "staging", "test", "", "preprod"] {
+            assert!(!is_prod_env(env), "{env}");
         }
     }
 

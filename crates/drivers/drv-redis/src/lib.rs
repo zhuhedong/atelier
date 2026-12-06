@@ -7,6 +7,16 @@
 //! - Ops: `TestConnection`, `ListSchemas`, `ExecuteQuery` (one redis-cli style command line,
 //!   plus the `ATELIER.BIGKEYS` pseudo command), `InspectSessions`, `KillSession`, `ScanKeys`,
 //!   `GetKeyDetail`. Everything else answers `unsupported`.
+//! - Scripts and functions (`EVAL*`, `FCALL*`, `SCRIPT`, `FUNCTION`) are refused on read-only
+//!   requests and on prod connections (`env` = `prod` / `production` / `prd`), because the
+//!   driver cannot review the commands they run. On prod only the commands listed in
+//!   [`command`] are accepted; unknown commands are refused (`blocked_by_policy`).
+//! - `CONFIG GET` values of `requirepass`, `masterauth` and names containing `pass` / `secret` /
+//!   `key` are returned as `***`.
+//!
+//! These checks only cover what the driver sends. **For production, also restrict the driver's
+//! account with a Redis ACL** (e.g. `ACL SETUSER atelier on >… ~* &* +@all -@admin -@dangerous
+//! -@scripting`, or `+@read` for read-only use) so that the server enforces the same limits.
 
 pub mod command;
 pub mod connect;
@@ -118,7 +128,11 @@ impl RedisDriver {
                 offset,
                 read_only,
             } => {
-                let prepared = query::prepare(&sql, read_only || config.read_only)?;
+                let prepared = query::prepare(
+                    &sql,
+                    read_only || config.read_only,
+                    command::is_prod_env(&config.env),
+                )?;
                 let p = &prepared;
                 let (table, affected, note) = self
                     .with_conn(&config, secrets, |mut c| async move {

@@ -28,6 +28,16 @@ fn reply(args: &[String]) -> String {
         ["INFO", "SERVER"] => bulk("# Server\r\nredis_version:7.2.4\r\n"),
         ["INFO", "KEYSPACE"] => bulk("# Keyspace\r\ndb0:keys=3,expires=0,avg_ttl=0\r\n"),
         ["CONFIG", "GET", "DATABASES"] => format!("*2\r\n{}{}", bulk("databases"), bulk("4")),
+        ["CONFIG", "GET", "*"] => format!(
+            "*6\r\n{}{}{}{}{}{}",
+            bulk("requirepass"),
+            bulk(PASSWORD),
+            bulk("masterauth"),
+            bulk("primary-pw"),
+            bulk("maxmemory"),
+            bulk("0")
+        ),
+        ["EVAL", ..] | ["FCALL", ..] | ["NOSUCHCMD", ..] => "+RAN\r\n".into(),
         ["SCAN", "0", "MATCH", "USER:*", "COUNT", "10"] => {
             format!(
                 "*2\r\n{}*2\r\n{}{}",
@@ -193,6 +203,47 @@ async fn driver_against_scripted_resp2_server() {
                 assert_eq!(p.rows[0][0], DbValue::Int64(3));
             }
             other => panic!("{other:?}"),
+        }
+        match c.call(&exec("CONFIG GET *", 0, 0)).await.unwrap() {
+            DbDriverResponse::QueryResult(p) => {
+                let text = format!("{:?}", p.rows);
+                assert!(
+                    !text.contains(PASSWORD) && !text.contains("primary-pw"),
+                    "{text}"
+                );
+                assert_eq!(
+                    p.rows,
+                    vec![
+                        vec![
+                            DbValue::Text("requirepass".into()),
+                            DbValue::Text("***".into())
+                        ],
+                        vec![
+                            DbValue::Text("masterauth".into()),
+                            DbValue::Text("***".into())
+                        ],
+                        vec![DbValue::Text("maxmemory".into()), DbValue::Text("0".into())],
+                    ]
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut prod = cfg.clone();
+        prod.env = "prod".into();
+        for line in ["EVAL \"return 1\" 0", "FCALL f 0", "NOSUCHCMD x"] {
+            let req = DbDriverRequest::ExecuteQuery {
+                config: prod.clone(),
+                sql: line.into(),
+                limit: 0,
+                offset: 0,
+                read_only: false,
+            };
+            match c.call(&req).await.unwrap() {
+                DbDriverResponse::Error { code, .. } => {
+                    assert_eq!(code, codes::BLOCKED_BY_POLICY, "{line}")
+                }
+                other => panic!("{line}: {other:?}"),
+            }
         }
         match c.call(&exec("ATELIER.BIGKEYS", 0, 0)).await.unwrap() {
             DbDriverResponse::Error { code, message } => {
