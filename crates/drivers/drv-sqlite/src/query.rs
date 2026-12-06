@@ -890,4 +890,31 @@ mod tests {
         conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
         assert_eq!(fk(&conn), 0, "authorizer removed after the request");
     }
+
+    #[test]
+    fn open_disables_dqs_dml_double_quoted_string_fallback() {
+        let opts = crate::connect::OpenOptions {
+            path: crate::connect::MEMORY_PATH.into(),
+            create_if_missing: false,
+            demo_seed: false,
+            busy_timeout_ms: 5000,
+            read_only: false,
+        };
+        let conn = crate::connect::open(&opts).unwrap();
+        conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1)")
+            .unwrap();
+        let err = super::execute(
+            &conn,
+            "DELETE FROM t WHERE \"missing\" = 'missing'",
+            1,
+            0,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, codes::QUERY_FAILED);
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
 }

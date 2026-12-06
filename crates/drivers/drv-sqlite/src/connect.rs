@@ -92,6 +92,8 @@ pub fn open(o: &OpenOptions) -> DriverResult<Connection> {
     };
     conn.busy_timeout(Duration::from_millis(o.busy_timeout_ms))
         .map_err(connection_failed)?;
+    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DQS_DML, false)
+        .map_err(connection_failed)?;
     conn.execute_batch("PRAGMA foreign_keys = ON")
         .map_err(connection_failed)?;
     // Reads the header: rejects files that are not SQLite databases.

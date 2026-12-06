@@ -999,9 +999,7 @@ impl Ctx<'_> {
         // Recognise a column in operand position only. A type name, collation,
         // function argument or keyword inside an arbitrary expression proves nothing.
         let column = |i: usize| match self.toks[i].kind {
-            Tok::QuotedIdent => {
-                !(self.d == Dialect::Sqlite && self.toks[i].text(self.sql).starts_with('"'))
-            }
+            Tok::QuotedIdent => true,
             Tok::Word => !matches!(
                 self.word(i).as_deref(),
                 Some(
@@ -1029,18 +1027,26 @@ impl Ctx<'_> {
             _ => false,
         };
         let mut operand_end = from + 1;
-        if self.punct(operand_end, b'.') && operand_end + 1 < to && column(operand_end + 1) {
+        let qualified =
+            self.punct(operand_end, b'.') && operand_end + 1 < to && column(operand_end + 1);
+        if qualified {
             operand_end += 2;
         }
         if !column(from) {
             return true;
         }
+        // In SQLite with DQS_DML enabled, an unqualified double-quoted identifier
+        // falls back to a string literal when no such column exists.
+        let sqlite_dqs_ident =
+            (self.d == Dialect::Sqlite && !qualified && self.toks[from].kind == Tok::QuotedIdent)
+                .then(|| unquote_double(self.toks[from].text(self.sql)))
+                .flatten();
         if self.is(operand_end, "IN")
             && self.punct(operand_end + 1, b'(')
             && self.punct(to - 1, b')')
             && (operand_end + 2..to - 1).all(|i| self.toks[i].depth > self.toks[from].depth)
         {
-            return false;
+            return !self.is_bounded_in_list(operand_end + 2, to - 1, sqlite_dqs_ident.as_deref());
         }
         let rhs = to - 1;
         if rhs == operand_end + 1 && self.is(operand_end, "IS") && self.is(rhs, "NULL") {
@@ -1061,8 +1067,76 @@ impl Ctx<'_> {
             return true;
         }
         let op = &self.sql[self.toks[operand_end].start..self.toks[op_end].end];
+        if let Some(ident) = sqlite_dqs_ident {
+            // Under SQLite DQS, a fallback string literal equals a number as false (0),
+            // and equals another string literal only when their contents match; inequality
+            // or ordering comparisons against a number/string can be tautologically true.
+            return match (op, self.toks[rhs].kind) {
+                ("=" | "==", Tok::Num) => false,
+                ("=" | "==", Tok::Str) => {
+                    unquote_single(self.toks[rhs].text(self.sql)).is_none_or(|lit| lit == ident)
+                }
+                _ => true,
+            };
+        }
         !matches!(op, "=" | "==" | "!=" | "<>" | "<" | ">" | "<=" | ">=")
     }
+
+    /// `true` when `toks[from..to]` is either a `SELECT ... FROM ...` subquery or a non-empty
+    /// comma-separated list of numeric/string literals (allowing unary `+`/`-` before numbers)
+    /// that cannot trivially match a SQLite DQS fallback string.
+    fn is_bounded_in_list(&self, from: usize, to: usize, sqlite_dqs_ident: Option<&str>) -> bool {
+        if from >= to {
+            return false;
+        }
+        let inner_depth = self.toks[from].depth;
+        if (self.is(from, "SELECT") || self.is(from, "WITH"))
+            && (from + 1..to).any(|j| self.toks[j].depth == inner_depth && self.is(j, "FROM"))
+        {
+            return sqlite_dqs_ident.is_none();
+        }
+        let mut i = from;
+        let mut count = 0usize;
+        while i < to {
+            let lit_idx = if matches!(self.toks[i].kind, Tok::Punct(b'-' | b'+'))
+                && i + 1 < to
+                && self.toks[i + 1].kind == Tok::Num
+            {
+                i + 1
+            } else if matches!(self.toks[i].kind, Tok::Num | Tok::Str) {
+                i
+            } else {
+                return false;
+            };
+            if let Some(ident) = sqlite_dqs_ident
+                && self.toks[lit_idx].kind == Tok::Str
+                && unquote_single(self.toks[lit_idx].text(self.sql)).is_none_or(|s| s == ident)
+            {
+                return false;
+            }
+            count += 1;
+            i = lit_idx + 1;
+            if i < to {
+                if !self.punct(i, b',') || i + 1 == to {
+                    return false;
+                }
+                i += 1;
+            }
+        }
+        count > 0
+    }
+}
+
+fn unquote_double(s: &str) -> Option<String> {
+    Some(
+        s.strip_prefix('"')?
+            .strip_suffix('"')?
+            .replace("\"\"", "\""),
+    )
+}
+
+fn unquote_single(s: &str) -> Option<String> {
+    Some(s.strip_prefix('\'')?.strip_suffix('\'')?.replace("''", "'"))
 }
 
 fn is_clause_word(w: &str) -> bool {

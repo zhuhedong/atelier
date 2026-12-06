@@ -960,12 +960,58 @@ mod tests {
             "CAST(1 AS INTEGER)=1",
             "1::int=1",
             "'a' COLLATE nocase='A'",
+            "id IN (id)",
         ] {
             for dialect in Dialect::ALL {
                 let script = format!("DELETE FROM t WHERE {predicate}");
                 let verdict = SafetyGuard.evaluate_sql(&policy("prod", false), dialect, &script);
-                assert_eq!(verdict.overall, V::Block(vec![R::UnboundedDelete]));
+                assert_eq!(
+                    verdict.overall,
+                    V::Block(vec![R::UnboundedDelete]),
+                    "{dialect:?}: {predicate}"
+                );
             }
+        }
+    }
+
+    #[test]
+    fn prod_sqlite_quoted_identifiers_allow_bounded_sync_and_block_dqs_tautologies() {
+        let p = policy("prod", false);
+        for bounded in [
+            "UPDATE \"items\" SET \"name\" = 'b' WHERE \"id\" = 2",
+            "DELETE FROM \"items\" WHERE \"id\" = -5",
+            "DELETE FROM \"items\" WHERE \"id\" = 'uuid-1'",
+            "DELETE FROM \"items\" WHERE \"deleted_at\" IS NULL",
+            "DELETE FROM \"items\" WHERE \"id\" IN (1, 2, 'uuid-1')",
+            "DELETE FROM \"items\" WHERE \"items\".\"id\" != 1",
+        ] {
+            let verdict = SafetyGuard.evaluate_sql(&p, Dialect::Sqlite, bounded);
+            assert_eq!(
+                verdict.overall,
+                V::RequireConfirm(vec![R::ProdWrite]),
+                "{bounded}"
+            );
+        }
+        for (sql, reason) in [
+            (
+                "UPDATE \"items\" SET \"name\" = 'b' WHERE \"missing\" = 'missing'",
+                R::UnboundedUpdate,
+            ),
+            (
+                "DELETE FROM \"items\" WHERE \"missing\" != 1",
+                R::UnboundedDelete,
+            ),
+            (
+                "DELETE FROM \"items\" WHERE \"missing\" > 0",
+                R::UnboundedDelete,
+            ),
+            (
+                "DELETE FROM \"items\" WHERE \"missing\" IN ('missing', 'other')",
+                R::UnboundedDelete,
+            ),
+        ] {
+            let verdict = SafetyGuard.evaluate_sql(&p, Dialect::Sqlite, sql);
+            assert_eq!(verdict.overall, V::Block(vec![reason]), "{sql}");
         }
     }
 
