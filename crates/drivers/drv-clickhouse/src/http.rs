@@ -7,7 +7,7 @@
 //! reported as `connection_failed` instead.
 
 use atelier_db_proto::ConnectionConfig;
-use drv_common::{DriverError, DriverResult, codes, params};
+use drv_common::{DriverError, DriverResult, Secrets, codes, params};
 use reqwest::header::{HeaderMap, HeaderValue};
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -341,18 +341,15 @@ pub struct Pool {
 }
 
 impl Pool {
-    pub fn get(&mut self, mut cfg: ConnectionConfig) -> DriverResult<&ChClient> {
-        let key = params::cache_key(&cfg);
-        let password = params::take_secret(&mut cfg.params, "password");
+    pub fn get(&mut self, cfg: &ConnectionConfig, secrets: &Secrets) -> DriverResult<&ChClient> {
+        let key = params::cache_key(cfg, secrets);
         if !self.clients.contains_key(&key) {
-            let client =
-                ChClient::new(parse(&cfg.params)?, password.as_deref().map(String::as_str))?;
+            let client = ChClient::new(parse(&cfg.params)?, secrets.get("password"))?;
             if self.clients.len() >= MAX_CACHED {
                 self.clients.clear();
             }
             self.clients.insert(key, client);
         }
-        drop(password);
         Ok(&self.clients[&key])
     }
 

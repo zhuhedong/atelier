@@ -1,4 +1,4 @@
-use crate::{DbDriver, codes, elapsed_ms, err, op_name, redact};
+use crate::{DbDriver, Secrets, codes, config_mut, elapsed_ms, err, op_name, redact};
 use anyhow::{Context, Result, bail};
 use atelier_db_proto::{DbDriverRequest, DbDriverResponse, MAX_DRIVER_FRAME_BYTES};
 use std::process::ExitCode;
@@ -62,13 +62,22 @@ async fn write_response<W: AsyncWrite + Unpin>(w: &mut W, resp: &DbDriverRespons
 /// Serves one driver over a byte stream until EOF (calls `shutdown`, returns `Ok`) or a
 /// `Shutdown` request (replies `Ok{"bye"}`, calls `shutdown`, returns `Ok`).
 ///
-/// Request contents are never logged; only the op name at `debug` level.
+/// Request contents are never logged; only the op name at `debug` level. Before dispatch the
+/// credentials (declared `secret` fields and credential-like keys) are moved out of the request
+/// config into a [`Secrets`] that is wiped as soon as the driver has answered.
 pub async fn serve<R, W, D>(mut r: R, mut w: W, mut d: D) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
     D: DbDriver,
 {
+    let secret_keys: Vec<String> = d
+        .capabilities()
+        .connection_fields
+        .into_iter()
+        .filter(|f| f.secret)
+        .map(|f| f.key)
+        .collect();
     loop {
         let req = match read_request(&mut r).await? {
             Incoming::Eof => {
@@ -101,8 +110,12 @@ where
                 d.shutdown().await;
                 return Ok(());
             }
-            other => {
-                let resp = d.handle(other).await;
+            mut other => {
+                let secrets = config_mut(&mut other)
+                    .map(|c| Secrets::extract(c, &secret_keys))
+                    .unwrap_or_default();
+                let resp = d.handle(other, &secrets).await;
+                drop(secrets);
                 tracing::debug!(op, elapsed_ms = elapsed_ms(started), "response");
                 write_response(&mut w, &resp).await?;
             }
@@ -240,7 +253,7 @@ mod tests {
             supports_kv_browser: false,
             supports_document_view: false,
             supports_local_files: false,
-            connection_fields: vec![],
+            connection_fields: vec![crate::field("pin", "PIN", false, true, None, "")],
         }
     }
 
@@ -249,9 +262,22 @@ mod tests {
             caps()
         }
 
-        async fn handle(&mut self, req: DbDriverRequest) -> DbDriverResponse {
+        async fn handle(&mut self, req: DbDriverRequest, secrets: &Secrets) -> DbDriverResponse {
             self.handled.set(self.handled.get() + 1);
             match req {
+                DbDriverRequest::ExecuteQuery { config, sql, .. } if sql == "SECRETS" => {
+                    let mut keys: Vec<&str> = config.params.keys().map(String::as_str).collect();
+                    keys.push("|");
+                    for k in ["password", "pin", "api_token", "host"] {
+                        if secrets.get(k).is_some() {
+                            keys.push(k);
+                        }
+                    }
+                    DbDriverResponse::Ok {
+                        message: keys.join(","),
+                        latency_ms: 0,
+                    }
+                }
                 DbDriverRequest::ExecuteQuery { sql, .. } if sql == "HUGE" => {
                     DbDriverResponse::QueryResult(QueryResultPage {
                         columns: vec![],
@@ -312,6 +338,36 @@ mod tests {
         result.unwrap();
         assert_eq!(handled.get(), 2, "Capabilities must not reach handle()");
         assert_eq!(shutdowns.get(), 1, "EOF triggers shutdown exactly once");
+    }
+
+    #[tokio::test]
+    async fn credentials_are_moved_out_of_the_config_before_dispatch() {
+        let (driver, _, _) = EchoDriver::new();
+        let (result, ()) = testkit::with_driver(driver, |mut c| async move {
+            let req = DbDriverRequest::ExecuteQuery {
+                config: testkit::config(
+                    "drv-echo",
+                    &[
+                        ("host", "h"),
+                        ("password", "pw"),
+                        ("pin", "1234"),
+                        ("api_token", "t"),
+                    ],
+                ),
+                sql: "SECRETS".into(),
+                limit: 0,
+                offset: 0,
+                read_only: true,
+            };
+            match c.call(&req).await.unwrap() {
+                DbDriverResponse::Ok { message, .. } => {
+                    assert_eq!(message, "host,|,password,pin,api_token");
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        })
+        .await;
+        result.unwrap();
     }
 
     #[tokio::test]

@@ -12,7 +12,7 @@
 //! Every connection runs `PRAGMA foreign_keys = ON`.
 
 use atelier_db_proto::ConnectionConfig;
-use drv_common::{DriverError, DriverResult, codes, params};
+use drv_common::{DriverError, DriverResult, Secrets, codes, params};
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -92,7 +92,7 @@ pub struct ConnCache {
 
 impl ConnCache {
     pub fn get(&mut self, cfg: &ConnectionConfig) -> DriverResult<&mut Connection> {
-        let key = params::cache_key(cfg);
+        let key = params::cache_key(cfg, &Secrets::default());
         if self.conns.len() >= MAX_CACHED && !self.conns.contains_key(&key) {
             self.conns.clear();
         }

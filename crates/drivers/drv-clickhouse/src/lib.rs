@@ -18,7 +18,7 @@ pub mod value;
 use atelier_db_proto::{
     ConnectionConfig, DbDriverRequest, DbDriverResponse, DriverCapabilities, EngineFamily,
 };
-use drv_common::{DbDriver, DriverError, DriverResult, codes, field};
+use drv_common::{DbDriver, DriverError, DriverResult, Secrets, codes, field};
 use std::time::Instant;
 
 pub const DRIVER_ID: &str = "drv-clickhouse";
@@ -88,11 +88,15 @@ impl ClickHouseDriver {
         Self::default()
     }
 
-    async fn dispatch(&mut self, req: DbDriverRequest) -> DriverResult<DbDriverResponse> {
+    async fn dispatch(
+        &mut self,
+        req: DbDriverRequest,
+        secrets: &Secrets,
+    ) -> DriverResult<DbDriverResponse> {
         let started = Instant::now();
         Ok(match req {
             DbDriverRequest::TestConnection { config } => {
-                let c = self.pool.get(config)?;
+                let c = self.pool.get(&config, secrets)?;
                 let rows = c
                     .query_rows(
                         "SELECT version()",
@@ -111,11 +115,12 @@ impl ClickHouseDriver {
                 drv_common::ok(format!("ClickHouse {version}"), started)
             }
             DbDriverRequest::ListSchemas { config } => {
-                let (databases, tables) = introspect::list_schemas(self.pool.get(config)?).await?;
+                let (databases, tables) =
+                    introspect::list_schemas(self.pool.get(&config, secrets)?).await?;
                 DbDriverResponse::Schemas { databases, tables }
             }
             DbDriverRequest::DescribeTable { config, table } => DbDriverResponse::TableDetail(
-                introspect::describe_table(self.pool.get(config)?, &table).await?,
+                introspect::describe_table(self.pool.get(&config, secrets)?, &table).await?,
             ),
             DbDriverRequest::ExecuteQuery {
                 config,
@@ -126,7 +131,7 @@ impl ClickHouseDriver {
             } => {
                 query::plan(&sql, limit, offset)?;
                 let read_only = read_only || config.read_only;
-                let c = self.pool.get(config)?;
+                let c = self.pool.get(&config, secrets)?;
                 DbDriverResponse::QueryResult(
                     query::execute(c, &sql, limit, offset, read_only).await?,
                 )
@@ -138,13 +143,13 @@ impl ClickHouseDriver {
             } => {
                 reject_read_only(&config)?;
                 staged::validate(&edits)?;
-                staged::apply(self.pool.get(config)?, &edits, dry_run).await?
+                staged::apply(self.pool.get(&config, secrets)?, &edits, dry_run).await?
             }
             DbDriverRequest::InspectSessions { config } => DbDriverResponse::Sessions {
-                sessions: sessions::inspect(self.pool.get(config)?).await?,
+                sessions: sessions::inspect(self.pool.get(&config, secrets)?).await?,
             },
             DbDriverRequest::KillSession { config, session_id } => drv_common::ok(
-                sessions::kill(self.pool.get(config)?, &session_id).await?,
+                sessions::kill(self.pool.get(&config, secrets)?, &session_id).await?,
                 started,
             ),
             other => drv_common::unsupported(DRIVER_ID, &other),
@@ -168,8 +173,8 @@ impl DbDriver for ClickHouseDriver {
         capabilities()
     }
 
-    async fn handle(&mut self, req: DbDriverRequest) -> DbDriverResponse {
-        self.dispatch(req).await.unwrap_or_else(Into::into)
+    async fn handle(&mut self, req: DbDriverRequest, secrets: &Secrets) -> DbDriverResponse {
+        self.dispatch(req, secrets).await.unwrap_or_else(Into::into)
     }
 
     async fn shutdown(&mut self) {

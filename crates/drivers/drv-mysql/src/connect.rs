@@ -1,7 +1,7 @@
 //! Connection parameters, TLS mode, server flavor detection and the connection cache.
 
 use atelier_db_proto::ConnectionConfig;
-use drv_common::{DriverError, DriverResult, codes, params};
+use drv_common::{DriverError, DriverResult, Secrets, codes, params};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder, SslOpts};
 use std::collections::{BTreeMap, HashMap};
@@ -150,10 +150,13 @@ pub struct Pool {
 }
 
 impl Pool {
-    /// Cached (pinged) or new session for `cfg`. The password is moved out and wiped.
-    pub async fn get(&mut self, mut cfg: ConnectionConfig) -> DriverResult<&mut Session> {
-        let key = params::cache_key(&cfg);
-        let password = params::take_secret(&mut cfg.params, "password");
+    /// Cached (pinged) or new session for `cfg`; the password comes from the request's [`Secrets`].
+    pub async fn get(
+        &mut self,
+        cfg: &ConnectionConfig,
+        secrets: &Secrets,
+    ) -> DriverResult<&mut Session> {
+        let key = params::cache_key(cfg, secrets);
         if let Some(s) = self.conns.get_mut(&key)
             && s.conn.ping().await.is_err()
         {
@@ -161,13 +164,12 @@ impl Pool {
         }
         if !self.conns.contains_key(&key) {
             let p = parse(&cfg.params)?;
-            let session = connect(&p, password.as_deref().map(String::as_str)).await?;
+            let session = connect(&p, secrets.get("password")).await?;
             if self.conns.len() >= MAX_CACHED {
                 self.conns.clear();
             }
             self.conns.insert(key, session);
         }
-        drop(password);
         Ok(self.conns.get_mut(&key).expect("inserted above"))
     }
 

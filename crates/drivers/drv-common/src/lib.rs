@@ -16,11 +16,12 @@ pub mod testkit;
 pub mod values;
 
 use atelier_db_proto::{
-    ConnectionFieldSchema, DbDriverRequest, DbDriverResponse, DriverCapabilities,
+    ConnectionConfig, ConnectionFieldSchema, DbDriverRequest, DbDriverResponse, DriverCapabilities,
 };
 use std::future::Future;
 use std::time::Instant;
 
+pub use params::Secrets;
 pub use redact::redact;
 pub use serve::{run_main, serve, serve_stdio};
 
@@ -30,7 +31,14 @@ pub use serve::{run_main, serve, serve_stdio};
 /// `Shutdown` are answered by the loop itself; every other request is passed to [`DbDriver::handle`].
 pub trait DbDriver {
     fn capabilities(&self) -> DriverCapabilities;
-    fn handle(&mut self, req: DbDriverRequest) -> impl Future<Output = DbDriverResponse>;
+    /// `req`'s `ConnectionConfig.params` no longer carries credentials: the loop has moved them
+    /// into `secrets` (wiped once this future completes). Read them with [`Secrets::get`] only
+    /// where a client library needs them, and include `secrets` in [`params::cache_key`].
+    fn handle(
+        &mut self,
+        req: DbDriverRequest,
+        secrets: &Secrets,
+    ) -> impl Future<Output = DbDriverResponse>;
     /// Called once when the loop ends (stdin EOF or `Shutdown`): close pooled connections here.
     fn shutdown(&mut self) -> impl Future<Output = ()> {
         async {}
@@ -53,6 +61,24 @@ pub fn op_name(req: &DbDriverRequest) -> &'static str {
         DbDriverRequest::FindDocuments { .. } => "find_documents",
         DbDriverRequest::AggregatePipeline { .. } => "aggregate_pipeline",
         DbDriverRequest::Shutdown => "shutdown",
+    }
+}
+
+/// The request's connection config (`None` for `Capabilities` / `Shutdown`).
+pub fn config_mut(req: &mut DbDriverRequest) -> Option<&mut ConnectionConfig> {
+    match req {
+        DbDriverRequest::Capabilities | DbDriverRequest::Shutdown => None,
+        DbDriverRequest::TestConnection { config }
+        | DbDriverRequest::ListSchemas { config }
+        | DbDriverRequest::DescribeTable { config, .. }
+        | DbDriverRequest::ExecuteQuery { config, .. }
+        | DbDriverRequest::ApplyStagedEdits { config, .. }
+        | DbDriverRequest::InspectSessions { config }
+        | DbDriverRequest::KillSession { config, .. }
+        | DbDriverRequest::ScanKeys { config, .. }
+        | DbDriverRequest::GetKeyDetail { config, .. }
+        | DbDriverRequest::FindDocuments { config, .. }
+        | DbDriverRequest::AggregatePipeline { config, .. } => Some(config),
     }
 }
 
@@ -206,6 +232,12 @@ mod tests {
         for req in &reqs {
             let v = serde_json::to_value(req).unwrap();
             assert_eq!(v["op"], op_name(req));
+            let mut req = req.clone();
+            let has_config = !matches!(
+                req,
+                DbDriverRequest::Capabilities | DbDriverRequest::Shutdown
+            );
+            assert_eq!(config_mut(&mut req).is_some(), has_config);
         }
     }
 

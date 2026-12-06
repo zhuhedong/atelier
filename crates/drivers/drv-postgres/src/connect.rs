@@ -1,7 +1,7 @@
 //! Connection parameters, credential handling and the per-process connection cache.
 
 use atelier_db_proto::ConnectionConfig;
-use drv_common::{DriverError, DriverResult, codes, params};
+use drv_common::{DriverError, DriverResult, Secrets, codes, params};
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 use tokio_postgres::error::SqlState;
@@ -104,20 +104,22 @@ pub struct Pool {
 }
 
 impl Pool {
-    /// Cached (or new) client for `cfg`. The password is moved out of `cfg.params` and wiped.
-    pub async fn get(&mut self, mut cfg: ConnectionConfig) -> DriverResult<&mut Client> {
-        let key = params::cache_key(&cfg);
-        let password = params::take_secret(&mut cfg.params, "password");
+    /// Cached (or new) client for `cfg`; the password comes from the request's [`Secrets`].
+    pub async fn get(
+        &mut self,
+        cfg: &ConnectionConfig,
+        secrets: &Secrets,
+    ) -> DriverResult<&mut Client> {
+        let key = params::cache_key(cfg, secrets);
         self.conns.retain(|_, c| !c.is_closed());
         if !self.conns.contains_key(&key) {
             let p = parse(&cfg.params)?;
-            let client = connect(&p, password.as_deref().map(String::as_str)).await?;
+            let client = connect(&p, secrets.get("password")).await?;
             if self.conns.len() >= MAX_CACHED {
                 self.conns.clear();
             }
             self.conns.insert(key, client);
         }
-        drop(password);
         Ok(self.conns.get_mut(&key).expect("inserted above"))
     }
 

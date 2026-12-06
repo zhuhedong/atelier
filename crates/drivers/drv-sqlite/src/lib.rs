@@ -17,7 +17,7 @@ use atelier_db_proto::{
     ConnectionConfig, DbDriverRequest, DbDriverResponse, DriverCapabilities, EngineFamily,
 };
 use connect::ConnCache;
-use drv_common::{DbDriver, DriverError, DriverResult, codes, field};
+use drv_common::{DbDriver, DriverError, DriverResult, Secrets, codes, field};
 use std::time::Instant;
 
 pub const DRIVER_ID: &str = "drv-sqlite";
@@ -150,7 +150,8 @@ impl DbDriver for SqliteDriver {
         capabilities()
     }
 
-    async fn handle(&mut self, req: DbDriverRequest) -> DbDriverResponse {
+    /// SQLite takes no credentials, so `_secrets` is ignored.
+    async fn handle(&mut self, req: DbDriverRequest, _secrets: &Secrets) -> DbDriverResponse {
         self.dispatch(req, Instant::now())
             .unwrap_or_else(Into::into)
     }

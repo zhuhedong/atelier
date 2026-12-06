@@ -465,7 +465,9 @@ fn sessions_server() -> impl Fn(&Captured) -> Reply + Send + Sync + 'static {
 async fn sessions_from_system_processes() {
     let server = fake_http::start(sessions_server()).await;
     let mut pool = crate::http::Pool::default();
-    let client = pool.get(cfg(&server)).unwrap();
+    let mut config = cfg(&server);
+    let secrets = drv_common::Secrets::extract(&mut config, &[]);
+    let client = pool.get(&config, &secrets).unwrap();
     let s = crate::sessions::inspect(client).await.unwrap();
     assert_eq!(
         (s[0].id.as_str(), s[0].duration_ms, s[0].database.as_str()),

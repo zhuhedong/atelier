@@ -16,7 +16,7 @@ pub mod value;
 use atelier_db_proto::{
     ConnectionConfig, DbDriverRequest, DbDriverResponse, DriverCapabilities, EngineFamily,
 };
-use drv_common::{DbDriver, DriverError, DriverResult, codes, field};
+use drv_common::{DbDriver, DriverError, DriverResult, Secrets, codes, field};
 use std::time::Instant;
 
 pub const DRIVER_ID: &str = "drv-postgres";
@@ -96,11 +96,15 @@ impl PostgresDriver {
         Self::default()
     }
 
-    async fn dispatch(&mut self, req: DbDriverRequest) -> DriverResult<DbDriverResponse> {
+    async fn dispatch(
+        &mut self,
+        req: DbDriverRequest,
+        secrets: &Secrets,
+    ) -> DriverResult<DbDriverResponse> {
         let started = Instant::now();
         Ok(match req {
             DbDriverRequest::TestConnection { config } => {
-                let client = self.pool.get(config).await?;
+                let client = self.pool.get(&config, secrets).await?;
                 let row = client
                     .query_one("SELECT version()", &[])
                     .await
@@ -109,12 +113,12 @@ impl PostgresDriver {
                 drv_common::ok(version, started)
             }
             DbDriverRequest::ListSchemas { config } => {
-                let client = self.pool.get(config).await?;
+                let client = self.pool.get(&config, secrets).await?;
                 let (databases, tables) = introspect::list_schemas(client).await?;
                 DbDriverResponse::Schemas { databases, tables }
             }
             DbDriverRequest::DescribeTable { config, table } => {
-                let client = self.pool.get(config).await?;
+                let client = self.pool.get(&config, secrets).await?;
                 DbDriverResponse::TableDetail(introspect::describe_table(client, &table).await?)
             }
             DbDriverRequest::ExecuteQuery {
@@ -126,7 +130,7 @@ impl PostgresDriver {
             } => {
                 query::plan(&sql, limit, offset)?;
                 let read_only = read_only || config.read_only;
-                let client = self.pool.get(config).await?;
+                let client = self.pool.get(&config, secrets).await?;
                 DbDriverResponse::QueryResult(
                     query::execute(client, &sql, limit, offset, read_only).await?,
                 )
@@ -138,18 +142,18 @@ impl PostgresDriver {
             } => {
                 reject_read_only(&config)?;
                 staged::validate(&edits)?;
-                let client = self.pool.get(config).await?;
+                let client = self.pool.get(&config, secrets).await?;
                 staged::apply(client, &edits, dry_run).await?
             }
             DbDriverRequest::InspectSessions { config } => {
-                let client = self.pool.get(config).await?;
+                let client = self.pool.get(&config, secrets).await?;
                 DbDriverResponse::Sessions {
                     sessions: sessions::inspect(client).await?,
                 }
             }
             DbDriverRequest::KillSession { config, session_id } => {
                 sessions::parse_session_id(&session_id)?;
-                let client = self.pool.get(config).await?;
+                let client = self.pool.get(&config, secrets).await?;
                 drv_common::ok(sessions::kill(client, &session_id).await?, started)
             }
             other => drv_common::unsupported(DRIVER_ID, &other),
@@ -173,8 +177,8 @@ impl DbDriver for PostgresDriver {
         capabilities()
     }
 
-    async fn handle(&mut self, req: DbDriverRequest) -> DbDriverResponse {
-        self.dispatch(req).await.unwrap_or_else(Into::into)
+    async fn handle(&mut self, req: DbDriverRequest, secrets: &Secrets) -> DbDriverResponse {
+        self.dispatch(req, secrets).await.unwrap_or_else(Into::into)
     }
 
     async fn shutdown(&mut self) {
