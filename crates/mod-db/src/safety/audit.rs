@@ -231,10 +231,11 @@ static REDACTIONS: LazyLock<Vec<(regex::Regex, &'static str)>> = LazyLock::new(|
         (re(r"(?im)^(\s*AUTH)\s+.*$".into()), "${1} ***"),
         (re(r"(?i)(\brequirepass\s+)\S+".into()), "${1}***"),
         (re(r"(?i)(\bACL\s+SETUSER\b.*?\s)>\S+".into()), "${1}>***"),
-        // Redis: MIGRATE … AUTH pw / AUTH2 user pw, CONFIG SET masterauth / *pass* value
+        // Redis: MIGRATE … AUTH pw / AUTH2 user pw, CONFIG SET sensitive param value
         (re(r"(?im)(\bMIGRATE\b.*?\bAUTH2?)\s+.*$".into()), "${1} ***"),
         (
-            re(r"(?i)(\bCONFIG\s+SET\s+\S*(?:pass|auth)\S*\s+)\S+".into()),
+            re(r"(?i)(\bCONFIG\s+SET\s+\S*(?:pass|auth|secret|key|token|masteruser)\S*\s+)\S+"
+                .into()),
             "${1}***",
         ),
         // JSON / shell documents: "pwd": "…", 'password': …, token: …
@@ -300,6 +301,14 @@ fn sql_safe(stmt: &str, d: Dialect) -> String {
     out
 }
 
+fn is_sensitive_redis_config(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n == "masteruser"
+        || ["pass", "auth", "secret", "key", "token"]
+            .iter()
+            .any(|m| n.contains(m))
+}
+
 fn redis_line_safe(line: &str) -> String {
     let words = redis_words(line);
     let Some(cmd) = words.first().map(|w| w.to_ascii_uppercase()) else {
@@ -320,7 +329,7 @@ fn redis_line_safe(line: &str) -> String {
                     "AUTH" if cmd == "MIGRATE" => {
                         mask.iter_mut().skip(i + 1).take(1).for_each(|m| *m = true)
                     }
-                    "AUTH" | "AUTH2" => mask.iter_mut().skip(i + 2).take(1).for_each(|m| *m = true),
+                    "AUTH" | "AUTH2" => mask.iter_mut().skip(i + 1).take(2).for_each(|m| *m = true),
                     _ => {}
                 }
             }
@@ -328,8 +337,7 @@ fn redis_line_safe(line: &str) -> String {
         "CONFIG" if up(1) == "SET" => {
             let mut i = 2;
             while i + 1 < words.len() {
-                let param = up(i);
-                if param.contains("PASS") || param.contains("AUTH") {
+                if is_sensitive_redis_config(&words[i]) {
                     mask[i + 1] = true;
                 }
                 i += 2;
@@ -572,18 +580,32 @@ mod tests {
                 "hunter2",
             ),
             ("AUTH default hunter2", "drv-redis", "hunter2"),
-            ("HELLO 3 AUTH default hunter2", "drv-redis", "hunter2"),
+            (
+                "HELLO 3 AUTH user-marker hunter2",
+                "drv-redis",
+                "user-marker",
+            ),
+            ("HELLO 3 AUTH user-marker hunter2", "drv-redis", "hunter2"),
             (
                 "MIGRATE h 6379 k 0 5000 AUTH hunter2",
                 "drv-redis",
                 "hunter2",
             ),
             (
-                "MIGRATE h 6379 \"\" 0 5000 AUTH2 admin hunter2 KEYS a b",
+                "MIGRATE h 6379 \"\" 0 5000 AUTH2 admin-marker hunter2 KEYS a b",
+                "drv-redis",
+                "admin-marker",
+            ),
+            (
+                "MIGRATE h 6379 \"\" 0 5000 AUTH2 admin-marker hunter2 KEYS a b",
                 "drv-redis",
                 "hunter2",
             ),
             ("CONFIG SET masterauth hunter2", "drv-redis", "hunter2"),
+            ("CONFIG SET masteruser hunter2", "drv-redis", "hunter2"),
+            ("CONFIG SET tls-key hunter2", "drv-redis", "hunter2"),
+            ("CONFIG SET client-token hunter2", "drv-redis", "hunter2"),
+            ("CONFIG SET shared-secret hunter2", "drv-redis", "hunter2"),
             (
                 "config set maxmemory 1mb requirepass hunter2",
                 "drv-redis",
