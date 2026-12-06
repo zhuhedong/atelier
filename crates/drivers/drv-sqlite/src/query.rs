@@ -280,7 +280,7 @@ fn collect_rows(
 #[cfg(test)]
 mod tests {
     use crate::testutil::*;
-    use atelier_db_proto::DbValue;
+    use atelier_db_proto::{DbDriverResponse, DbValue};
     use drv_common::codes;
 
     const SETUP: &str = "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT, flag BOOLEAN, \
@@ -522,6 +522,32 @@ mod tests {
             // DDL after DML reports 0 affected rows, not the stale change count.
             let p = sql_ok(&mut c, &m, "CREATE TABLE u(y)").await;
             assert_eq!(p.affected_rows, 0);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn credentials_in_executed_sql_and_errors_are_redacted() {
+        run(|mut c| async move {
+            let m = cfg(&[("path", ":memory:")]);
+            let p = sql_ok(
+                &mut c,
+                &m,
+                "SELECT 'ALTER ROLE app PASSWORD $pw$hunter2$pw$' AS a, 'CREATE USER u IDENTIFIED BY `hunter2`' AS b",
+            )
+            .await;
+            assert!(!p.executed_sql.contains("hunter2"), "{}", p.executed_sql);
+            assert!(p.executed_sql.contains("PASSWORD $pw$***$pw$"));
+            assert!(p.executed_sql.contains("IDENTIFIED BY `***`"));
+            let resp = c
+                .call(&exec(&m, "SELECT * FROM \"PASSWORD hunter2\"", false))
+                .await
+                .unwrap();
+            let DbDriverResponse::Error { code, message } = resp else {
+                panic!("expected an error")
+            };
+            assert_eq!(code, codes::QUERY_FAILED);
+            assert!(!message.contains("hunter2"), "{message}");
         })
         .await;
     }

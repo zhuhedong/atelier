@@ -635,3 +635,42 @@ async fn redirects_are_not_followed_and_credentials_stay_put() {
         "the redirect target must never receive a request (or the credential headers)"
     );
 }
+
+#[tokio::test]
+async fn credential_literals_are_redacted_in_executed_sql_and_errors() {
+    let server = fake_http::start(|r| {
+        if r.body.contains("bad") {
+            Reply::exception(
+                400,
+                62,
+                &format!("Syntax error: failed at position 1 in {}", r.body),
+            )
+        } else {
+            Reply::ok("")
+        }
+    })
+    .await;
+    run(&server, |mut c, config| async move {
+        let sql = r#"ALTER USER u IDENTIFIED WITH plaintext_password BY "hunter2""#;
+        let p = page(c.call(&exec(&config, sql, 0, 0, false)).await.unwrap());
+        assert_eq!(
+            p.executed_sql,
+            r#"ALTER USER u IDENTIFIED WITH plaintext_password BY "***""#
+        );
+        let (code, message) = error(
+            c.call(&exec(
+                &config,
+                "CREATE USER bad IDENTIFIED BY `hunter2`",
+                0,
+                0,
+                false,
+            ))
+            .await
+            .unwrap(),
+        );
+        assert_eq!(code, codes::QUERY_FAILED);
+        assert!(message.contains("IDENTIFIED BY `***`"), "{message}");
+        assert!(!message.contains("hunter2"));
+    })
+    .await;
+}

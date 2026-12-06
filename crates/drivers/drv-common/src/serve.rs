@@ -59,6 +59,21 @@ async fn write_response<W: AsyncWrite + Unpin>(w: &mut W, resp: &DbDriverRespons
     Ok(())
 }
 
+/// Last-line scrubbing of free text a driver echoes back: `executed_sql` and error messages
+/// always pass through [`redact`] (idempotent), whatever the driver did itself.
+fn redact_response(resp: &mut DbDriverResponse) {
+    match resp {
+        DbDriverResponse::QueryResult(page) => {
+            // An oversized page is replaced by `write_response` anyway: skip the scan.
+            if page.executed_sql.len() <= MAX_DRIVER_FRAME_BYTES {
+                page.executed_sql = redact(&page.executed_sql);
+            }
+        }
+        DbDriverResponse::Error { message, .. } => *message = redact(message),
+        _ => {}
+    }
+}
+
 /// Serves one driver over a byte stream until EOF (calls `shutdown`, returns `Ok`) or a
 /// `Shutdown` request (replies `Ok{"bye"}`, calls `shutdown`, returns `Ok`).
 ///
@@ -114,8 +129,9 @@ where
                 let secrets = config_mut(&mut other)
                     .map(|c| Secrets::extract(c, &secret_keys))
                     .unwrap_or_default();
-                let resp = d.handle(other, &secrets).await;
+                let mut resp = d.handle(other, &secrets).await;
                 drop(secrets);
+                redact_response(&mut resp);
                 tracing::debug!(op, elapsed_ms = elapsed_ms(started), "response");
                 write_response(&mut w, &resp).await?;
             }
@@ -288,6 +304,22 @@ mod tests {
                         executed_sql: "x".repeat(MAX_DRIVER_FRAME_BYTES + 1),
                     })
                 }
+                DbDriverRequest::ExecuteQuery { sql, .. } if sql.starts_with("ECHO ") => {
+                    DbDriverResponse::QueryResult(QueryResultPage {
+                        columns: vec![],
+                        rows: vec![],
+                        affected_rows: 0,
+                        elapsed_ms: 0,
+                        has_more: false,
+                        executed_sql: sql,
+                    })
+                }
+                DbDriverRequest::ExecuteQuery { sql, .. } if sql.starts_with("FAIL ") => {
+                    DbDriverResponse::Error {
+                        code: codes::QUERY_FAILED.into(),
+                        message: sql,
+                    }
+                }
                 DbDriverRequest::ExecuteQuery { sql, .. } => DbDriverResponse::Ok {
                     message: sql,
                     latency_ms: 0,
@@ -362,6 +394,32 @@ mod tests {
             match c.call(&req).await.unwrap() {
                 DbDriverResponse::Ok { message, .. } => {
                     assert_eq!(message, "host,|,password,pin,api_token");
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        })
+        .await;
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn executed_sql_and_errors_are_redacted_by_the_loop() {
+        let (driver, _, _) = EchoDriver::new();
+        let (result, ()) = testkit::with_driver(driver, |mut c| async move {
+            let sql = "ECHO ALTER ROLE app PASSWORD $pw$hunter2$pw$";
+            match c.call(&exec(sql)).await.unwrap() {
+                DbDriverResponse::QueryResult(p) => {
+                    assert_eq!(p.executed_sql, "ECHO ALTER ROLE app PASSWORD $pw$***$pw$");
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+            match c
+                .call(&exec("FAIL CREATE USER u IDENTIFIED BY \"hunter2\""))
+                .await
+                .unwrap()
+            {
+                DbDriverResponse::Error { message, .. } => {
+                    assert_eq!(message, "FAIL CREATE USER u IDENTIFIED BY \"***\"");
                 }
                 other => panic!("unexpected {other:?}"),
             }
