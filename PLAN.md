@@ -103,10 +103,10 @@
     - [x] `crates/drivers/drv-clickhouse`：复用 workspace `reqwest` HTTP JSONEachRow 协议（`system.tables` MergeTree 分区/压缩比元数据、`system.processes`、`KILL QUERY`、分页查询）；
     - [x] `crates/drivers/drv-mongodb`：`mongodb = "3"`（默认已走 `rustls/ring`；列出库/集合/索引、`find`、`aggregate` 管道分步预览、无损保留 `ObjectId`/`DateTime`/`Decimal128`）。
   - [x] **验收测试**：真实拉起 `drv-sqlite` 子进程通过 `mod-db::DriverHub` 跑通建表/外键/查询/Staged Diff/Structure Diff/Data Diff/实体代码生成/Faker/导出/脱敏采样/生产拦截/只读 MCP，且其余 5 个驱动具备能力矩阵与方言单测。
-  - **Track A 集成结果（分支 `feat/track-a`，2026-12-06，macOS x86_64 (Intel) + rustc 1.99.1；以下为交叉评审第 1 轮修复合并后的结果）**：
-    - `cargo test --workspace --locked`：**401 passed / 0 failed / 10 ignored**（10 个 ignored 均为需真实数据库的 live 测试）。其中 `mod-db` 153、`drv-common` 39、`drv-sqlite` 51（含端到端验收 23）、`drv-postgres` 20 + 2 ignored、`drv-mysql` 21 + 3 ignored、`drv-clickhouse` 28 + 2 ignored、`drv-redis` 38 + 2 ignored、`drv-mongodb` 24 + 1 ignored、`atelier-db-proto` 5。（评审前为 342 passed。）
-    - 端到端验收 `crates/drivers/drv-sqlite/tests/e2e_mod_db.rs`：真实拉起 `drv-sqlite` 子进程，覆盖实施方案 §6.3 全部 17 个场景，外加错误码一致性检查、demo 懒初始化与只读不建库（s19）、SQLite 重建表的复制失败 / 外键违规 / 触发器拒绝 / 成功四个场景（s20–s23，均断言同一连接的 `PRAGMA foreign_keys` 恢复为 1），23/23 通过。
-    - `cargo clippy --workspace --all-targets`：仅基线 3 条警告（`atelier-ipc/src/transport.rs` 2 条、`poc-gpui/src/main.rs` 1 条），Track A 无新增。
+  - **Track A 集成结果（分支 `feat/track-a`，2026-12-06，macOS x86_64 (Intel) + rustc 1.99.1；以下为交叉评审第 2 轮修复合并后的结果）**：
+    - `cargo test --workspace --locked`：**417 passed / 0 failed / 10 ignored**（10 个 ignored 均为需真实数据库的 live 测试）。其中 `mod-db` 159（157 单测 + 2 红线）、`drv-common` 39、`drv-sqlite` 57（26 单测 + 27 端到端验收 + 4 stdio 二进制测试）、`drv-postgres` 20 + 2 ignored、`drv-mysql` 22 + 3 ignored、`drv-clickhouse` 30 + 2 ignored、`drv-redis` 39 + 2 ignored、`drv-mongodb` 24 + 1 ignored、`atelier-db-proto` 5。（评审前为 342 passed，第 1 轮修复后为 401 passed。）
+    - 端到端验收 `crates/drivers/drv-sqlite/tests/e2e_mod_db.rs`：真实拉起 `drv-sqlite` 子进程，27/27 通过，覆盖实施方案 §6.3 全部 17 个场景、错误码一致性（s18）、内置 Demo 懒初始化与只读配置不建库（s19）、MCP 元数据不建 SQLite 文件、MCP 显式 `mcp_enabled` 开关与不可见连接隔离（s15），以及 SQLite 重建表的复制失败 / 外键违规 / 触发器拒绝 / 成功 / 不回滚调用方活跃事务 / 保留复合 `UNIQUE` 且拒绝静默丢弃 / 删表前拒绝 `CHECK` 七个场景（s20–s26，均断言 `PRAGMA foreign_keys` 恢复为 1）。
+    - `cargo clippy --workspace --all-targets --locked`：仅基线 3 条警告（`atelier-ipc/src/transport.rs` 2 条、`poc-gpui/src/main.rs` 1 条），Track A 无新增。
     - 红线：`cargo tree -p mod-db -e normal | rg -i "rusqlite|libsqlite3|postgres|mysql|redis|mongodb"` 无输出；`aarch64-apple-darwin` 与 `x86_64-pc-windows-msvc` 下 `cargo tree --workspace -i aws-lc-rs / openssl-sys` 均报 not found。
     - 真机：PostgreSQL 16.2、MySQL 5.7.44、ClickHouse 25.12 / 26.8 LTS 的 live 测试在 proto 修复前除 InspectSessions 外全部通过（锁等待 `blocked_by`、cancel、kill 已真机验证）。
     - **未验证项**：Windows 实机未跑（只做了 `x86_64-pc-windows-msvc` 依赖树检查）；proto 修复后 pg / mysql / clickhouse 走帧编码的 InspectSessions 未重跑真机；Redis、MongoDB 真机测试未跑。
@@ -242,21 +242,23 @@
    - **SQLite 的配置型 PRAGMA 在 prepare 时就会生效**：只读检查必须在 prepare 之前（文本检查 + authorizer），不能 prepare 后再看 `Statement::readonly()`。
    - **SQLite 的 `PRAGMA foreign_keys` 在事务内不生效**：重建表必须在 `BEGIN` 之前关、`COMMIT` 之后开，失败路径也要恢复。
    - **通用 `PASSWORD '…'` 脱敏正则会误把 JSON 键的结束引号当成字面量开头**：要求 `PASSWORD` 后跟空白、`=` 或 `(`；能拿到结构时优先按 token / 参数 / 键脱敏（`mod_db::safety::audit::safe_statement`）。
-   - **字面量含义依赖会话设置**：MySQL `NO_BACKSLASH_ESCAPES`、PG `standard_conforming_strings` 都会改变 `'…\…'` 的值；`Dialect::string_literal` 对含反斜杠 / 控制字符的文本改用 `_utf8mb4 X'…'`（MySQL）和 `E'…'`（PG）。
+   - **字面量含义依赖会话设置**：MySQL `NO_BACKSLASH_ESCAPES`、PG `standard_conforming_strings` 都会改变 `'…\…'` 的值；`Dialect::string_literal` 对含反斜杠 / 控制字符的文本改用 `_utf8mb4 X'…'`（MySQL）和 `E'…'`（PG）。MySQL `information_schema.COLUMNS.COLUMN_DEFAULT` 对普通文本默认值不加引号（易与 SQL `NULL` 混淆），且 MySQL 5.7 禁止对 `TEXT`/`BLOB`/`JSON`/`GEOMETRY` 生成 `DEFAULT NULL`；`drv-mysql` 现按源方言合法 SQL 表达式输出 `ColumnDef.default_expr`，与 PG / SQLite / ClickHouse 对齐。
+   - **SQLite 整数除法 `1/2=0` 为真、PG 允许在 `FROM` 子句给表列改名（`FROM t AS u(a, b)`）**：静态护栏不能按浮点算术证明常量条件为假，无列引用或涉及方言/类型转换/运算的 `WHERE` 条件默认按无限定拦截（仅对可证明为假的字面量白名单如 `1=0`、`NULL` 及非 SQLite 的 `FALSE` 例外）；MCP 投影分析只对能证明未改名的单一基础关系放行按列名掩码，其余来源默认整列遮蔽。
    - **v1 已知限制**：
      - PG 只支持 `sslmode=disable`；Redis 不支持 TLS；MongoDB 不支持 Staged Edit；ClickHouse Staged 是非原子 mutation（`mutations_sync=2`），Prod 写入需确认；Sidecar 模式没有取密通道（`NoSecrets`，需要凭据的连接返回 `HubError::Secret`），凭据连接只能在库模式下用。
-     - 有触发器的 SQLite 表不能被结构同步重建（计划在执行前被拒绝）；引用被重建表的视图不做检查。
-     - 跨引擎建表遇到未知类型（enum、tsvector、SQLite 无声明类型列等）或无法转换的默认值直接报错；PG `nextval()` 默认值被丢弃。
-     - MCP 只对能追溯到源列的结果列按列名掩码，别名 / 计算列整列遮蔽，UNION / CTE / 派生表等全部遮蔽；服务端视图改名的列无法识别。
-     - 已知副作用函数（`pg_terminate_backend`、`SLEEP`、`url()`、`load_extension` 等）使语句按写操作处理，名单不可能完整。
-     - Redis：Prod 下未知命令与脚本命令（EVAL / FCALL / SCRIPT / FUNCTION 等）拦截，驱动 Prod 使用命令白名单，`CONFIG GET` 敏感项拦截（驱动侧对值掩码）；建议给驱动账号配 Redis ACL。
-     - 含明文凭据的已存连接在加载时被隔离（`DbWorkbench::quarantined_connections()`），不会被发送或回写，需改为 Vault 引用后重新添加。
-     - ClickHouse 不跟随 HTTP 重定向（遇到 3xx 直接报错）。
-     - SQLite 只读语义：`config.read_only` 连接用 `SQLITE_OPEN_READ_ONLY` 打开，只读请求在 prepare 前经文本检查与 authorizer；只读请求在任何情况下都不建文件、不写库，demo 库由 mod-db 在首个请求前发一次可写的 `TestConnection` 懒初始化。
+     - SQLite 结构同步重建按独占驱动租约执行（开始前确认无活跃事务、绝不回滚他人事务、取消或清理失败时销毁子进程），保留 `sqlite_autoindex_*` 对应的表级 `UNIQUE` 约束；对含触发器、临时同名对象、`CHECK`、带 `ON DELETE/UPDATE` 等动作的 FK、生成列、`COLLATE`、`WITHOUT ROWID`/`STRICT`/`AUTOINCREMENT`、部分/表达式/排序索引或非声明序复合主键的表在删表前拒绝重建；引用被重建表的视图不做检查。
+     - `TruncateFirst` 仅在可证明源/目标不重叠时放行；当连接物理身份无法确定（含不同主机名/端口/隧道别名可能指向同一实例）时一律拒绝，提示改用 `Append` 或指向明确不同的库。
+     - 跨引擎建表遇到未知类型（enum、tsvector、SQLite 无声明类型列等）或无法转换的默认值直接报错；PG `nextval()` 默认值被丢弃；ClickHouse `ALIAS`/`MATERIALIZED` 列因 `TableSchema` 无法表达生成列语义，在 `DescribeTable` 返回 `unsupported`（`ListSchemas` 降级为仅表名）。
+     - MCP 需按连接显式开启 `mcp_enabled: true`（默认关闭，兼容旧配置反序列化）；未开启或 `ai_exclude` 的连接对列表和调用均不可见且与不存在连接返回一致的 `ERR_NOT_FOUND`。MCP 只对能证明未改名的单一基础关系放行按列名掩码，别名 / 计算列整列遮蔽，`FROM t AS u(a,b)` 列别名列表 / `JOIN` / 函数表 / `UNION` / CTE / 派生表等全部遮蔽；服务端视图改名的列无法识别。推荐给 MCP 启用的连接单独配置只读、最小权限数据库账号。
+     - 已知副作用函数（`pg_terminate_backend`、`SLEEP`、`url()`、`load_extension` 等）使语句按写操作处理，名单不可能完整；生产护栏对复杂 `WHERE` 条件采用保守白名单（列比较字面量、`IS NULL`、`IN (...)` 及白名单恒假字面量），无法静态证明受限的表达式在 Prod 下按全表写拦截。
+     - Redis：Prod 下未知命令与脚本命令（EVAL / FCALL / SCRIPT / FUNCTION 等）拦截，驱动 Prod 使用命令白名单，`CONFIG GET` 敏感项拦截（驱动侧对值掩码）；审计与 `drv-redis` 共用敏感参数规则（`masteruser` 及含 `pass`/`auth`/`secret`/`key`/`token` 的 `CONFIG SET`、`AUTH`、`HELLO ... AUTH`、`MIGRATE ... AUTH/AUTH2`、`ACL SETUSER`），stderr 截断行整体替换为 `[redacted] [truncated]`；建议给驱动账号配 Redis ACL。
+     - 保存、加载与 Hub 物化均按驱动严格校验连接 URL（拒绝非法格式、userinfo 及未允许查询项）；含明文凭据或非法 URL 的已存连接在加载时被隔离（`DbWorkbench::quarantined_connections()`），不会被发送或回写，需改为 Vault 引用后重新添加。
+     - ClickHouse 不跟随 HTTP 重定向（遇到 3xx 直接报错）；元数据 `query_rows` 按累计字节预算（`PAGE_BYTE_BUDGET`）限流，超限返回 `frame_too_large`。
+     - SQLite 只读语义：在驱动层，`config.read_only` 连接用 `SQLITE_OPEN_READ_ONLY` 打开，只读 `ExecuteQuery` 在 prepare 前经文本检查与 authorizer（含拒绝事务控制 `Transaction`/`Savepoint`），所有 `ListSchemas`/`DescribeTable` 元数据请求以只读方式打开，在任何情况下都不建文件、不写库；在 `mod-db` 层，MCP 与只读锁均以 `read_only=true` 发送元数据请求并拦截事务控制语句，内置 `demo-sqlite` 演示库由 `mod-db` 在首个非只读请求前发一次可写 `TestConnection` 懒初始化（其他连接不自动触发）。
    - **已知残留**：
-     - redis-rs / mongodb / tokio-postgres / mysql_async 内部各自保留密码的普通 `String` 副本，驱动无法擦除。
+     - redis-rs / mongodb / tokio-postgres / mysql_async 内部各自保留密码的普通 `String` 副本，驱动无法擦除；ClickHouse 缓存的 `reqwest::Client` 持有默认认证头（`X-ClickHouse-Key`）副本直至缓存淘汰或进程退出（标记为 sensitive 仅抑制 Debug 输出，未 zeroize）。
      - Redis 大回复（如 `LRANGE big 0 -1`）会先整体读入内存，redis-rs 不支持流式。
-     - MCP 的副作用函数名单与列来源掩码只是缓解措施，生产（尤其 MCP / AI 使用的身份）必须配只读、最小权限的数据库账号。
+     - MCP Token 比较采用 256 字节定长循环（不含额外密码学依赖）；MCP 的副作用函数名单与列来源掩码只是缓解措施，生产（尤其开启 `mcp_enabled` 的连接）必须配只读、最小权限的数据库账号。
 
 ---
 
