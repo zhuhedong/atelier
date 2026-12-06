@@ -1,6 +1,8 @@
 pub mod devtools;
+pub mod knowledge;
 pub mod launcher;
 pub mod settings;
+pub mod ssh;
 pub mod store;
 
 use atelier_protocol::EnvironmentLevel;

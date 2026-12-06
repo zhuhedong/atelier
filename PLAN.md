@@ -1,7 +1,7 @@
 # Atelier 完整开发计划与多智能体协同任务书 (`PLAN.md`)
 
 > **仓库地址**：`https://github.com/zhuhedong/atelier`
-> **最后更新**：2026-12-05
+> **最后更新**：2026-12-06
 > **目标**：打造 **macOS + Windows 双端原生 Rust 微内核个人工作台**（基于 **GPUI**），通过统一主壳聚合可按需动态下载的 Sidecar 应用（知识聚合 / SSH & 4A 终端 / 数据库工作室 + 6 大动态驱动 / RDP 远程桌面），保持零重型依赖膨胀、离线可用与企业级安全隐私边界。
 
 ---
@@ -58,7 +58,7 @@
 | ✅ | `crates/atelier-db-proto` | RFC-04 统一动态驱动协议：`DriverCapabilities`、无损 `DbValue`、`TableSchema`/`StagedRowEdit`/`SessionProcessInfo`/`KvEntryDetail`、`DbDriverRequest`/`DbDriverResponse` 帧编解码（Track A：`Sessions` 改为结构体变体 `Sessions { sessions }`，全部 13 个请求 + 10 个响应变体帧往返测试） | 已通过 |
 | ✅ | `crates/mod-knowledge` | 多 Space 文件优先 `.md` + 内嵌 `rusqlite` FTS5 CJK 一元/二元分词索引 + 字段加权 + RRF 混合检索、5 色 Text-Quote 划线、`atelier:ssh`/`atelier:db` Runbook 解析、SSRF 防护网页采集（微信/GitHub API/通用正文）、`roxmltree` RSS/OPML 与 `primed` 防洪峰、RAG、本地 MCP、Sidecar 入口 | 已通过 |
 | ✅ | `crates/mod-ssh` | `SshAssetStore` + 只读 `~/.ssh/config` 解析 + 4A Web Portal URI 解析、RFC 6238 TOTP、ANSI 剥离 4A Expect 自动应答状态机、高危命令 `SafetyGuard`、Xshell Highlight Sets、3 层防护多终端广播、`russh-sftp` + `<5MiB` mtime 校验 + Zmodem (`rz`/`sz`) 探测、`/proc` 监控解析（4A 自动静默）+ 脱敏日志、真实 `portable-pty` + `alacritty_terminal` 本地终端、真实 `russh 0.66` (`ring` + Legacy 算法开关 + TOFU) 与 `TunnelBroker` | 已通过 |
-| ✅ | `crates/atelier-desktop` | GPUI 正式主壳基础框架（Top Bar / Activity Rail / 总启动台 + 项目卡片 / `Ctrl+Shift+K` & `Cmd+K` 命令面板 / 开发微工具 / 模块市场 / 设置：Vault·AI·网络·进程诊断与任务中心 / 知识库与 SSH 占位槽位） | 已构建 |
+| ✅ | `crates/atelier-desktop` | GPUI 正式主壳（Top Bar / Activity Rail / 总启动台 + 项目卡片 / `Ctrl+Shift+K` & `Cmd+K` 命令面板 / **Track C 知识聚合正式视图 + SSH & 4A 终端正式视图 + Runbook 跨模块联动** / 开发微工具 / 模块市场 / 设置：Vault·AI·网络·进程诊断与任务中心） | 已通过（7 单测 + 构建） |
 | ✅ | `crates/mod-db` | Track A 数据库工作室主控（零重驱动）：`DriverHub`（定位 / `DriverInstaller` 热安装 / `SidecarProcessGuard` 拉起 / 握手 / 串行请求 / 超时与杀进程取消 / 凭据与隧道注入 / 能力预检）、`DbWorkbench` 门面、`safety`（拆分器 / 分类 / 护栏 / JSONL 审计 / 脱敏 / Row Inspector）、`schema_diff`（类型 / DDL / Structure Diff & Sync / Data Diff / Transfer）、`ai_sql`、`devkit`（代码生成 / Faker / 导出 / ER 图 / 只读 MCP）、KV 与文档工具、Sidecar 入口 | 已通过 |
 | ✅ | `crates/drivers/drv-common` | 驱动共享层：`DbDriver::handle(req, &Secrets)`：serve 把凭据移入 Secrets、对 executed_sql 与错误做 redact、响应编码按帧上限截止；另有 `run_main`、错误码 `codes`、`params`、`sqltext` 词法、`paging::plan_page`、`redact`、`testkit` | 已通过 |
 | ✅ | `crates/drivers/drv-sqlite` | `rusqlite 0.34`（bundled + `column_decltype`）：执行 / 分页 / 引擎级只读（只读打开 + prepare 前 authorizer）、PK/复合 FK/索引/视图内省、Staged 乐观锁提交、确定性 Demo 库（5 表 303 行） | 已通过（含 `tests/e2e_mod_db.rs` 端到端验收） |
@@ -133,28 +133,33 @@
 
 ---
 
-### Track C：`atelier-desktop` UI 集成 — 知识聚合 & SSH 终端（含跨模块联动）
-- **依赖**：`mod-knowledge`、`mod-ssh`（✅ 均已就绪，可立即开工！）
+### Track C：`atelier-desktop` UI 集成 — 知识聚合 & SSH 终端（含跨模块联动） — ✅ 已完成（分支 `feat/track-c-ui-knowledge-ssh`）
+- **依赖**：`mod-knowledge`、`mod-ssh`（✅ 均已就绪）
 - **独占文件**：
   - `crates/atelier-desktop/src/views/knowledge.rs`
   - `crates/atelier-desktop/src/views/ssh.rs`
-- **协调文件**（尽量将状态封装进各自子结构体 `KnowledgeViewState` / `SshViewState` 减少对 `app.rs` 改动）：
-  - `crates/atelier-desktop/Cargo.toml`（添加 `mod-knowledge`、`mod-ssh`）
-  - `crates/atelier-desktop/src/app.rs` & `crates/atelier-desktop/src/views/mod.rs`
+- **协调文件**（状态已封装在 `KnowledgeViewState` / `SshViewState`）：
+  - `crates/atelier-desktop/Cargo.toml`（添加 `mod-knowledge`、`mod-ssh` 及纯 Rust `russh` `ring` 特性）
+  - `crates/atelier-desktop/src/app.rs` & `crates/atelier-desktop/src/views/mod.rs` & `crates/atelier-desktop/src/views/launcher.rs`（移除占位槽位）
 - **核心任务清单**：
-  - [ ] **知识聚合正式视图 (`views/knowledge.rs`)**：
-    - [ ] 接入真实 `mod_knowledge::KnowledgeIndex`（首次启动自动初始化 starter Space 含 Runbook 与 `ai_exclude` 示例笔记）；
-    - [ ] 仿 `zhi-stack` 经典三栏布局：左栏 Space/类型/标签筛选 + 中栏 CJK 加权秒搜与文档列表 + 右栏实时 Markdown 编辑器/预览与 5 色划线面板；
-    - [ ] URL 一键采集抽屉（调用 `SourceExtractor` 支持微信/GitHub/网页 + 剪贴板 HTML 兜底）与 RSS 订阅源管理（展示 `primed` 状态）；
-    - [ ] **可执行 Runbook 跨模块派发**：点击 `atelier:ssh` 代码块「▶ 发往 SSH」直接切换到 SSH 视图并**填入底部 Compose Bar（绝不自动回车）**；点击 `atelier:db` 代码块「▶ 在 DB 打开」填入数据库 SQL 编辑器；
-    - [ ] 远程 AI RAG 问答抽屉（显式标识已过滤 `ai_exclude` 隐私文档并展示引用来源）。
-  - [ ] **SSH & 4A 终端正式视图 (`views/ssh.rs`)**：
-    - [ ] 左侧分组资产树（接入 `SshAssetStore`：4A UGate 网关模板、虚拟目标主机卡片、`env=prod` 红色警戒色带、一键只读导入本机 `~/.ssh/config`）；
-    - [ ] 中央真实交互式终端渲染区：开箱即用的**本地 Shell（`LocalTerminalSession`：`portable-pty` + `alacritty_terminal` 实时刷新渲染）** + 远程 SSH / 4A Expect+TOTP 会话 Tab + 实时 Highlight Set 日志着色；
-    - [ ] 底部 **Xshell Compose Bar**（多行输入 + 发送当前/广播组 + 高危命令 `SafetyGuard` 红条确认弹窗）；
-    - [ ] **多终端同步广播开关与顶部醒目横幅**（混入 `prod` 变红并强确认、单窗静音、总闸急停）；
-    - [ ] **Quick Command Bar**（直接从 `mod-knowledge` 的 `atelier:ssh` Runbook 同源读取！）；
-    - [ ] 轻量服务器监控状态条（4A 主机显式展示「防审计静默」）+ SFTP / Zmodem 侧栏与双栏切换面板。
+  - [x] **知识聚合正式视图 (`views/knowledge.rs`)**：
+    - [x] 接入真实 `mod_knowledge::KnowledgeIndex`（首次启动自动初始化 starter Space 含 Runbook 与 `ai_exclude` 示例笔记，派生 SQLite 索引独立存放在 `cache_dir/knowledge/<id>.db`）；
+    - [x] 仿 `zhi-stack` 经典三栏布局：左栏多 Space 切换/新建与类型/标签/项目筛选 + 中栏 CJK 加权秒搜与文档卡片列表 + 右栏实时 Markdown 阅读/编辑、5 色 Text-Quote Anchoring 划线面板、版本历史、双向链接与 `.zip` 导出；
+    - [x] URL 一键采集抽屉（调用 `IngestEngine` / `SourceExtractor` 支持微信/GitHub/网页，含 SSRF 守卫 + 剪贴板 HTML 兜底）与 RSS/OPML 订阅源管理（展示 `primed` 防洪峰状态，HTTP 重定向逐跳 SSRF 校验）；
+    - [x] **可执行 Runbook 跨模块派发**：点击 `atelier:ssh` 代码块「▶ 发往 SSH」直接切换到 SSH 视图并**仅填入底部 Compose Bar（绝不自动回车）**；点击 `atelier:db` 代码块「▶ 在 DB 打开」暂存 SQL (`pending_db_sql`) 并复制到剪贴板待 Track D 数据库工作台打开；
+    - [x] 远程 AI RAG 问答抽屉（显式红条标识已硬过滤 `ai_exclude` 隐私文档、全空间隐私文档时禁止出网、通过 Vault `PermissionScope::RemoteAi` 最小权限取密，展示 `[cite:doc_id:line]` 可跳转引用来源与离线 RRF 预览）。
+  - [x] **SSH & 4A 终端正式视图 (`views/ssh.rs`)**：
+    - [x] 左侧分组资产树（接入 `SshAssetStore` 持久化至 `ssh_assets.toml`：4A UGate 网关模板、虚拟目标主机卡片、`env=prod` 红色警戒色带、内联新增主机、4A Portal URI 拉起且临时 token 仅驻内存 `Zeroizing` 不落盘、一键只读去重导入本机 `~/.ssh/config`）；
+    - [x] 中央真实交互式终端渲染区：开箱即用的**本地 Shell（`LocalTerminalSession`：`portable-pty` + `alacritty_terminal` 按字节增量低开销刷新渲染）** + 纯 Rust `russh` 远程 SSH / 4A Expect+TOTP+MFA 交互会话 Tab（TOFU 指纹校验 + 脱敏日志 `SessionLogger`）+ 实时 Highlight Set 日志着色；
+    - [x] 底部 **Xshell Compose Bar**（多行输入 + 发送当前/广播组 + 高危命令与 `prod` 广播 `SafetyGuard` 红条二次确认栏）；
+    - [x] **多终端同步广播开关与顶部醒目横幅**（3 层 `BroadcastCoordinator` 护栏：混入 `prod` 变红强确认、4A 未 `ShellReady` 自动跳过、单 Tab 静默、总闸急停）；
+    - [x] **Quick Command Bar**（直接从 `app.knowledge.ssh_quick_commands()` 同源读取 `atelier:ssh` Runbook，点击仅填入 Compose Bar 不自动回车）；
+    - [x] 轻量服务器监控状态条（4A 主机经 `should_enable_monitor_probe` 显式展示「4A 防审计静默：已禁后台 `/proc` 探针」，普通主机支持手动低频 `/proc` 探针）+ SFTP 侧栏（OSC 7 跟随）/ 双栏切换面板（`SftpRemoteClient` 列目录、`< 5 MiB` 在线配置编辑与 `mtime` 乐观锁回写、`TransferQueue`）+ Zmodem (`rz`/`sz`) 触发横幅。
+- **验收结果（2026-12-06，`aarch64-apple-darwin`）**：
+  - `cargo test --workspace --locked`：**428 passed / 0 failed / 10 ignored**（含 `atelier-desktop` 新增 7 项 Track C 单测：Runbook 参数/代码块解析、CJK Text-Quote 划线重锚、多 Space/RSS 持久化与隐私筛选、`~/.ssh/config` 去重导入、Highlight Set UTF-8 切片、`SafetyGuard` + 3 层广播红线、4A `/proc` 静默 + 真实本地 PTY 回显）；
+  - `cargo clippy --workspace --all-targets --locked`：`atelier-desktop` **0 警告**（仅保留历史 `atelier-ipc` 2 条与 `poc-gpui` 1 条 `chunks_exact` 基线警告）；
+  - `cargo build -p atelier-desktop --locked`：通过；跨目标依赖核查（`aarch64-apple-darwin` 与 `x86_64-pc-windows-msvc`）均 **0 `aws-lc-rs` / 0 `openssl-sys`**。
+  - **未覆盖项（留待桌面手工实机验证）**：本轮在无头 CLI 环境完成编译与单测，尚未在桌面 GUI 窗口中目视核验 GPUI 排版细节，也未对真实远端 4A UGate 服务器/远程 SFTP 主机执行联调。
 
 ---
 
