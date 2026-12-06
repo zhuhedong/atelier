@@ -149,12 +149,19 @@ impl Cmp<'_> {
         self.o.source_dialect == self.o.target_dialect
     }
 
+    fn cmp_default(&self, expr: &str) -> String {
+        match self.o.target_dialect {
+            Some(d) => normalize_default(&super::types::native_default(expr, d)),
+            None => normalize_default(expr),
+        }
+    }
+
     fn column_differs(&self, s: &ColumnDef, t: &ColumnDef) -> bool {
         !self.same_type(&s.data_type, &t.data_type)
             || !self.same_nullable(s, t)
             || (self.compare_defaults()
-                && s.default_expr.as_deref().map(normalize_default)
-                    != t.default_expr.as_deref().map(normalize_default))
+                && s.default_expr.as_deref().map(|e| self.cmp_default(e))
+                    != t.default_expr.as_deref().map(|e| self.cmp_default(e)))
             || (self.o.compare_comments
                 && s.comment.as_deref().unwrap_or("") != t.comment.as_deref().unwrap_or(""))
     }
@@ -1008,5 +1015,25 @@ mod tests {
         assert!(!diff.is_empty());
         let plan = plan_structure_sync(&diff, Dialect::MySql);
         assert!(plan.errors[0].contains("tsvector"), "{:?}", plan.errors);
+    }
+
+    #[test]
+    fn mysql_same_dialect_diff_converges_on_escaped_and_parenthesized_defaults() {
+        let mut t = table(
+            "settings",
+            vec![
+                col("id", "bigint", false, true),
+                col("path", "varchar(64)", false, false),
+                col("note", "text", true, false),
+            ],
+        );
+        t.columns[1].default_expr = Some(r"'C:\\root'".into());
+        t.columns[2].default_expr = Some("('word')".into());
+        let diff = diff_schemas(
+            &[t.clone()],
+            &[t],
+            &DiffOptions::between(Dialect::MySql, Dialect::MySql),
+        );
+        assert!(diff.is_empty(), "{diff:?}");
     }
 }

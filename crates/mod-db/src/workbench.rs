@@ -1107,9 +1107,19 @@ async fn sqlite_check_rebuild_definition(
         "VIRTUAL",
         "ASC",
         "DESC",
-        "CONSTRAINT",
     ];
+    let bad_constraint = toks.iter().enumerate().any(|(i, t)| {
+        t.kind == Tok::Word
+            && t.is_word(sql, "CONSTRAINT")
+            && !(toks
+                .get(i + 1)
+                .is_some_and(|n| matches!(n.kind, Tok::Word | Tok::QuotedIdent))
+                && toks
+                    .get(i + 2)
+                    .is_some_and(|f| f.kind == Tok::Word && f.is_word(sql, "FOREIGN")))
+    });
     if unclosed
+        || bad_constraint
         || toks
             .iter()
             .any(|t| t.kind == Tok::Word && unsupported.iter().any(|kw| t.is_word(sql, kw)))

@@ -509,12 +509,20 @@ fn convert_default(
 }
 
 /// MySQL introspection can give back strings escaped for the default SQL
-/// mode. Re-encode them before executing on another session.
+/// mode. Re-encode them before executing on another session, preserving any
+/// outer parentheses (required by MySQL 8.0 expression defaults on TEXT/JSON).
 pub(super) fn native_default(expr: &str, d: Dialect) -> String {
+    let trimmed = expr.trim();
+    let inner = unwrap_parens(trimmed);
     if d == Dialect::MySql
-        && let Some(value) = parse_quoted(unwrap_parens(expr), d)
+        && let Some(value) = parse_quoted(inner, d)
     {
-        return d.string_literal(&value);
+        let rendered = d.string_literal(&value);
+        return if inner != trimmed {
+            format!("({rendered})")
+        } else {
+            rendered
+        };
     }
     expr.to_owned()
 }
@@ -868,6 +876,21 @@ mod tests {
         }
         let native = conv(MySql, "text", Some(r"'C:\\root'"), MySql).unwrap();
         assert_eq!(native.default_expr, Some(MySql.string_literal(r"C:\root")));
+        // MySQL 8.0 TEXT/JSON defaults require outer parentheses around expressions/literals.
+        assert_eq!(
+            conv(MySql, "text", Some("('word')"), MySql)
+                .unwrap()
+                .default_expr
+                .as_deref(),
+            Some("('word')")
+        );
+        assert_eq!(
+            conv(MySql, "text", Some(r"('C:\\root')"), MySql)
+                .unwrap()
+                .default_expr
+                .as_deref(),
+            Some("(_utf8mb4 X'433a5c726f6f74')")
+        );
         let ok =
             |from, ty: &str, def: &str, to| conv(from, ty, Some(def), to).unwrap().default_expr;
         assert_eq!(

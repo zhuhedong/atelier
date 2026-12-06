@@ -1612,6 +1612,7 @@ async fn s25_sqlite_rebuild_preserves_composite_unique() {
             .await
             .is_err()
     );
+    assert_eq!(foreign_keys_on(&env).await, DbValue::Int64(1));
     env.close().await;
 }
 
