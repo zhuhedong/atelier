@@ -106,14 +106,12 @@ impl MySqlDriver {
             }
             DbDriverRequest::ListSchemas { config } => {
                 let s = self.pool.get(&config, secrets).await?;
-                let (databases, tables) = introspect::list_schemas(&mut s.conn).await?;
+                let (databases, tables) = introspect::list_schemas(s).await?;
                 DbDriverResponse::Schemas { databases, tables }
             }
             DbDriverRequest::DescribeTable { config, table } => {
                 let s = self.pool.get(&config, secrets).await?;
-                DbDriverResponse::TableDetail(
-                    introspect::describe_table(&mut s.conn, &table).await?,
-                )
+                DbDriverResponse::TableDetail(introspect::describe_table(s, &table).await?)
             }
             DbDriverRequest::ExecuteQuery {
                 config,
