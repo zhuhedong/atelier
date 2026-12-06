@@ -10,6 +10,15 @@
 //! - `busy_timeout_ms` (default 5000).
 //!
 //! Every connection runs `PRAGMA foreign_keys = ON`.
+//!
+//! Read-only access uses a separate connection opened with `SQLITE_OPEN_READ_ONLY`, which never
+//! creates the file or its directories and never seeds demo data (a missing file is
+//! `connection_failed`). That is the case for every request on a `config.read_only` connection,
+//! and for a read-only `ExecuteQuery` on a write-capable config whose connection is not open yet.
+//! Exception: a write-capable `demo_seed` config is initialised on its write-capable connection
+//! even by a read-only request (the demo database is driver-generated sample data, and `mod-db`
+//! reads it first through read-only DataGrid / MCP queries); the statement itself still runs
+//! under the read-only checks.
 
 use atelier_db_proto::ConnectionConfig;
 use drv_common::{DriverError, DriverResult, Secrets, codes, params};
@@ -29,16 +38,19 @@ pub struct OpenOptions {
     pub create_if_missing: bool,
     pub demo_seed: bool,
     pub busy_timeout_ms: u64,
+    /// Open with `SQLITE_OPEN_READ_ONLY`: no file creation, no demo seeding.
+    pub read_only: bool,
 }
 
 impl OpenOptions {
-    pub fn from_config(cfg: &ConnectionConfig) -> DriverResult<Self> {
+    pub fn from_config(cfg: &ConnectionConfig, read_only: bool) -> DriverResult<Self> {
         let p = &cfg.params;
         Ok(Self {
             path: params::required(p, "path")?.trim().to_string(),
             create_if_missing: params::flag(p, "create_if_missing"),
             demo_seed: params::flag(p, "demo_seed"),
             busy_timeout_ms: params::parse_or(p, "busy_timeout_ms", DEFAULT_BUSY_TIMEOUT_MS)?,
+            read_only,
         })
     }
 }
@@ -48,12 +60,23 @@ fn connection_failed(e: impl std::fmt::Display) -> DriverError {
 }
 
 pub fn open(o: &OpenOptions) -> DriverResult<Connection> {
+    let mode = if o.read_only {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    };
     let conn = if o.path == MEMORY_PATH {
-        Connection::open_in_memory().map_err(connection_failed)?
+        Connection::open_in_memory_with_flags(mode | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+            .map_err(connection_failed)?
     } else {
         let path = Path::new(&o.path);
-        let create = o.create_if_missing || o.demo_seed;
+        let create = !o.read_only && (o.create_if_missing || o.demo_seed);
         if !path.exists() {
+            if o.read_only {
+                return Err(connection_failed(
+                    "database file does not exist (read-only access never creates it)",
+                ));
+            }
             if !create {
                 return Err(connection_failed(
                     "database file does not exist (set create_if_missing=true to create it)",
@@ -63,7 +86,7 @@ pub fn open(o: &OpenOptions) -> DriverResult<Connection> {
                 std::fs::create_dir_all(parent).map_err(connection_failed)?;
             }
         }
-        let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut flags = mode | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         if create {
             flags |= OpenFlags::SQLITE_OPEN_CREATE;
         }
@@ -78,27 +101,40 @@ pub fn open(o: &OpenOptions) -> DriverResult<Connection> {
         r.get::<_, i64>(0)
     })
     .map_err(connection_failed)?;
-    if o.demo_seed {
+    if o.demo_seed && !o.read_only {
         crate::demo::seed_if_empty(&conn).map_err(query_failed)?;
     }
     Ok(conn)
 }
 
-/// Connections keyed by `drv_common::params::cache_key`.
+/// Connections keyed by `drv_common::params::cache_key` plus the read-only open mode.
 #[derive(Default)]
 pub struct ConnCache {
-    conns: HashMap<u64, Connection>,
+    conns: HashMap<(u64, bool), Connection>,
 }
 
 impl ConnCache {
-    pub fn get(&mut self, cfg: &ConnectionConfig) -> DriverResult<&mut Connection> {
-        let key = params::cache_key(cfg, &Secrets::default());
+    /// Connection for `cfg`. `cfg.read_only` always gets the read-only connection. A read-only
+    /// request on a write-capable config reuses its write-capable connection when that is
+    /// already open, or when the config is a `demo_seed` one (see the module docs); callers
+    /// enforce read-only per statement. Otherwise a read-only connection is opened.
+    pub fn get(
+        &mut self,
+        cfg: &ConnectionConfig,
+        read_only: bool,
+    ) -> DriverResult<&mut Connection> {
+        let base = params::cache_key(cfg, &Secrets::default());
+        let open_read_only = cfg.read_only
+            || (read_only
+                && !self.conns.contains_key(&(base, false))
+                && !params::flag(&cfg.params, "demo_seed"));
+        let key = (base, open_read_only);
         if self.conns.len() >= MAX_CACHED && !self.conns.contains_key(&key) {
             self.conns.clear();
         }
         Ok(match self.conns.entry(key) {
             Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(v) => v.insert(open(&OpenOptions::from_config(cfg)?)?),
+            Entry::Vacant(v) => v.insert(open(&OpenOptions::from_config(cfg, key.1)?)?),
         })
     }
 

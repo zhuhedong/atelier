@@ -95,10 +95,10 @@ impl SqliteDriver {
         match req {
             DbDriverRequest::TestConnection { config } => self.test_connection(&config, started),
             DbDriverRequest::ListSchemas { config } => {
-                introspect::list_schemas(self.conns.get(&config)?)
+                introspect::list_schemas(self.conns.get(&config, false)?)
             }
             DbDriverRequest::DescribeTable { config, table } => {
-                let conn = self.conns.get(&config)?;
+                let conn = self.conns.get(&config, false)?;
                 Ok(DbDriverResponse::TableDetail(introspect::describe(
                     conn, &table,
                 )?))
@@ -110,9 +110,9 @@ impl SqliteDriver {
                 offset,
                 read_only,
             } => {
-                let conn = self.conns.get(&config)?;
-                let page =
-                    query::execute(conn, &sql, limit, offset, read_only || config.read_only)?;
+                let read_only = read_only || config.read_only;
+                let conn = self.conns.get(&config, read_only)?;
+                let page = query::execute(conn, &sql, limit, offset, read_only)?;
                 Ok(DbDriverResponse::QueryResult(page))
             }
             DbDriverRequest::ApplyStagedEdits {
@@ -126,7 +126,7 @@ impl SqliteDriver {
                         "connection is read-only; staged edits are disabled",
                     ));
                 }
-                staged::apply(self.conns.get(&config)?, &edits, dry_run)
+                staged::apply(self.conns.get(&config, false)?, &edits, dry_run)
             }
             other => Ok(drv_common::unsupported(DRIVER_ID, &other)),
         }
@@ -137,7 +137,7 @@ impl SqliteDriver {
         config: &ConnectionConfig,
         started: Instant,
     ) -> DriverResult<DbDriverResponse> {
-        let conn = self.conns.get(config)?;
+        let conn = self.conns.get(config, false)?;
         let version: String = conn
             .query_row("SELECT sqlite_version()", [], |r| r.get(0))
             .map_err(connect::query_failed)?;

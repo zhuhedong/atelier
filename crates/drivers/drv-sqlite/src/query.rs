@@ -6,8 +6,11 @@
 //! offset is always `offset + rows.len()`.
 //!
 //! Read-only (`read_only` or `config.read_only`): `ATTACH` / `DETACH` / `VACUUM` (incl.
-//! `VACUUM INTO`) and setting/side-effect `PRAGMA`s are rejected up front, then any statement for
-//! which `sqlite3_stmt_readonly` is false; the statement runs under `PRAGMA query_only = ON`.
+//! `VACUUM INTO`) and setting/side-effect `PRAGMA`s are rejected lexically **before** prepare
+//! (some PRAGMAs take effect while being prepared), and an SQLite authorizer installed for the
+//! duration of the request denies the same actions plus every write during prepare; then any
+//! statement for which `sqlite3_stmt_readonly` is false is rejected, and the statement runs under
+//! `PRAGMA query_only = ON`.
 
 use crate::connect::query_failed;
 use crate::value::{self, DeclKind};
@@ -16,6 +19,7 @@ use drv_common::paging::{self, PAGE_BYTE_BUDGET};
 use drv_common::sqltext::{self, Flavor, TokenKind};
 use drv_common::{DriverError, DriverResult, codes, elapsed_ms, redact};
 use rusqlite::fallible_iterator::FallibleIterator;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Batch, Connection, Statement};
 use std::time::Instant;
 
@@ -80,6 +84,51 @@ impl Drop for QueryOnly<'_> {
     }
 }
 
+/// Read-only authorizer (installed for one request, removed on drop): denies writes, schema
+/// changes, `ATTACH` / `DETACH` and PRAGMAs that are not plain reads, at prepare time.
+struct ReadOnlyAuthorizer<'c> {
+    conn: &'c Connection,
+}
+
+impl<'c> ReadOnlyAuthorizer<'c> {
+    fn install(conn: &'c Connection) -> Self {
+        conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Select
+            | AuthAction::Read { .. }
+            | AuthAction::Function { .. }
+            | AuthAction::Recursive
+            | AuthAction::Transaction { .. }
+            | AuthAction::Savepoint { .. } => Authorization::Allow,
+            AuthAction::Pragma {
+                pragma_name,
+                pragma_value,
+            } if pragma_allowed_read_only(pragma_name, pragma_value.is_some()) => {
+                Authorization::Allow
+            }
+            _ => Authorization::Deny,
+        }));
+        Self { conn }
+    }
+}
+
+impl Drop for ReadOnlyAuthorizer<'_> {
+    fn drop(&mut self) {
+        self.conn
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    }
+}
+
+/// `true` for PRAGMAs that only read: bare names except side-effect ones, and the table
+/// argument pragmas (`PRAGMA x = v` and `PRAGMA x(v)` look the same to the authorizer).
+fn pragma_allowed_read_only(name: &str, has_arg: bool) -> bool {
+    let name = name.to_ascii_lowercase();
+    if has_arg {
+        READ_PRAGMAS_WITH_ARG.contains(&name.as_str())
+    } else {
+        !SIDE_EFFECT_PRAGMAS.contains(&name.as_str())
+    }
+}
+
 /// Prepares exactly one statement from `sql`; a second statement (even one that fails to
 /// prepare) is `invalid_request`.
 fn prepare_single<'c>(conn: &'c Connection, sql: &str) -> DriverResult<Statement<'c>> {
@@ -122,14 +171,11 @@ fn pragma_is_read(body: &str) -> bool {
     let has_arg = toks
         .get(name_at + 1)
         .is_some_and(|t| t.kind == TokenKind::Punct(b'('));
-    if has_arg {
-        READ_PRAGMAS_WITH_ARG.contains(&name.as_str())
-    } else {
-        !SIDE_EFFECT_PRAGMAS.contains(&name.as_str())
-    }
+    pragma_allowed_read_only(&name, has_arg)
 }
 
-fn check_read_only(stmt: &Statement<'_>, body: &str) -> DriverResult<()> {
+/// Lexical read-only checks that must happen before the statement is prepared.
+fn check_read_only_text(body: &str) -> DriverResult<()> {
     match sqltext::first_keyword(body, F).as_deref() {
         Some(kw @ ("ATTACH" | "DETACH" | "VACUUM")) => {
             return Err(violation(&format!("{kw} is not allowed in read-only mode")));
@@ -141,6 +187,10 @@ fn check_read_only(stmt: &Statement<'_>, body: &str) -> DriverResult<()> {
         }
         _ => {}
     }
+    Ok(())
+}
+
+fn check_read_only(stmt: &Statement<'_>) -> DriverResult<()> {
     if !stmt.readonly() {
         return Err(violation(
             "statement writes to the database (read-only mode)",
@@ -171,20 +221,31 @@ pub fn execute(
     if body.is_empty() {
         return Err(invalid("empty statement"));
     }
-    // Declared before the statement so it is dropped (restored) after it.
+    if read_only {
+        check_read_only_text(body)?;
+    }
+    // Declared before the statement so they are dropped (authorizer removed, then query_only
+    // restored) after it.
     let _query_only = if read_only {
         Some(QueryOnly::enable(conn)?)
     } else {
         None
     };
-    let mut stmt = prepare_single(conn, body)?;
+    let _authorizer = read_only.then(|| ReadOnlyAuthorizer::install(conn));
+    let mut stmt = prepare_single(conn, body).map_err(|e| {
+        if read_only && e.message.contains("not authorized") {
+            violation("statement is not allowed in read-only mode")
+        } else {
+            e
+        }
+    })?;
     if stmt.parameter_count() > 0 {
         return Err(invalid(
             "bound parameters are not supported by ExecuteQuery",
         ));
     }
     if read_only {
-        check_read_only(&stmt, body)?;
+        check_read_only(&stmt)?;
     }
     let before = conn.total_changes();
     let mut page = QueryResultPage {
@@ -280,7 +341,7 @@ fn collect_rows(
 #[cfg(test)]
 mod tests {
     use crate::testutil::*;
-    use atelier_db_proto::{DbDriverResponse, DbValue};
+    use atelier_db_proto::{DbDriverRequest, DbDriverResponse, DbValue};
     use drv_common::codes;
 
     const SETUP: &str = "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT, flag BOOLEAN, \
@@ -550,5 +611,195 @@ mod tests {
             assert!(!message.contains("hunter2"), "{message}");
         })
         .await;
+    }
+
+    fn scalar(resp: DbDriverResponse) -> DbValue {
+        page(resp).rows.remove(0).remove(0)
+    }
+
+    #[tokio::test]
+    async fn read_only_pragma_assignments_do_not_change_the_cached_connection() {
+        let dir = TempDir::new();
+        let path = dir.file("pragma.sqlite");
+        run(|mut c| async move {
+            let f = cfg(&[("path", &path), ("create_if_missing", "1")]);
+            sql_ok(&mut c, &f, "CREATE TABLE t(id INTEGER PRIMARY KEY)").await;
+            let read = |name: &str| exec(&f, &format!("PRAGMA {name}"), true);
+            assert_eq!(
+                scalar(c.call(&read("foreign_keys")).await.unwrap()),
+                DbValue::Int64(1)
+            );
+            assert_eq!(
+                scalar(c.call(&read("recursive_triggers")).await.unwrap()),
+                DbValue::Int64(0)
+            );
+            for sql in [
+                "PRAGMA foreign_keys = OFF",
+                "PRAGMA main.foreign_keys = 0",
+                "PRAGMA \"foreign_keys\" = false",
+                "PRAGMA foreign_keys(0)",
+                "pragma Foreign_Keys=off",
+                "PRAGMA recursive_triggers = ON",
+                "PRAGMA ignore_check_constraints = ON",
+            ] {
+                let resp = c.call(&exec(&f, sql, true)).await.unwrap();
+                assert_eq!(err_code(&resp), codes::READ_ONLY_VIOLATION, "{sql}");
+                assert_eq!(
+                    scalar(c.call(&read("foreign_keys")).await.unwrap()),
+                    DbValue::Int64(1),
+                    "{sql} changed foreign_keys on the cached connection"
+                );
+                assert_eq!(
+                    scalar(c.call(&read("recursive_triggers")).await.unwrap()),
+                    DbValue::Int64(0),
+                    "{sql}"
+                );
+                assert_eq!(
+                    scalar(c.call(&read("ignore_check_constraints")).await.unwrap()),
+                    DbValue::Int64(0),
+                    "{sql}"
+                );
+            }
+            // The same connection still accepts writes and read PRAGMAs afterwards.
+            sql_ok(&mut c, &f, "INSERT INTO t VALUES (1)").await;
+            let p = page(
+                c.call(&exec(&f, "PRAGMA table_info(t)", true))
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(p.rows.len(), 1);
+        })
+        .await;
+    }
+
+    fn file_state(path: &str) -> Option<Vec<u8>> {
+        std::fs::read(path).ok()
+    }
+
+    #[tokio::test]
+    async fn read_only_requests_never_create_or_seed_files() {
+        let dir = TempDir::new();
+        let missing = dir.file("sub/missing.sqlite");
+        let empty = dir.file("empty.sqlite");
+        rusqlite::Connection::open(&empty)
+            .unwrap()
+            .execute_batch("PRAGMA user_version = 0")
+            .unwrap();
+        let empty_before = file_state(&empty);
+        run(|mut c| async move {
+            // A read-only request never creates the file of a create_if_missing config.
+            let f = cfg(&[("path", &missing), ("create_if_missing", "1")]);
+            let resp = c.call(&exec(&f, "SELECT 1", true)).await.unwrap();
+            assert_eq!(err_code(&resp), codes::CONNECTION_FAILED);
+            // Neither does any request on a read-only connection, demo or not.
+            for extra in [("create_if_missing", "1"), ("demo_seed", "1")] {
+                let mut locked = cfg(&[("path", &missing), extra]);
+                locked.read_only = true;
+                for req in [
+                    DbDriverRequest::TestConnection {
+                        config: locked.clone(),
+                    },
+                    DbDriverRequest::ListSchemas {
+                        config: locked.clone(),
+                    },
+                    exec(&locked, "SELECT 1", false),
+                ] {
+                    let resp = c.call(&req).await.unwrap();
+                    assert_eq!(err_code(&resp), codes::CONNECTION_FAILED, "{extra:?}");
+                }
+            }
+            assert!(!std::path::Path::new(&missing).exists());
+            assert!(!std::path::Path::new(&missing).parent().unwrap().exists());
+
+            // An existing empty database behind a read-only demo connection is opened with
+            // SQLITE_OPEN_READ_ONLY: not seeded, writes fail, file untouched.
+            let mut locked = cfg(&[("path", &empty), ("demo_seed", "1")]);
+            locked.read_only = true;
+            match c
+                .call(&DbDriverRequest::ListSchemas {
+                    config: locked.clone(),
+                })
+                .await
+                .unwrap()
+            {
+                DbDriverResponse::Schemas { tables, .. } => assert!(tables.is_empty()),
+                other => panic!("unexpected {other:?}"),
+            }
+            let p = page(
+                c.call(&exec(&locked, "SELECT count(*) FROM sqlite_schema", false))
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(p.rows[0][0], DbValue::Int64(0));
+            let resp = c
+                .call(&exec(&locked, "CREATE TABLE x(a)", false))
+                .await
+                .unwrap();
+            assert_eq!(err_code(&resp), codes::READ_ONLY_VIOLATION);
+            // A read-only request on a plain write-capable config does not touch it either.
+            let plain = cfg(&[("path", &empty)]);
+            let p = page(
+                c.call(&exec(&plain, "SELECT count(*) FROM sqlite_schema", true))
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(p.rows[0][0], DbValue::Int64(0));
+            assert_eq!(
+                file_state(&empty),
+                empty_before,
+                "read-only access modified the file"
+            );
+
+            // A write-capable demo config is still generated, even by a read-only first query.
+            let demo = cfg(&[("path", &empty), ("demo_seed", "1")]);
+            let p = page(
+                c.call(&exec(&demo, "SELECT count(*) FROM customers", true))
+                    .await
+                    .unwrap(),
+            );
+            assert!(matches!(p.rows[0][0], DbValue::Int64(n) if n > 0));
+            let resp = c
+                .call(&exec(&demo, "DELETE FROM customers", true))
+                .await
+                .unwrap();
+            assert_eq!(err_code(&resp), codes::READ_ONLY_VIOLATION);
+        })
+        .await;
+    }
+
+    #[test]
+    fn authorizer_denies_state_changes_at_prepare_time_and_is_removed() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON; CREATE TABLE t(a)")
+            .unwrap();
+        let fk = |c: &rusqlite::Connection| {
+            c.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        {
+            let _guard = super::ReadOnlyAuthorizer::install(&conn);
+            for sql in [
+                "PRAGMA foreign_keys = OFF",
+                "PRAGMA foreign_keys(0)",
+                "PRAGMA optimize",
+                "INSERT INTO t VALUES (1)",
+                "CREATE TEMP TABLE x(a)",
+                "ATTACH ':memory:' AS other",
+                "DROP TABLE t",
+            ] {
+                let e = conn.prepare(sql).err().unwrap_or_else(|| panic!("{sql}"));
+                assert!(e.to_string().contains("not authorized"), "{sql}: {e}");
+            }
+            assert_eq!(fk(&conn), 1);
+            for sql in [
+                "SELECT a FROM t",
+                "PRAGMA table_info(t)",
+                "PRAGMA user_version",
+            ] {
+                conn.prepare(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            }
+        }
+        conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        assert_eq!(fk(&conn), 0, "authorizer removed after the request");
     }
 }
