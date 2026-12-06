@@ -290,12 +290,12 @@ pub fn parse_slowlog(v: &Value) -> DriverResult<Vec<SlowlogEntry>> {
             if f.len() < 4 {
                 return Err(bad());
             }
-            let args: Vec<String> = match &f[3] {
+            let raw_args: Vec<Vec<u8>> = match &f[3] {
                 Value::Array(a) => a
                     .iter()
                     .map(|x| match x {
-                        Value::BulkString(b) => crate::command::quote_arg(b),
-                        other => text_of(other).unwrap_or_default(),
+                        Value::BulkString(b) => b.clone(),
+                        other => text_of(other).unwrap_or_default().into_bytes(),
                     })
                     .collect(),
                 _ => return Err(bad()),
@@ -311,7 +311,7 @@ pub fn parse_slowlog(v: &Value) -> DriverResult<Vec<SlowlogEntry>> {
                 id: int_of(&f[0]).ok_or_else(bad)?,
                 timestamp_secs: int_of(&f[1]).ok_or_else(bad)?,
                 duration_us: int_of(&f[2]).ok_or_else(bad)?,
-                command: drv_common::redact(&args.join(" ")),
+                command: crate::command::display_command(&raw_args),
                 client,
             })
         })
@@ -547,7 +547,7 @@ id=4 addr=10.0.0.5:40112 laddr=127.0.0.1:6379 fd=9 name=worker age=12 idle=3 fla
                 id: 14,
                 timestamp_secs: 1_700_000_000,
                 duration_us: 15_000,
-                command: "CONFIG SET requirepass \"x y\"".into(),
+                command: "CONFIG SET requirepass ***".into(),
                 client: "127.0.0.1:58217 (worker)".into(),
             }
         );

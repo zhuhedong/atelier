@@ -748,3 +748,105 @@ async fn metadata_total_is_bounded_across_valid_rows() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn list_schemas_degrades_materialized_table_and_describe_rejects_it() {
+    let server = fake_http::start(|req| {
+        if req.body.contains("FROM system.databases") {
+            Reply::ok(rows(&["name"], &["String"], &[json!(["web"])]))
+        } else if req.body.contains("FROM system.tables") {
+            let tbls = if req.target.contains("param_tbl=gen_tbl") {
+                vec![json!(["web", "gen_tbl", "MergeTree", 5, ""])]
+            } else {
+                vec![
+                    json!(["web", "ok_tbl", "MergeTree", 10, ""]),
+                    json!(["web", "gen_tbl", "MergeTree", 5, ""]),
+                ]
+            };
+            Reply::ok(rows(
+                &["database", "name", "engine", "total_rows", "comment"],
+                &["String", "String", "String", "Nullable(UInt64)", "String"],
+                &tbls,
+            ))
+        } else if req.body.contains("FROM system.columns") {
+            let cols = if req.target.contains("param_tbl=gen_tbl") {
+                vec![
+                    json!(["web", "gen_tbl", "id", "UInt64", "", "", "", 1]),
+                    json!([
+                        "web",
+                        "gen_tbl",
+                        "norm",
+                        "String",
+                        "MATERIALIZED",
+                        "lower(x)",
+                        "",
+                        0
+                    ]),
+                ]
+            } else {
+                vec![
+                    json!(["web", "ok_tbl", "id", "UInt64", "", "", "", 1]),
+                    json!(["web", "gen_tbl", "id", "UInt64", "", "", "", 1]),
+                    json!([
+                        "web",
+                        "gen_tbl",
+                        "norm",
+                        "String",
+                        "MATERIALIZED",
+                        "lower(x)",
+                        "",
+                        0
+                    ]),
+                ]
+            };
+            Reply::ok(rows(
+                &[
+                    "database",
+                    "table",
+                    "name",
+                    "type",
+                    "default_kind",
+                    "default_expression",
+                    "comment",
+                    "is_in_primary_key",
+                ],
+                &[
+                    "String", "String", "String", "String", "String", "String", "String", "UInt8",
+                ],
+                &cols,
+            ))
+        } else {
+            Reply::ok(rows(
+                &["database", "table", "name", "expr"],
+                &["String", "String", "String", "String"],
+                &[],
+            ))
+        }
+    })
+    .await;
+    run(&server, |mut c, config| async move {
+        let DbDriverResponse::Schemas { tables, .. } = c
+            .call(&DbDriverRequest::ListSchemas {
+                config: config.clone(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected Schemas");
+        };
+        let ok = tables.iter().find(|t| t.name == "ok_tbl").unwrap();
+        let generated = tables.iter().find(|t| t.name == "gen_tbl").unwrap();
+        assert_eq!(ok.columns.len(), 1);
+        assert!(generated.columns.is_empty());
+        let (code, _) = error(
+            c.call(&DbDriverRequest::DescribeTable {
+                config,
+                table: "web.gen_tbl".into(),
+            })
+            .await
+            .unwrap(),
+        );
+        assert_eq!(code, codes::UNSUPPORTED);
+    })
+    .await;
+}

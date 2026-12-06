@@ -244,9 +244,9 @@ impl ChClient {
         req: &Req<'_>,
     ) -> DriverResult<Vec<Vec<serde_json::Value>>> {
         let resp = self.send(sql, req).await?;
-        let mut lines = LineReader::new(resp);
-        let mut out = Vec::new();
         let mut remaining = drv_common::paging::PAGE_BYTE_BUDGET;
+        let mut lines = LineReader::with_max_line(resp, remaining);
+        let mut out = Vec::new();
         let mut header_lines = 0;
         while let Some(line) = lines.next_line().await? {
             let row = parse_metadata_row(&line, &mut remaining)?;
