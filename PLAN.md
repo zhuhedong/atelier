@@ -60,8 +60,8 @@
 | ✅ | `crates/mod-ssh` | `SshAssetStore` + 只读 `~/.ssh/config` 解析 + 4A Web Portal URI 解析、RFC 6238 TOTP、ANSI 剥离 4A Expect 自动应答状态机、高危命令 `SafetyGuard`、Xshell Highlight Sets、3 层防护多终端广播、`russh-sftp` + `<5MiB` mtime 校验 + Zmodem (`rz`/`sz`) 探测、`/proc` 监控解析（4A 自动静默）+ 脱敏日志、真实 `portable-pty` + `alacritty_terminal` 本地终端、真实 `russh 0.66` (`ring` + Legacy 算法开关 + TOFU) 与 `TunnelBroker` | 已通过 |
 | ✅ | `crates/atelier-desktop` | GPUI 正式主壳基础框架（Top Bar / Activity Rail / 总启动台 + 项目卡片 / `Ctrl+Shift+K` & `Cmd+K` 命令面板 / 开发微工具 / 模块市场 / 设置：Vault·AI·网络·进程诊断与任务中心 / 知识库与 SSH 占位槽位） | 已构建 |
 | ✅ | `crates/mod-db` | Track A 数据库工作室主控（零重驱动）：`DriverHub`（定位 / `DriverInstaller` 热安装 / `SidecarProcessGuard` 拉起 / 握手 / 串行请求 / 超时与杀进程取消 / 凭据与隧道注入 / 能力预检）、`DbWorkbench` 门面、`safety`（拆分器 / 分类 / 护栏 / JSONL 审计 / 脱敏 / Row Inspector）、`schema_diff`（类型 / DDL / Structure Diff & Sync / Data Diff / Transfer）、`ai_sql`、`devkit`（代码生成 / Faker / 导出 / ER 图 / 只读 MCP）、KV 与文档工具、Sidecar 入口 | 已通过 |
-| ✅ | `crates/drivers/drv-common` | 驱动共享层：`DbDriver` trait、stdio `serve` 主循环、`run_main`、错误码 `codes`、参数与 `take_secret`、`sqltext` 词法、`paging::plan_page`、`redact`、`testkit` | 已通过 |
-| ✅ | `crates/drivers/drv-sqlite` | `rusqlite 0.34`（bundled + `column_decltype`）：执行 / 分页 / 引擎级只读、PK/复合 FK/索引/视图内省、Staged 乐观锁提交、确定性 Demo 库（5 表 303 行） | 已通过（含 `tests/e2e_mod_db.rs` 端到端验收） |
+| ✅ | `crates/drivers/drv-common` | 驱动共享层：`DbDriver::handle(req, &Secrets)`：serve 把凭据移入 Secrets、对 executed_sql 与错误做 redact、响应编码按帧上限截止；另有 `run_main`、错误码 `codes`、`params`、`sqltext` 词法、`paging::plan_page`、`redact`、`testkit` | 已通过 |
+| ✅ | `crates/drivers/drv-sqlite` | `rusqlite 0.34`（bundled + `column_decltype`）：执行 / 分页 / 引擎级只读（只读打开 + prepare 前 authorizer）、PK/复合 FK/索引/视图内省、Staged 乐观锁提交、确定性 Demo 库（5 表 303 行） | 已通过（含 `tests/e2e_mod_db.rs` 端到端验收） |
 | ✅ | `crates/drivers/drv-postgres` | `tokio-postgres 0.7`：内省、分页、`read_only` 事务、Staged、`pg_stat_activity` + `pg_blocking_pids`、cancel / terminate | 已通过（真机测试默认 ignored） |
 | ✅ | `crates/drivers/drv-mysql` | `mysql_async 0.37`（rustls/ring）：内省、分页、只读白名单 + `READ ONLY` 事务、Staged、`PROCESSLIST` + InnoDB 锁等待、`KILL [QUERY]` | 已通过（真机测试默认 ignored） |
 | ✅ | `crates/drivers/drv-clickhouse` | workspace `reqwest` HTTP JSONEachRow：类型解析、`readonly=2`、`system.tables` 元数据、mutation 版 Staged、`system.processes` + `KILL QUERY` | 已通过（真机测试默认 ignored） |
@@ -103,12 +103,13 @@
     - [x] `crates/drivers/drv-clickhouse`：复用 workspace `reqwest` HTTP JSONEachRow 协议（`system.tables` MergeTree 分区/压缩比元数据、`system.processes`、`KILL QUERY`、分页查询）；
     - [x] `crates/drivers/drv-mongodb`：`mongodb = "3"`（默认已走 `rustls/ring`；列出库/集合/索引、`find`、`aggregate` 管道分步预览、无损保留 `ObjectId`/`DateTime`/`Decimal128`）。
   - [x] **验收测试**：真实拉起 `drv-sqlite` 子进程通过 `mod-db::DriverHub` 跑通建表/外键/查询/Staged Diff/Structure Diff/Data Diff/实体代码生成/Faker/导出/脱敏采样/生产拦截/只读 MCP，且其余 5 个驱动具备能力矩阵与方言单测。
-  - **Track A 集成结果（分支 `feat/track-a`，2026-12-06，macOS arm64 + rustc 1.99.1）**：
-    - `cargo test --workspace`：**342 passed / 0 failed / 10 ignored**（10 个 ignored 均为需真实数据库的 live 测试）。其中 `mod-db` 117、`drv-common` 33、`drv-sqlite` 42（含端到端验收 18）、`drv-postgres` 20 + 2 ignored、`drv-mysql` 21 + 3 ignored、`drv-clickhouse` 24 + 2 ignored、`drv-redis` 34 + 2 ignored、`drv-mongodb` 24 + 1 ignored、`atelier-db-proto` 5。
-    - 端到端验收 `crates/drivers/drv-sqlite/tests/e2e_mod_db.rs`：真实拉起 `drv-sqlite` 子进程，覆盖实施方案 §6.3 全部 17 个场景，外加 `mod-db` 与 `drv-common` 错误码一致性检查，18/18 通过。
+  - **Track A 集成结果（分支 `feat/track-a`，2026-12-06，macOS arm64 + rustc 1.99.1；以下为交叉评审第 1 轮修复合并后的结果）**：
+    - `cargo test --workspace --locked`：**401 passed / 0 failed / 10 ignored**（10 个 ignored 均为需真实数据库的 live 测试）。其中 `mod-db` 153、`drv-common` 39、`drv-sqlite` 51（含端到端验收 23）、`drv-postgres` 20 + 2 ignored、`drv-mysql` 21 + 3 ignored、`drv-clickhouse` 28 + 2 ignored、`drv-redis` 38 + 2 ignored、`drv-mongodb` 24 + 1 ignored、`atelier-db-proto` 5。（评审前为 342 passed。）
+    - 端到端验收 `crates/drivers/drv-sqlite/tests/e2e_mod_db.rs`：真实拉起 `drv-sqlite` 子进程，覆盖实施方案 §6.3 全部 17 个场景，外加错误码一致性检查、demo 懒初始化与只读不建库（s19）、SQLite 重建表的复制失败 / 外键违规 / 触发器拒绝 / 成功四个场景（s20–s23，均断言同一连接的 `PRAGMA foreign_keys` 恢复为 1），23/23 通过。
     - `cargo clippy --workspace --all-targets`：仅基线 3 条警告（`atelier-ipc/src/transport.rs` 2 条、`poc-gpui/src/main.rs` 1 条），Track A 无新增。
     - 红线：`cargo tree -p mod-db -e normal | rg -i "rusqlite|libsqlite3|postgres|mysql|redis|mongodb"` 无输出；`aarch64-apple-darwin` 与 `x86_64-pc-windows-msvc` 下 `cargo tree --workspace -i aws-lc-rs / openssl-sys` 均报 not found。
-    - 真机：PostgreSQL 16.2、MySQL 5.7.44、ClickHouse 25.12 / 26.8 LTS 的 live 测试在 proto 修复前除 InspectSessions 外全部通过（锁等待 `blocked_by`、cancel、kill 已真机验证）；修复后 InspectSessions 走帧编码的版本尚未重跑真机。Redis、MongoDB 真机测试未跑。
+    - 真机：PostgreSQL 16.2、MySQL 5.7.44、ClickHouse 25.12 / 26.8 LTS 的 live 测试在 proto 修复前除 InspectSessions 外全部通过（锁等待 `blocked_by`、cancel、kill 已真机验证）。
+    - **未验证项**：Windows 实机未跑（只做了 `x86_64-pc-windows-msvc` 依赖树检查）；proto 修复后 pg / mysql / clickhouse 走帧编码的 InspectSessions 未重跑真机；Redis、MongoDB 真机测试未跑。
     - 实施依据：[`docs/architecture/track_a_impl_plan.md`](docs/architecture/track_a_impl_plan.md)。
 
 ---
@@ -237,7 +238,25 @@
    - **`mysql_async` 预处理语句下 `BIGINT UNSIGNED` 以有符号整数返回**：需按列类型映射为 `DbValue::UInt64`。
    - **rustls 只支持 ECDHE**：用老 OpenSSL 构建的 MySQL 5.7 只提供 DHE/RSA 密钥交换，`ssl_mode=required` 会握手失败（驱动错误信息已给出提示）。
    - **macOS Unix socket 路径上限 104 字节**：`generate_endpoint_name` 前缀过长会 bind 失败，测试里用不超过 12 个字符的前缀。
-   - **v1 已知限制**：PG 只支持 `sslmode=disable`；Redis 不支持 TLS；MongoDB 不支持 Staged Edit；ClickHouse Staged 是非原子 mutation（`mutations_sync=2`），Prod 写入需确认；Sidecar 模式没有取密通道（`NoSecrets`，需要凭据的连接返回 `HubError::Secret`），凭据连接只能在库模式下用。
+   - **reqwest 默认跟随重定向**：跨主机重定向只清理标准认证头，自定义认证头（如 `X-ClickHouse-Key`）会被带到新主机；drv-clickhouse 已改为 `redirect::Policy::none()`。
+   - **SQLite 的配置型 PRAGMA 在 prepare 时就会生效**：只读检查必须在 prepare 之前（文本检查 + authorizer），不能 prepare 后再看 `Statement::readonly()`。
+   - **SQLite 的 `PRAGMA foreign_keys` 在事务内不生效**：重建表必须在 `BEGIN` 之前关、`COMMIT` 之后开，失败路径也要恢复。
+   - **通用 `PASSWORD '…'` 脱敏正则会误把 JSON 键的结束引号当成字面量开头**：要求 `PASSWORD` 后跟空白、`=` 或 `(`；能拿到结构时优先按 token / 参数 / 键脱敏（`mod_db::safety::audit::safe_statement`）。
+   - **字面量含义依赖会话设置**：MySQL `NO_BACKSLASH_ESCAPES`、PG `standard_conforming_strings` 都会改变 `'…\…'` 的值；`Dialect::string_literal` 对含反斜杠 / 控制字符的文本改用 `_utf8mb4 X'…'`（MySQL）和 `E'…'`（PG）。
+   - **v1 已知限制**：
+     - PG 只支持 `sslmode=disable`；Redis 不支持 TLS；MongoDB 不支持 Staged Edit；ClickHouse Staged 是非原子 mutation（`mutations_sync=2`），Prod 写入需确认；Sidecar 模式没有取密通道（`NoSecrets`，需要凭据的连接返回 `HubError::Secret`），凭据连接只能在库模式下用。
+     - 有触发器的 SQLite 表不能被结构同步重建（计划在执行前被拒绝）；引用被重建表的视图不做检查。
+     - 跨引擎建表遇到未知类型（enum、tsvector、SQLite 无声明类型列等）或无法转换的默认值直接报错；PG `nextval()` 默认值被丢弃。
+     - MCP 只对能追溯到源列的结果列按列名掩码，别名 / 计算列整列遮蔽，UNION / CTE / 派生表等全部遮蔽；服务端视图改名的列无法识别。
+     - 已知副作用函数（`pg_terminate_backend`、`SLEEP`、`url()`、`load_extension` 等）使语句按写操作处理，名单不可能完整。
+     - Redis：Prod 下未知命令与脚本命令（EVAL / FCALL / SCRIPT / FUNCTION 等）拦截，驱动 Prod 使用命令白名单，`CONFIG GET` 敏感项拦截（驱动侧对值掩码）；建议给驱动账号配 Redis ACL。
+     - 含明文凭据的已存连接在加载时被隔离（`DbWorkbench::quarantined_connections()`），不会被发送或回写，需改为 Vault 引用后重新添加。
+     - ClickHouse 不跟随 HTTP 重定向（遇到 3xx 直接报错）。
+     - SQLite 只读语义：`config.read_only` 连接用 `SQLITE_OPEN_READ_ONLY` 打开，只读请求在 prepare 前经文本检查与 authorizer；只读请求在任何情况下都不建文件、不写库，demo 库由 mod-db 在首个请求前发一次可写的 `TestConnection` 懒初始化。
+   - **已知残留**：
+     - redis-rs / mongodb / tokio-postgres / mysql_async 内部各自保留密码的普通 `String` 副本，驱动无法擦除。
+     - Redis 大回复（如 `LRANGE big 0 -1`）会先整体读入内存，redis-rs 不支持流式。
+     - MCP 的副作用函数名单与列来源掩码只是缓解措施，生产（尤其 MCP / AI 使用的身份）必须配只读、最小权限的数据库账号。
 
 ---
 
