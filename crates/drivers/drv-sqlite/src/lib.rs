@@ -17,7 +17,7 @@ use atelier_db_proto::{
     ConnectionConfig, DbDriverRequest, DbDriverResponse, DriverCapabilities, EngineFamily,
 };
 use connect::ConnCache;
-use drv_common::{DbDriver, DriverError, DriverResult, codes, field};
+use drv_common::{DbDriver, DriverError, DriverResult, Secrets, codes, field};
 use std::time::Instant;
 
 pub const DRIVER_ID: &str = "drv-sqlite";
@@ -95,10 +95,10 @@ impl SqliteDriver {
         match req {
             DbDriverRequest::TestConnection { config } => self.test_connection(&config, started),
             DbDriverRequest::ListSchemas { config } => {
-                introspect::list_schemas(self.conns.get(&config)?)
+                introspect::list_schemas(self.conns.get(&config, false)?)
             }
             DbDriverRequest::DescribeTable { config, table } => {
-                let conn = self.conns.get(&config)?;
+                let conn = self.conns.get(&config, false)?;
                 Ok(DbDriverResponse::TableDetail(introspect::describe(
                     conn, &table,
                 )?))
@@ -110,9 +110,9 @@ impl SqliteDriver {
                 offset,
                 read_only,
             } => {
-                let conn = self.conns.get(&config)?;
-                let page =
-                    query::execute(conn, &sql, limit, offset, read_only || config.read_only)?;
+                let read_only = read_only || config.read_only;
+                let conn = self.conns.get(&config, read_only)?;
+                let page = query::execute(conn, &sql, limit, offset, read_only)?;
                 Ok(DbDriverResponse::QueryResult(page))
             }
             DbDriverRequest::ApplyStagedEdits {
@@ -126,7 +126,7 @@ impl SqliteDriver {
                         "connection is read-only; staged edits are disabled",
                     ));
                 }
-                staged::apply(self.conns.get(&config)?, &edits, dry_run)
+                staged::apply(self.conns.get(&config, false)?, &edits, dry_run)
             }
             other => Ok(drv_common::unsupported(DRIVER_ID, &other)),
         }
@@ -137,7 +137,7 @@ impl SqliteDriver {
         config: &ConnectionConfig,
         started: Instant,
     ) -> DriverResult<DbDriverResponse> {
-        let conn = self.conns.get(config)?;
+        let conn = self.conns.get(config, false)?;
         let version: String = conn
             .query_row("SELECT sqlite_version()", [], |r| r.get(0))
             .map_err(connect::query_failed)?;
@@ -150,7 +150,8 @@ impl DbDriver for SqliteDriver {
         capabilities()
     }
 
-    async fn handle(&mut self, req: DbDriverRequest) -> DbDriverResponse {
+    /// SQLite takes no credentials, so `_secrets` is ignored.
+    async fn handle(&mut self, req: DbDriverRequest, _secrets: &Secrets) -> DbDriverResponse {
         self.dispatch(req, Instant::now())
             .unwrap_or_else(Into::into)
     }

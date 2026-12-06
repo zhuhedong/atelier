@@ -33,7 +33,7 @@ struct DropDatabase(String, ConnectionConfig);
 
 impl Drop for DropDatabase {
     fn drop(&mut self) {
-        let (db, cfg) = (self.0.clone(), self.1.clone());
+        let (db, mut cfg) = (self.0.clone(), self.1.clone());
         let _ = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -41,7 +41,8 @@ impl Drop for DropDatabase {
                 .unwrap();
             rt.block_on(async {
                 let mut pool = drv_clickhouse::http::Pool::default();
-                if let Ok(c) = pool.get(cfg) {
+                let secrets = drv_common::Secrets::extract(&mut cfg, &[]);
+                if let Ok(c) = pool.get(&cfg, &secrets) {
                     let _ = c
                         .query_rows(
                             &format!("DROP DATABASE IF EXISTS {db}"),
@@ -175,7 +176,9 @@ async fn live_clickhouse_end_to_end() {
 async fn live_clickhouse_sessions_and_kill() {
     let Some(cfg) = live_config() else { return };
     let mut pool = drv_clickhouse::http::Pool::default();
-    let client = pool.get(cfg.clone()).unwrap();
+    let mut pool_cfg = cfg.clone();
+    let secrets = drv_common::Secrets::extract(&mut pool_cfg, &[]);
+    let client = pool.get(&pool_cfg, &secrets).unwrap();
     let qid = format!("atelier-live-{}", uuid::Uuid::new_v4().simple());
     let long_sql = "SELECT count() FROM numbers(1000000000000) WHERE NOT ignore(sipHash64(number))";
     let req = drv_clickhouse::http::Req {

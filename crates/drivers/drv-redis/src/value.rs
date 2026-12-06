@@ -157,6 +157,52 @@ pub fn reply_table(v: &Value) -> DriverResult<Table> {
     })
 }
 
+/// `CONFIG GET` parameters whose value is replaced by `***`: `requirepass`, `masterauth` and
+/// every name containing `pass`, `secret` or `key` (ASCII case-insensitive).
+pub fn is_sensitive_config(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n == "requirepass"
+        || n == "masterauth"
+        || ["pass", "secret", "key"].iter().any(|m| n.contains(m))
+}
+
+/// `CONFIG GET` reply (RESP3 map or RESP2 flat name/value array) → `field`/`value` table with
+/// sensitive values masked, whatever pattern (`*`, `*pass*`, …) was requested.
+pub fn config_get_table(v: &Value) -> DriverResult<Table> {
+    check_error(v)?;
+    let pairs: Vec<(&Value, &Value)> = match v {
+        Value::Map(pairs) => pairs.iter().map(|(k, v)| (k, v)).collect(),
+        Value::Array(items) if items.len() % 2 == 0 => items
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[k, v]| (k, v))
+            .collect(),
+        Value::Attribute { data, .. } => return config_get_table(data),
+        _ => {
+            return Err(DriverError::new(
+                codes::QUERY_FAILED,
+                "unexpected CONFIG GET reply shape",
+            ));
+        }
+    };
+    Ok(Table {
+        columns: vec![col("field", "redis"), col("value", "redis")],
+        rows: pairs
+            .into_iter()
+            .map(|(k, v)| {
+                let sensitive = text_of(k).is_none_or(|name| is_sensitive_config(&name));
+                let value = if sensitive {
+                    DbValue::Text("***".into())
+                } else {
+                    to_db_value(v)
+                };
+                vec![to_db_value(k), value]
+            })
+            .collect(),
+    })
+}
+
 /// One `CLIENT LIST` line as ordered `field=value` pairs.
 pub type ClientEntry = Vec<(String, String)>;
 
@@ -550,5 +596,58 @@ id=4 addr=10.0.0.5:40112 laddr=127.0.0.1:6379 fd=9 name=worker age=12 idle=3 fla
             serde_json::json!(["a\\xff", 0.5])
         );
         assert_eq!(bytes_text("a\\b".as_bytes()), "a\\b");
+    }
+
+    #[test]
+    fn config_get_masks_sensitive_values_in_both_reply_shapes() {
+        let b = |s: &str| Value::BulkString(s.as_bytes().to_vec());
+        let resp2 = Value::Array(vec![
+            b("requirepass"),
+            b("hunter2"),
+            b("maxmemory"),
+            b("0"),
+            b("masterauth"),
+            b("m-pw"),
+            b("tls-key-file-pass"),
+            b("k-pw"),
+            b("masteruser"),
+            b("repl"),
+        ]);
+        let resp3 = Value::Map(vec![
+            (b("requirepass"), b("hunter2")),
+            (b("maxmemory"), b("0")),
+            (b("masterauth"), b("m-pw")),
+            (b("tls-key-file-pass"), b("k-pw")),
+            (b("masteruser"), b("repl")),
+        ]);
+        for reply in [resp2, resp3] {
+            let t = config_get_table(&reply).unwrap();
+            let names: Vec<&str> = t.columns.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(names, ["field", "value"]);
+            let shown: Vec<(String, String)> = t
+                .rows
+                .iter()
+                .map(|r| match (&r[0], &r[1]) {
+                    (DbValue::Text(k), DbValue::Text(v)) => (k.clone(), v.clone()),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            let text = format!("{shown:?}");
+            for secret in ["hunter2", "m-pw", "k-pw"] {
+                assert!(!text.contains(secret), "{text}");
+            }
+            assert!(shown.contains(&("maxmemory".into(), "0".into())));
+            assert!(shown.contains(&("masteruser".into(), "repl".into())));
+            assert!(shown.contains(&("requirepass".into(), "***".into())));
+        }
+        assert!(is_sensitive_config("REQUIREPASS"));
+        assert!(is_sensitive_config("some-secret-thing"));
+        assert!(!is_sensitive_config("databases"));
+        assert_eq!(
+            config_get_table(&Value::Array(vec![b("odd")]))
+                .unwrap_err()
+                .code,
+            codes::QUERY_FAILED
+        );
     }
 }

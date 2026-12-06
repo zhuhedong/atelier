@@ -20,7 +20,7 @@ use atelier_db_proto::{
     ConnectionConfig, DbDriverRequest, DbDriverResponse, DriverCapabilities, EngineFamily,
 };
 use connect::{Outcome, Pool};
-use drv_common::{DbDriver, DriverError, DriverResult, codes, elapsed_ms, field};
+use drv_common::{DbDriver, DriverError, DriverResult, Secrets, codes, elapsed_ms, field};
 use mongodb::Client;
 use std::future::Future;
 use std::time::{Duration, Instant};
@@ -89,22 +89,35 @@ impl MongoDbDriver {
         Self::default()
     }
 
-    async fn with_client<T, F, Fut>(&mut self, cfg: &ConnectionConfig, f: F) -> DriverResult<T>
+    async fn with_client<T, F, Fut>(
+        &mut self,
+        cfg: &ConnectionConfig,
+        secrets: &Secrets,
+        f: F,
+    ) -> DriverResult<T>
     where
         F: FnOnce(Client) -> Fut,
         Fut: Future<Output = Outcome<T>>,
     {
-        let (key, client) = self.pool.get(cfg).await?;
+        let (key, client) = self.pool.get(cfg, secrets).await?;
         let r = f(client).await;
         self.pool.settle(key, r)
     }
 
-    async fn dispatch(&mut self, req: DbDriverRequest) -> DriverResult<DbDriverResponse> {
+    async fn dispatch(
+        &mut self,
+        req: DbDriverRequest,
+        secrets: &Secrets,
+    ) -> DriverResult<DbDriverResponse> {
         let started = Instant::now();
         Ok(match req {
             DbDriverRequest::TestConnection { config } => {
                 let msg = self
-                    .with_client(&config, |c| async move { introspect::ping(&c).await })
+                    .with_client(
+                        &config,
+                        secrets,
+                        |c| async move { introspect::ping(&c).await },
+                    )
                     .await?;
                 drv_common::ok(msg, started)
             }
@@ -112,7 +125,7 @@ impl MongoDbDriver {
                 let db = default_db(&config);
                 let db = db.as_deref();
                 let (databases, tables) = self
-                    .with_client(&config, |c| async move {
+                    .with_client(&config, secrets, |c| async move {
                         introspect::list_schemas(&c, db).await
                     })
                     .await?;
@@ -122,7 +135,7 @@ impl MongoDbDriver {
                 let db = default_db(&config);
                 let (db, coll) = policy::split_namespace(&table, db.as_deref())?;
                 DbDriverResponse::TableDetail(
-                    self.with_client(&config, |c| async move {
+                    self.with_client(&config, secrets, |c| async move {
                         introspect::describe(&c, db, coll).await
                     })
                     .await?,
@@ -142,7 +155,7 @@ impl MongoDbDriver {
                 )?;
                 let s = &spec;
                 let (docs, more) = self
-                    .with_client(&config, |c| async move {
+                    .with_client(&config, secrets, |c| async move {
                         query::execute(&c, s, limit, offset).await
                     })
                     .await?;
@@ -164,7 +177,7 @@ impl MongoDbDriver {
                 let spec = policy::parse_find(&filter_json)?;
                 let s = &spec;
                 let (docs, more) = self
-                    .with_client(&config, |c| async move {
+                    .with_client(&config, secrets, |c| async move {
                         query::find(&c, db, coll, s, limit).await
                     })
                     .await?;
@@ -185,7 +198,7 @@ impl MongoDbDriver {
                 let stages = policy::parse_pipeline(&pipeline_json)?;
                 let executed = query::render_aggregate(db, coll, &stages);
                 let (docs, more) = self
-                    .with_client(&config, |c| async move {
+                    .with_client(&config, secrets, |c| async move {
                         query::aggregate(&c, db, coll, stages).await
                     })
                     .await?;
@@ -198,7 +211,11 @@ impl MongoDbDriver {
             }
             DbDriverRequest::InspectSessions { config } => DbDriverResponse::Sessions {
                 sessions: self
-                    .with_client(&config, |c| async move { sessions::inspect(&c).await })
+                    .with_client(
+                        &config,
+                        secrets,
+                        |c| async move { sessions::inspect(&c).await },
+                    )
                     .await?,
             },
             DbDriverRequest::KillSession { config, session_id } => {
@@ -209,8 +226,10 @@ impl MongoDbDriver {
                     ));
                 }
                 let opid = sessions::parse_opid(&session_id)?;
-                self.with_client(&config, |c| async move { sessions::kill(&c, opid).await })
-                    .await?;
+                self.with_client(&config, secrets, |c| async move {
+                    sessions::kill(&c, opid).await
+                })
+                .await?;
                 drv_common::ok(format!("killOp sent for {}", session_id.trim()), started)
             }
             other => drv_common::unsupported(DRIVER_ID, &other),
@@ -223,8 +242,8 @@ impl DbDriver for MongoDbDriver {
         capabilities()
     }
 
-    async fn handle(&mut self, req: DbDriverRequest) -> DbDriverResponse {
-        self.dispatch(req).await.unwrap_or_else(Into::into)
+    async fn handle(&mut self, req: DbDriverRequest, secrets: &Secrets) -> DbDriverResponse {
+        self.dispatch(req, secrets).await.unwrap_or_else(Into::into)
     }
 
     async fn shutdown(&mut self) {

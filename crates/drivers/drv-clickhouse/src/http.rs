@@ -1,10 +1,13 @@
 //! ClickHouse HTTP interface client (plan §3.8).
 //!
 //! Credentials travel only in `X-ClickHouse-User` / `X-ClickHouse-Key` headers (marked
-//! sensitive), never in the URL. Proxies are disabled (RFC-06: databases are reached directly).
+//! sensitive), never in the URL. Proxies are disabled (RFC-06: databases are reached directly),
+//! including system / environment proxies. Redirects are never followed: reqwest only strips
+//! well-known auth headers on cross-host redirects, not the `X-ClickHouse-*` ones, so a 3xx is
+//! reported as `connection_failed` instead.
 
-use atelier_db_proto::ConnectionConfig;
-use drv_common::{DriverError, DriverResult, codes, params};
+use atelier_db_proto::{ConnectionConfig, MAX_DRIVER_FRAME_BYTES};
+use drv_common::{DriverError, DriverResult, Secrets, codes, params};
 use reqwest::header::{HeaderMap, HeaderValue};
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -13,6 +16,9 @@ use url::Url;
 pub const FORMAT: &str = "JSONCompactEachRowWithNamesAndTypes";
 const MAX_CACHED: usize = 8;
 const MAX_ERROR_BODY: usize = 64 * 1024;
+/// Longest response line (one row) accumulated before giving up: a longer row could not be sent
+/// in one driver frame anyway.
+pub const MAX_LINE_BYTES: usize = MAX_DRIVER_FRAME_BYTES;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChParams {
@@ -138,6 +144,7 @@ impl ChClient {
         }
         let http = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .default_headers(headers)
             .build()
@@ -192,6 +199,15 @@ impl ChClient {
             .map_err(transport_error)?;
         if resp.status().is_success() {
             return Ok(resp);
+        }
+        if resp.status().is_redirection() {
+            return Err(DriverError::new(
+                codes::CONNECTION_FAILED,
+                format!(
+                    "ClickHouse HTTP {} redirect refused: redirects are not followed; point `url` at the final endpoint",
+                    resp.status()
+                ),
+            ));
         }
         let header_code = resp
             .headers()
@@ -258,26 +274,38 @@ pub fn parse_json_row(line: &[u8]) -> DriverResult<Vec<serde_json::Value>> {
     })
 }
 
-/// Splits a streaming response body into `\n`-terminated lines (empty lines are skipped).
+/// Splits a streaming response body into `\n`-terminated lines (empty lines are skipped). A line
+/// longer than `max_line` bytes is `frame_too_large`; the reader stops there instead of
+/// buffering the rest of it.
 pub struct LineReader {
     resp: reqwest::Response,
     buf: Vec<u8>,
+    /// Prefix of `buf` already known to contain no `\n`.
+    scanned: usize,
+    max_line: usize,
     done: bool,
 }
 
 impl LineReader {
     pub fn new(resp: reqwest::Response) -> Self {
+        Self::with_max_line(resp, MAX_LINE_BYTES)
+    }
+
+    pub fn with_max_line(resp: reqwest::Response, max_line: usize) -> Self {
         Self {
             resp,
             buf: Vec::new(),
+            scanned: 0,
+            max_line,
             done: false,
         }
     }
 
     pub async fn next_line(&mut self) -> DriverResult<Option<Vec<u8>>> {
         loop {
-            if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-                let mut line: Vec<u8> = self.buf.drain(..=pos).collect();
+            if let Some(pos) = self.buf[self.scanned..].iter().position(|&b| b == b'\n') {
+                let mut line: Vec<u8> = self.buf.drain(..=self.scanned + pos).collect();
+                self.scanned = 0;
                 line.pop();
                 if line.last() == Some(&b'\r') {
                     line.pop();
@@ -285,12 +313,20 @@ impl LineReader {
                 if line.is_empty() {
                     continue;
                 }
+                if line.len() > self.max_line {
+                    return Err(self.too_large());
+                }
                 return Ok(Some(line));
+            }
+            self.scanned = self.buf.len();
+            if self.buf.len() > self.max_line {
+                return Err(self.too_large());
             }
             if self.done {
                 if self.buf.iter().all(u8::is_ascii_whitespace) {
                     return Ok(None);
                 }
+                self.scanned = 0;
                 return Ok(Some(std::mem::take(&mut self.buf)));
             }
             match self.resp.chunk().await.map_err(transport_error)? {
@@ -298,6 +334,20 @@ impl LineReader {
                 None => self.done = true,
             }
         }
+    }
+
+    /// Drops the partial line and ends the stream (later calls return `None`).
+    fn too_large(&mut self) -> DriverError {
+        self.buf = Vec::new();
+        self.scanned = 0;
+        self.done = true;
+        DriverError::new(
+            codes::FRAME_TOO_LARGE,
+            format!(
+                "a ClickHouse result row exceeds {} bytes; select fewer or shorter columns",
+                self.max_line
+            ),
+        )
     }
 
     /// Response header lookup (e.g. `X-ClickHouse-Summary`).
@@ -328,18 +378,15 @@ pub struct Pool {
 }
 
 impl Pool {
-    pub fn get(&mut self, mut cfg: ConnectionConfig) -> DriverResult<&ChClient> {
-        let key = params::cache_key(&cfg);
-        let password = params::take_secret(&mut cfg.params, "password");
+    pub fn get(&mut self, cfg: &ConnectionConfig, secrets: &Secrets) -> DriverResult<&ChClient> {
+        let key = params::cache_key(cfg, secrets);
         if !self.clients.contains_key(&key) {
-            let client =
-                ChClient::new(parse(&cfg.params)?, password.as_deref().map(String::as_str))?;
+            let client = ChClient::new(parse(&cfg.params)?, secrets.get("password"))?;
             if self.clients.len() >= MAX_CACHED {
                 self.clients.clear();
             }
             self.clients.insert(key, client);
         }
-        drop(password);
         Ok(&self.clients[&key])
     }
 

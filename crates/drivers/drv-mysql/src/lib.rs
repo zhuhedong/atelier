@@ -17,7 +17,7 @@ pub mod value;
 use atelier_db_proto::{
     ConnectionConfig, DbDriverRequest, DbDriverResponse, DriverCapabilities, EngineFamily,
 };
-use drv_common::{DbDriver, DriverError, DriverResult, codes, field};
+use drv_common::{DbDriver, DriverError, DriverResult, Secrets, codes, field};
 use mysql_async::prelude::Queryable;
 use std::time::Instant;
 
@@ -83,11 +83,15 @@ impl MySqlDriver {
         Self::default()
     }
 
-    async fn dispatch(&mut self, req: DbDriverRequest) -> DriverResult<DbDriverResponse> {
+    async fn dispatch(
+        &mut self,
+        req: DbDriverRequest,
+        secrets: &Secrets,
+    ) -> DriverResult<DbDriverResponse> {
         let started = Instant::now();
         Ok(match req {
             DbDriverRequest::TestConnection { config } => {
-                let s = self.pool.get(config).await?;
+                let s = self.pool.get(&config, secrets).await?;
                 let version: Option<String> = s
                     .conn
                     .query_first("SELECT VERSION()")
@@ -101,12 +105,12 @@ impl MySqlDriver {
                 drv_common::ok(format!("{flavor} {}", version.unwrap_or_default()), started)
             }
             DbDriverRequest::ListSchemas { config } => {
-                let s = self.pool.get(config).await?;
+                let s = self.pool.get(&config, secrets).await?;
                 let (databases, tables) = introspect::list_schemas(&mut s.conn).await?;
                 DbDriverResponse::Schemas { databases, tables }
             }
             DbDriverRequest::DescribeTable { config, table } => {
-                let s = self.pool.get(config).await?;
+                let s = self.pool.get(&config, secrets).await?;
                 DbDriverResponse::TableDetail(
                     introspect::describe_table(&mut s.conn, &table).await?,
                 )
@@ -123,7 +127,7 @@ impl MySqlDriver {
                 if read_only {
                     query::check_read_only(&exec_sql)?;
                 }
-                let s = self.pool.get(config).await?;
+                let s = self.pool.get(&config, secrets).await?;
                 DbDriverResponse::QueryResult(
                     query::execute(&mut s.conn, &sql, limit, offset, read_only).await?,
                 )
@@ -133,20 +137,21 @@ impl MySqlDriver {
                 edits,
                 dry_run,
             } => {
-                reject_read_only(&config)?;
+                reject_read_only(&config, "staged edits")?;
                 staged::validate(&edits)?;
-                let s = self.pool.get(config).await?;
+                let s = self.pool.get(&config, secrets).await?;
                 staged::apply(&mut s.conn, &edits, dry_run).await?
             }
             DbDriverRequest::InspectSessions { config } => {
-                let s = self.pool.get(config).await?;
+                let s = self.pool.get(&config, secrets).await?;
                 DbDriverResponse::Sessions {
                     sessions: sessions::inspect(s).await?,
                 }
             }
             DbDriverRequest::KillSession { config, session_id } => {
+                reject_read_only(&config, "session kills")?;
                 sessions::parse_session_id(&session_id)?;
-                let s = self.pool.get(config).await?;
+                let s = self.pool.get(&config, secrets).await?;
                 drv_common::ok(sessions::kill(s, &session_id).await?, started)
             }
             other => drv_common::unsupported(DRIVER_ID, &other),
@@ -154,12 +159,13 @@ impl MySqlDriver {
     }
 }
 
-/// Staged edits on a `read_only` connection are refused before connecting (plan §2.4).
-fn reject_read_only(config: &ConnectionConfig) -> DriverResult<()> {
+/// Staged edits and session kills on a `read_only` connection are refused before connecting
+/// (plan §2.4).
+fn reject_read_only(config: &ConnectionConfig, what: &str) -> DriverResult<()> {
     if config.read_only {
         return Err(DriverError::new(
             codes::READ_ONLY_VIOLATION,
-            "connection is read-only: staged edits are not allowed",
+            format!("connection is read-only: {what} are not allowed"),
         ));
     }
     Ok(())
@@ -170,8 +176,8 @@ impl DbDriver for MySqlDriver {
         capabilities()
     }
 
-    async fn handle(&mut self, req: DbDriverRequest) -> DbDriverResponse {
-        self.dispatch(req).await.unwrap_or_else(Into::into)
+    async fn handle(&mut self, req: DbDriverRequest, secrets: &Secrets) -> DbDriverResponse {
+        self.dispatch(req, secrets).await.unwrap_or_else(Into::into)
     }
 
     async fn shutdown(&mut self) {
@@ -253,6 +259,19 @@ mod tests {
                 error_code(c.call(&staged).await.unwrap()).0,
                 codes::READ_ONLY_VIOLATION
             );
+            let mut ro_kill = cfg(&[]);
+            ro_kill.read_only = true;
+            for id in ["1", "cancel:1"] {
+                let kill = DbDriverRequest::KillSession {
+                    config: ro_kill.clone(),
+                    session_id: id.into(),
+                };
+                assert_eq!(
+                    error_code(c.call(&kill).await.unwrap()).0,
+                    codes::READ_ONLY_VIOLATION,
+                    "read-only connections refuse KillSession before connecting"
+                );
+            }
             let kill = DbDriverRequest::KillSession {
                 config: cfg(&[]),
                 session_id: "1 OR 1".into(),

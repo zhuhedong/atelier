@@ -61,8 +61,8 @@ fn no_keys_command_call_in_sources() {
 fn keys_is_hard_blocked_for_user_commands() {
     for line in ["KEYS *", "keys user:*", "KeYs \"*\""] {
         let args = drv_redis::command::tokenize(line).unwrap();
-        for read_only in [false, true] {
-            let e = drv_redis::command::check_policy(&args, read_only).unwrap_err();
+        for (read_only, prod) in [(false, false), (true, false), (false, true), (true, true)] {
+            let e = drv_redis::command::check_policy(&args, read_only, prod).unwrap_err();
             assert_eq!(e.code, drv_common::codes::BLOCKED_BY_POLICY, "{line}");
         }
     }

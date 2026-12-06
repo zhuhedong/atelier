@@ -1,9 +1,9 @@
 //! Connection parameters and the client cache. The URI must not carry credentials (red line):
 //! `username` / `password` / `auth_source` are separate params, the password is moved out of the
-//! params with `take_secret` and only handed to the driver's `Credential`.
+//! params by `drv_common::serve` (see `Secrets`) and only handed to the driver's `Credential`.
 
 use atelier_db_proto::ConnectionConfig;
-use drv_common::{DriverError, DriverResult, codes, params};
+use drv_common::{DriverError, DriverResult, Secrets, codes, params};
 use mongodb::Client;
 use mongodb::error::{Error, ErrorKind};
 use mongodb::options::{ClientOptions, Credential};
@@ -120,14 +120,18 @@ pub struct Pool {
 }
 
 impl Pool {
-    pub async fn get(&mut self, cfg: &ConnectionConfig) -> DriverResult<(u64, Client)> {
-        let key = params::cache_key(cfg);
+    /// Cached (or new) client; the password comes from the request's [`Secrets`].
+    pub async fn get(
+        &mut self,
+        cfg: &ConnectionConfig,
+        secrets: &Secrets,
+    ) -> DriverResult<(u64, Client)> {
+        let key = params::cache_key(cfg, secrets);
         if let Some(c) = self.clients.get(&key) {
             return Ok((key, c.clone()));
         }
-        let mut p = cfg.params.clone();
-        let password = params::take_secret(&mut p, "password");
-        let target = parse_target(&p)?;
+        let password = secrets.get("password");
+        let target = parse_target(&cfg.params)?;
         let mut opts = ClientOptions::parse(target.uri.as_str())
             .await
             .map_err(|e| map_err(&e))?;
@@ -136,12 +140,12 @@ impl Pool {
         opts.server_selection_timeout
             .get_or_insert(SERVER_SELECTION_TIMEOUT);
         opts.connect_timeout.get_or_insert(CONNECT_TIMEOUT);
-        match (&target.username, password.as_deref()) {
+        match (&target.username, password) {
             (Some(user), pw) => {
                 opts.credential = Some(
                     Credential::builder()
                         .username(user.clone())
-                        .password(pw.cloned())
+                        .password(pw.map(str::to_string))
                         .source(target.auth_source.clone())
                         .build(),
                 );

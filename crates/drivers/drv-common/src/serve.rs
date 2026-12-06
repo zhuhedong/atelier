@@ -1,4 +1,4 @@
-use crate::{DbDriver, codes, elapsed_ms, err, op_name, redact};
+use crate::{DbDriver, Secrets, codes, config_mut, elapsed_ms, err, op_name, redact};
 use anyhow::{Context, Result, bail};
 use atelier_db_proto::{DbDriverRequest, DbDriverResponse, MAX_DRIVER_FRAME_BYTES};
 use std::process::ExitCode;
@@ -38,37 +38,112 @@ async fn read_request<R: AsyncRead + Unpin>(r: &mut R) -> Result<Incoming> {
     })
 }
 
-/// Same framing as `atelier_db_proto::write_driver_msg`, but an oversized response is replaced
-/// by a `frame_too_large` error instead of failing the loop.
-async fn write_response<W: AsyncWrite + Unpin>(w: &mut W, resp: &DbDriverResponse) -> Result<()> {
-    let mut bytes =
-        Zeroizing::new(rmp_serde::to_vec_named(resp).context("encode driver response")?);
-    if bytes.len() > MAX_DRIVER_FRAME_BYTES {
-        let replacement = err(
-            codes::FRAME_TOO_LARGE,
-            format!(
-                "response of {} bytes exceeds the {MAX_DRIVER_FRAME_BYTES}-byte driver frame limit",
-                bytes.len()
-            ),
-        );
-        bytes = Zeroizing::new(rmp_serde::to_vec_named(&replacement)?);
+/// MessagePack output buffer capped at `limit` bytes: a write past the cap fails, so encoding
+/// stops as soon as the response is known not to fit instead of materialising all of it. Grows
+/// by copying into a fresh `Zeroizing` allocation so no unwiped intermediate buffer is left.
+struct FrameBuf {
+    buf: Zeroizing<Vec<u8>>,
+    limit: usize,
+    overflowed: bool,
+}
+
+impl FrameBuf {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Zeroizing::new(Vec::with_capacity(4096.min(limit))),
+            limit,
+            overflowed: false,
+        }
     }
+}
+
+impl std::io::Write for FrameBuf {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let needed = self.buf.len() + data.len();
+        if needed > self.limit {
+            self.overflowed = true;
+            return Err(std::io::Error::other("driver frame limit exceeded"));
+        }
+        if needed > self.buf.capacity() {
+            let cap = needed.max(self.buf.capacity() * 2).min(self.limit);
+            let mut bigger = Zeroizing::new(Vec::with_capacity(cap));
+            bigger.extend_from_slice(&self.buf);
+            self.buf = bigger;
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Encodes `resp` into at most `limit` bytes; `Ok(None)` when it does not fit.
+fn encode_bounded(resp: &DbDriverResponse, limit: usize) -> Result<Option<FrameBuf>> {
+    let mut out = FrameBuf::new(limit);
+    match rmp_serde::encode::write_named(&mut out, resp) {
+        Ok(()) => Ok(Some(out)),
+        Err(_) if out.overflowed => Ok(None),
+        Err(e) => Err(e).context("encode driver response"),
+    }
+}
+
+/// Same framing as `atelier_db_proto::write_driver_msg`, but an oversized response is replaced
+/// by a `frame_too_large` error instead of failing the loop. Encoding stops at the frame limit.
+async fn write_response<W: AsyncWrite + Unpin>(w: &mut W, resp: &DbDriverResponse) -> Result<()> {
+    let out = match encode_bounded(resp, MAX_DRIVER_FRAME_BYTES)? {
+        Some(out) => out,
+        None => {
+            let replacement = err(
+                codes::FRAME_TOO_LARGE,
+                format!("response exceeds the {MAX_DRIVER_FRAME_BYTES}-byte driver frame limit"),
+            );
+            encode_bounded(&replacement, MAX_DRIVER_FRAME_BYTES)?
+                .context("frame_too_large reply does not fit in a frame")?
+        }
+    };
+    let bytes = &out.buf;
     w.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
-    w.write_all(&bytes).await?;
+    w.write_all(bytes).await?;
     w.flush().await?;
     Ok(())
+}
+
+/// Last-line scrubbing of free text a driver echoes back: `executed_sql` and error messages
+/// always pass through [`redact`] (idempotent), whatever the driver did itself.
+fn redact_response(resp: &mut DbDriverResponse) {
+    match resp {
+        DbDriverResponse::QueryResult(page) => {
+            // An oversized page is replaced by `write_response` anyway: skip the scan.
+            if page.executed_sql.len() <= MAX_DRIVER_FRAME_BYTES {
+                page.executed_sql = redact(&page.executed_sql);
+            }
+        }
+        DbDriverResponse::Error { message, .. } => *message = redact(message),
+        _ => {}
+    }
 }
 
 /// Serves one driver over a byte stream until EOF (calls `shutdown`, returns `Ok`) or a
 /// `Shutdown` request (replies `Ok{"bye"}`, calls `shutdown`, returns `Ok`).
 ///
-/// Request contents are never logged; only the op name at `debug` level.
+/// Request contents are never logged; only the op name at `debug` level. Before dispatch the
+/// credentials (declared `secret` fields and credential-like keys) are moved out of the request
+/// config into a [`Secrets`] that is wiped as soon as the driver has answered.
 pub async fn serve<R, W, D>(mut r: R, mut w: W, mut d: D) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
     D: DbDriver,
 {
+    let secret_keys: Vec<String> = d
+        .capabilities()
+        .connection_fields
+        .into_iter()
+        .filter(|f| f.secret)
+        .map(|f| f.key)
+        .collect();
     loop {
         let req = match read_request(&mut r).await? {
             Incoming::Eof => {
@@ -101,8 +176,13 @@ where
                 d.shutdown().await;
                 return Ok(());
             }
-            other => {
-                let resp = d.handle(other).await;
+            mut other => {
+                let secrets = config_mut(&mut other)
+                    .map(|c| Secrets::extract(c, &secret_keys))
+                    .unwrap_or_default();
+                let mut resp = d.handle(other, &secrets).await;
+                drop(secrets);
+                redact_response(&mut resp);
                 tracing::debug!(op, elapsed_ms = elapsed_ms(started), "response");
                 write_response(&mut w, &resp).await?;
             }
@@ -240,7 +320,7 @@ mod tests {
             supports_kv_browser: false,
             supports_document_view: false,
             supports_local_files: false,
-            connection_fields: vec![],
+            connection_fields: vec![crate::field("pin", "PIN", false, true, None, "")],
         }
     }
 
@@ -249,9 +329,22 @@ mod tests {
             caps()
         }
 
-        async fn handle(&mut self, req: DbDriverRequest) -> DbDriverResponse {
+        async fn handle(&mut self, req: DbDriverRequest, secrets: &Secrets) -> DbDriverResponse {
             self.handled.set(self.handled.get() + 1);
             match req {
+                DbDriverRequest::ExecuteQuery { config, sql, .. } if sql == "SECRETS" => {
+                    let mut keys: Vec<&str> = config.params.keys().map(String::as_str).collect();
+                    keys.push("|");
+                    for k in ["password", "pin", "api_token", "host"] {
+                        if secrets.get(k).is_some() {
+                            keys.push(k);
+                        }
+                    }
+                    DbDriverResponse::Ok {
+                        message: keys.join(","),
+                        latency_ms: 0,
+                    }
+                }
                 DbDriverRequest::ExecuteQuery { sql, .. } if sql == "HUGE" => {
                     DbDriverResponse::QueryResult(QueryResultPage {
                         columns: vec![],
@@ -261,6 +354,22 @@ mod tests {
                         has_more: false,
                         executed_sql: "x".repeat(MAX_DRIVER_FRAME_BYTES + 1),
                     })
+                }
+                DbDriverRequest::ExecuteQuery { sql, .. } if sql.starts_with("ECHO ") => {
+                    DbDriverResponse::QueryResult(QueryResultPage {
+                        columns: vec![],
+                        rows: vec![],
+                        affected_rows: 0,
+                        elapsed_ms: 0,
+                        has_more: false,
+                        executed_sql: sql,
+                    })
+                }
+                DbDriverRequest::ExecuteQuery { sql, .. } if sql.starts_with("FAIL ") => {
+                    DbDriverResponse::Error {
+                        code: codes::QUERY_FAILED.into(),
+                        message: sql,
+                    }
                 }
                 DbDriverRequest::ExecuteQuery { sql, .. } => DbDriverResponse::Ok {
                     message: sql,
@@ -312,6 +421,62 @@ mod tests {
         result.unwrap();
         assert_eq!(handled.get(), 2, "Capabilities must not reach handle()");
         assert_eq!(shutdowns.get(), 1, "EOF triggers shutdown exactly once");
+    }
+
+    #[tokio::test]
+    async fn credentials_are_moved_out_of_the_config_before_dispatch() {
+        let (driver, _, _) = EchoDriver::new();
+        let (result, ()) = testkit::with_driver(driver, |mut c| async move {
+            let req = DbDriverRequest::ExecuteQuery {
+                config: testkit::config(
+                    "drv-echo",
+                    &[
+                        ("host", "h"),
+                        ("password", "pw"),
+                        ("pin", "1234"),
+                        ("api_token", "t"),
+                    ],
+                ),
+                sql: "SECRETS".into(),
+                limit: 0,
+                offset: 0,
+                read_only: true,
+            };
+            match c.call(&req).await.unwrap() {
+                DbDriverResponse::Ok { message, .. } => {
+                    assert_eq!(message, "host,|,password,pin,api_token");
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        })
+        .await;
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn executed_sql_and_errors_are_redacted_by_the_loop() {
+        let (driver, _, _) = EchoDriver::new();
+        let (result, ()) = testkit::with_driver(driver, |mut c| async move {
+            let sql = "ECHO ALTER ROLE app PASSWORD $pw$hunter2$pw$";
+            match c.call(&exec(sql)).await.unwrap() {
+                DbDriverResponse::QueryResult(p) => {
+                    assert_eq!(p.executed_sql, "ECHO ALTER ROLE app PASSWORD $pw$***$pw$");
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+            match c
+                .call(&exec("FAIL CREATE USER u IDENTIFIED BY \"hunter2\""))
+                .await
+                .unwrap()
+            {
+                DbDriverResponse::Error { message, .. } => {
+                    assert_eq!(message, "FAIL CREATE USER u IDENTIFIED BY \"***\"");
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        })
+        .await;
+        result.unwrap();
     }
 
     #[tokio::test]
@@ -387,6 +552,32 @@ mod tests {
         })
         .await;
         result.unwrap();
+    }
+
+    #[test]
+    fn encoding_stops_at_the_frame_limit() {
+        let row = vec![atelier_db_proto::DbValue::Text("y".repeat(1 << 20))];
+        let resp = DbDriverResponse::QueryResult(QueryResultPage {
+            columns: vec![],
+            rows: vec![row; 64],
+            affected_rows: 0,
+            elapsed_ms: 0,
+            has_more: false,
+            executed_sql: String::new(),
+        });
+        let limit = 4 << 20;
+        let mut out = FrameBuf::new(limit);
+        assert!(rmp_serde::encode::write_named(&mut out, &resp).is_err());
+        assert!(out.overflowed);
+        assert!(
+            out.buf.capacity() <= limit,
+            "buffer never grows past the limit: {}",
+            out.buf.capacity()
+        );
+        assert!(encode_bounded(&resp, limit).unwrap().is_none());
+        let small = crate::ok("fits", Instant::now());
+        let bytes = encode_bounded(&small, limit).unwrap().unwrap().buf;
+        assert_eq!(*bytes, rmp_serde::to_vec_named(&small).unwrap());
     }
 
     #[tokio::test]

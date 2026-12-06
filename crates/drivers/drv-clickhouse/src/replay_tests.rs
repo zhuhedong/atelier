@@ -465,7 +465,9 @@ fn sessions_server() -> impl Fn(&Captured) -> Reply + Send + Sync + 'static {
 async fn sessions_from_system_processes() {
     let server = fake_http::start(sessions_server()).await;
     let mut pool = crate::http::Pool::default();
-    let client = pool.get(cfg(&server)).unwrap();
+    let mut config = cfg(&server);
+    let secrets = drv_common::Secrets::extract(&mut config, &[]);
+    let client = pool.get(&config, &secrets).unwrap();
     let s = crate::sessions::inspect(client).await.unwrap();
     assert_eq!(
         (s[0].id.as_str(), s[0].duration_ms, s[0].database.as_str()),
@@ -521,6 +523,16 @@ async fn kill_session_quotes_query_id() {
             error(c.call(&kill("  ")).await.unwrap()).0,
             codes::INVALID_REQUEST
         );
+        let mut ro = config.clone();
+        ro.read_only = true;
+        let r = c
+            .call(&DbDriverRequest::KillSession {
+                config: ro,
+                session_id: "q-1".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(error(r).0, codes::READ_ONLY_VIOLATION);
     })
     .await;
     let reqs = server.captured();
@@ -596,4 +608,123 @@ async fn staged_mutations_precheck_then_apply() {
     assert_eq!(reqs[1].param("mutations_sync").as_deref(), Some("2"));
     assert_eq!(reqs[1].param("readonly"), None);
     assert!(bodies[2..].iter().all(|b| b.starts_with("SELECT count()")));
+}
+
+#[tokio::test]
+async fn redirects_are_not_followed_and_credentials_stay_put() {
+    let other = fake_http::start(|_| Reply::ok(rows(&["v"], &["String"], &[json!(["x"])]))).await;
+    for status in [301u16, 302, 303, 307, 308] {
+        let target = format!("{}/elsewhere", other.url);
+        let server = fake_http::start(move |_| Reply {
+            status,
+            headers: vec![("Location".into(), target.clone())],
+            body: String::new(),
+        })
+        .await;
+        run(&server, |mut c, config| async move {
+            let (code, message) = error(
+                c.call(&exec(&config, "SELECT 1", 10, 0, true))
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(code, codes::CONNECTION_FAILED, "{status}");
+            assert!(message.contains("redirect"), "{message}");
+            assert!(!message.contains(PASSWORD));
+            let (code, _) = error(
+                c.call(&DbDriverRequest::TestConnection { config })
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(code, codes::CONNECTION_FAILED);
+        })
+        .await;
+        assert_eq!(server.captured().len(), 2, "{status}");
+    }
+    assert!(
+        other.captured().is_empty(),
+        "the redirect target must never receive a request (or the credential headers)"
+    );
+}
+
+#[tokio::test]
+async fn credential_literals_are_redacted_in_executed_sql_and_errors() {
+    let server = fake_http::start(|r| {
+        if r.body.contains("bad") {
+            Reply::exception(
+                400,
+                62,
+                &format!("Syntax error: failed at position 1 in {}", r.body),
+            )
+        } else {
+            Reply::ok("")
+        }
+    })
+    .await;
+    run(&server, |mut c, config| async move {
+        let sql = r#"ALTER USER u IDENTIFIED WITH plaintext_password BY "hunter2""#;
+        let p = page(c.call(&exec(&config, sql, 0, 0, false)).await.unwrap());
+        assert_eq!(
+            p.executed_sql,
+            r#"ALTER USER u IDENTIFIED WITH plaintext_password BY "***""#
+        );
+        let (code, message) = error(
+            c.call(&exec(
+                &config,
+                "CREATE USER bad IDENTIFIED BY `hunter2`",
+                0,
+                0,
+                false,
+            ))
+            .await
+            .unwrap(),
+        );
+        assert_eq!(code, codes::QUERY_FAILED);
+        assert!(message.contains("IDENTIFIED BY `***`"), "{message}");
+        assert!(!message.contains("hunter2"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn line_reader_stops_at_the_line_limit() {
+    let mut body = String::from("[1]\n");
+    body.push_str(&"x".repeat(5000));
+    body.push_str("\n[2]\n");
+    let server = fake_http::start(move |_| Reply::ok(body.clone())).await;
+    let resp = reqwest::Client::new()
+        .post(&server.url)
+        .send()
+        .await
+        .unwrap();
+    let mut lines = crate::http::LineReader::with_max_line(resp, 1024);
+    assert_eq!(lines.next_line().await.unwrap().unwrap(), b"[1]");
+    let e = lines.next_line().await.unwrap_err();
+    assert_eq!(e.code, codes::FRAME_TOO_LARGE);
+    assert!(lines.next_line().await.unwrap().is_none(), "reader stops");
+}
+
+#[tokio::test]
+async fn oversized_row_is_frame_too_large() {
+    let huge = format!(
+        "{}{}\"]\n",
+        rows(&["s"], &["String"], &[]),
+        format_args!("[\"{}", "x".repeat(crate::http::MAX_LINE_BYTES))
+    );
+    let server = fake_http::start(move |_| Reply::ok(huge.clone())).await;
+    run(&server, |mut c, config| async move {
+        let (code, _) = error(
+            c.call(&exec(&config, "SELECT s FROM t", 10, 0, true))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(code, codes::FRAME_TOO_LARGE);
+        // The driver keeps serving.
+        let (code, _) = error(
+            c.call(&exec(&config, "SELECT 1; SELECT 2", 10, 0, true))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(code, codes::INVALID_REQUEST);
+    })
+    .await;
 }

@@ -7,6 +7,16 @@
 //! - Ops: `TestConnection`, `ListSchemas`, `ExecuteQuery` (one redis-cli style command line,
 //!   plus the `ATELIER.BIGKEYS` pseudo command), `InspectSessions`, `KillSession`, `ScanKeys`,
 //!   `GetKeyDetail`. Everything else answers `unsupported`.
+//! - Scripts and functions (`EVAL*`, `FCALL*`, `SCRIPT`, `FUNCTION`) are refused on read-only
+//!   requests and on prod connections (`env` = `prod` / `production` / `prd`), because the
+//!   driver cannot review the commands they run. On prod only the commands listed in
+//!   [`command`] are accepted; unknown commands are refused (`blocked_by_policy`).
+//! - `CONFIG GET` values of `requirepass`, `masterauth` and names containing `pass` / `secret` /
+//!   `key` are returned as `***`.
+//!
+//! These checks only cover what the driver sends. **For production, also restrict the driver's
+//! account with a Redis ACL** (e.g. `ACL SETUSER atelier on >… ~* &* +@all -@admin -@dangerous
+//! -@scripting`, or `+@read` for read-only use) so that the server enforces the same limits.
 
 pub mod command;
 pub mod connect;
@@ -20,7 +30,7 @@ use atelier_db_proto::{
     ConnectionConfig, DbDriverRequest, DbDriverResponse, DriverCapabilities, EngineFamily,
 };
 use connect::{Outcome, Pool};
-use drv_common::{DbDriver, DriverError, DriverResult, codes, elapsed_ms, field};
+use drv_common::{DbDriver, DriverError, DriverResult, Secrets, codes, elapsed_ms, field};
 use redis::aio::MultiplexedConnection;
 use std::future::Future;
 use std::time::Instant;
@@ -72,32 +82,40 @@ impl RedisDriver {
     }
 
     /// Runs `f` on a (cached) connection; broken connections are evicted on failure.
-    async fn with_conn<T, F, Fut>(&mut self, cfg: &ConnectionConfig, f: F) -> DriverResult<T>
+    async fn with_conn<T, F, Fut>(
+        &mut self,
+        cfg: &ConnectionConfig,
+        secrets: &Secrets,
+        f: F,
+    ) -> DriverResult<T>
     where
         F: FnOnce(MultiplexedConnection) -> Fut,
         Fut: Future<Output = Outcome<T>>,
     {
-        let (key, conn) = self.pool.get(cfg).await?;
+        let (key, conn) = self.pool.get(cfg, secrets).await?;
         let r = f(conn).await;
         self.pool.settle(key, r)
     }
 
-    async fn dispatch(&mut self, req: DbDriverRequest) -> DriverResult<DbDriverResponse> {
+    async fn dispatch(
+        &mut self,
+        req: DbDriverRequest,
+        secrets: &Secrets,
+    ) -> DriverResult<DbDriverResponse> {
         let started = Instant::now();
         Ok(match req {
             DbDriverRequest::TestConnection { config } => {
                 let msg = self
-                    .with_conn(
-                        &config,
-                        |mut c| async move { introspect::ping(&mut c).await },
-                    )
+                    .with_conn(&config, secrets, |mut c| async move {
+                        introspect::ping(&mut c).await
+                    })
                     .await?;
                 drv_common::ok(msg, started)
             }
             DbDriverRequest::ListSchemas { config } => {
                 let db = u32::try_from(connect::parse_target(&config.params)?.db).unwrap_or(0);
                 let (databases, tables) = self
-                    .with_conn(&config, |mut c| async move {
+                    .with_conn(&config, secrets, |mut c| async move {
                         introspect::list(&mut c, db).await
                     })
                     .await?;
@@ -110,10 +128,16 @@ impl RedisDriver {
                 offset,
                 read_only,
             } => {
-                let prepared = query::prepare(&sql, read_only || config.read_only)?;
+                let prepared = query::prepare(
+                    &sql,
+                    read_only || config.read_only,
+                    command::is_prod_env(&config.env),
+                )?;
                 let p = &prepared;
                 let (table, affected, note) = self
-                    .with_conn(&config, |mut c| async move { query::run(&mut c, p).await })
+                    .with_conn(&config, secrets, |mut c| async move {
+                        query::run(&mut c, p).await
+                    })
                     .await?;
                 let executed = match note {
                     Some(n) => format!("{} {n}", prepared.display),
@@ -130,10 +154,9 @@ impl RedisDriver {
             }
             DbDriverRequest::InspectSessions { config } => DbDriverResponse::Sessions {
                 sessions: self
-                    .with_conn(
-                        &config,
-                        |mut c| async move { sessions::inspect(&mut c).await },
-                    )
+                    .with_conn(&config, secrets, |mut c| async move {
+                        sessions::inspect(&mut c).await
+                    })
                     .await?,
             },
             DbDriverRequest::KillSession { config, session_id } => {
@@ -144,10 +167,9 @@ impl RedisDriver {
                     ));
                 }
                 let id = sessions::parse_client_id(&session_id)?;
-                self.with_conn(
-                    &config,
-                    |mut c| async move { sessions::kill(&mut c, id).await },
-                )
+                self.with_conn(&config, secrets, |mut c| async move {
+                    sessions::kill(&mut c, id).await
+                })
                 .await?;
                 drv_common::ok(format!("killed client {id}"), started)
             }
@@ -159,7 +181,7 @@ impl RedisDriver {
             } => {
                 let pattern = &pattern;
                 let (next_cursor, keys) = self
-                    .with_conn(&config, |mut c| async move {
+                    .with_conn(&config, secrets, |mut c| async move {
                         keys::scan_keys(&mut c, pattern, cursor, count).await
                     })
                     .await?;
@@ -168,7 +190,7 @@ impl RedisDriver {
             DbDriverRequest::GetKeyDetail { config, key } => {
                 let key = &key;
                 DbDriverResponse::KeyDetail(
-                    self.with_conn(&config, |mut c| async move {
+                    self.with_conn(&config, secrets, |mut c| async move {
                         keys::key_detail(&mut c, key).await
                     })
                     .await?,
@@ -184,8 +206,8 @@ impl DbDriver for RedisDriver {
         capabilities()
     }
 
-    async fn handle(&mut self, req: DbDriverRequest) -> DbDriverResponse {
-        self.dispatch(req).await.unwrap_or_else(Into::into)
+    async fn handle(&mut self, req: DbDriverRequest, secrets: &Secrets) -> DbDriverResponse {
+        self.dispatch(req, secrets).await.unwrap_or_else(Into::into)
     }
 
     async fn shutdown(&mut self) {

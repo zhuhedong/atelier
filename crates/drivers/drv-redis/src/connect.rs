@@ -4,7 +4,7 @@
 //! `unsupported` instead of silently connecting without encryption.
 
 use atelier_db_proto::ConnectionConfig;
-use drv_common::{DriverError, DriverResult, codes, params};
+use drv_common::{DriverError, DriverResult, Secrets, codes, params};
 use redis::aio::MultiplexedConnection;
 use redis::{
     AsyncConnectionConfig, ConnectionAddr, ConnectionInfo, ErrorKind, ProtocolVersion,
@@ -132,20 +132,19 @@ pub struct Pool {
 }
 
 impl Pool {
-    /// Returns a (cached) connection. The password is moved out of the params, used for the
-    /// handshake (RESP3 first, RESP2 fallback for servers without `HELLO`) and wiped.
+    /// Returns a (cached) connection. The password comes from the request's [`Secrets`] and is
+    /// only used for the handshake (RESP3 first, RESP2 fallback for servers without `HELLO`).
     pub async fn get(
         &mut self,
         cfg: &ConnectionConfig,
+        secrets: &Secrets,
     ) -> DriverResult<(u64, MultiplexedConnection)> {
-        let key = params::cache_key(cfg);
+        let key = params::cache_key(cfg, secrets);
         if let Some(c) = self.conns.get(&key) {
             return Ok((key, c.clone()));
         }
-        let mut p = cfg.params.clone();
-        let secret = params::take_secret(&mut p, "password");
-        let password = secret.as_deref().map(String::as_str);
-        let target = parse_target(&p)?;
+        let password = secrets.get("password");
+        let target = parse_target(&cfg.params)?;
         let conn = match open(&target, password, ProtocolVersion::RESP3).await {
             Ok(c) => c,
             Err(e) if resp3_unsupported(&e) => open(&target, password, ProtocolVersion::RESP2)

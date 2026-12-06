@@ -232,9 +232,11 @@ async fn live_postgres_sessions_and_kill() {
     let blocked = tokio::spawn(async move { waiter.simple_query(&sql).await.map(|_| ()) });
 
     let mut pool = drv_postgres::connect::Pool::default();
+    let mut cfg = cfg.clone();
+    let secrets = drv_common::Secrets::extract(&mut cfg, &[]);
     let mut found = None;
     for _ in 0..50 {
-        let client = pool.get(cfg.clone()).await.unwrap();
+        let client = pool.get(&cfg, &secrets).await.unwrap();
         let sessions = drv_postgres::sessions::inspect(client).await.unwrap();
         found = sessions
             .into_iter()
@@ -252,7 +254,7 @@ async fn live_postgres_sessions_and_kill() {
     assert!(s.query_preview.contains("count(*)"));
     assert_eq!(s.state, "active");
 
-    let client = pool.get(cfg.clone()).await.unwrap();
+    let client = pool.get(&cfg, &secrets).await.unwrap();
     let msg = drv_postgres::sessions::kill(client, &format!("cancel:{waiter_pid}"))
         .await
         .unwrap();

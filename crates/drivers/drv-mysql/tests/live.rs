@@ -236,9 +236,11 @@ async fn live_mysql_sessions_and_kill() {
     let blocked = tokio::spawn(async move { waiter.query_drop(sql).await });
 
     let mut pool = drv_mysql::connect::Pool::default();
+    let mut cfg = cfg.clone();
+    let secrets = drv_common::Secrets::extract(&mut cfg, &[]);
     let mut found = None;
     for _ in 0..50 {
-        let s = pool.get(cfg.clone()).await.unwrap();
+        let s = pool.get(&cfg, &secrets).await.unwrap();
         let sessions = drv_mysql::sessions::inspect(s).await.unwrap();
         found = sessions
             .into_iter()
@@ -256,7 +258,7 @@ async fn live_mysql_sessions_and_kill() {
     assert!(p.query_preview.starts_with("UPDATE"), "{}", p.query_preview);
     assert!(p.state.starts_with("Query"), "{}", p.state);
 
-    let s = pool.get(cfg.clone()).await.unwrap();
+    let s = pool.get(&cfg, &secrets).await.unwrap();
     drv_mysql::sessions::kill(s, &format!("cancel:{waiter_id}"))
         .await
         .unwrap();
