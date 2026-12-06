@@ -326,7 +326,7 @@ impl Drop for DriverConn {
 
 struct DriverSlot {
     driver_id: String,
-    conn: Mutex<Option<DriverConn>>,
+    conn: Arc<Mutex<Option<DriverConn>>>,
     cancel: watch::Sender<u64>,
     stats: StdMutex<SlotStats>,
 }
@@ -396,11 +396,12 @@ async fn read_stderr(mut stderr: Box<dyn AsyncRead + Send + Unpin>, tail: Stderr
         while line.last() == Some(&b'\r') {
             line.pop();
         }
-        let mut text = String::from_utf8_lossy(line).into_owned();
-        if *truncated {
-            text.push_str(" …[truncated]");
-        }
-        let text = redact_sql_secrets(&text);
+        // Losing the suffix also loses quote and URI boundaries used by redaction.
+        let text = if *truncated {
+            "[redacted] [truncated]".into()
+        } else {
+            redact_sql_secrets(&String::from_utf8_lossy(line))
+        };
         line.clear();
         *truncated = false;
         let mut t = lock(&tail);
@@ -441,7 +442,12 @@ fn demo_init_key(cfg: &ConnectionConfig, req: &DbDriverRequest) -> Option<u64> {
         .params
         .get("demo_seed")
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
-    if !seed || cfg.read_only || matches!(req, DbDriverRequest::TestConnection { .. }) {
+    if cfg.driver_id != "drv-sqlite"
+        || cfg.id != crate::connections::DEMO_CONNECTION_ID
+        || !seed
+        || cfg.read_only
+        || matches!(req, DbDriverRequest::TestConnection { .. })
+    {
         return None;
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -470,6 +476,68 @@ pub struct DriverHub {
     install_lock: Mutex<()>,
     reaper_started: AtomicBool,
     total_requests: AtomicU64,
+}
+
+/// Pins both the driver slot and the resolved connection configuration for a SQLite rebuild.
+pub(crate) struct RebuildLease<'a> {
+    hub: &'a DriverHub,
+    slot: Arc<DriverSlot>,
+    guard: tokio::sync::OwnedMutexGuard<Option<DriverConn>>,
+    cancel: watch::Receiver<u64>,
+    config: MaterializedConfig,
+    clean: bool,
+}
+
+impl RebuildLease<'_> {
+    pub(crate) fn is_live(&self) -> bool {
+        self.guard.is_some() && !self.cancel.has_changed().unwrap_or(true)
+    }
+
+    /// Release a process only after restoring its connection state.
+    pub(crate) fn finish(mut self) {
+        self.clean = true;
+    }
+
+    pub(crate) async fn execute(
+        &mut self,
+        sql: &str,
+        page: Page,
+    ) -> Result<QueryResultPage, HubError> {
+        if !self.is_live() {
+            return Err(HubError::Cancelled {
+                driver_id: self.slot.driver_id.clone(),
+            });
+        }
+        let req = SealedRequest(DbDriverRequest::ExecuteQuery {
+            config: self.config.config().clone(),
+            sql: sql.into(),
+            limit: page.limit,
+            offset: page.offset,
+            read_only: false,
+        });
+        match self
+            .hub
+            .exchange(
+                &self.slot,
+                &mut self.guard,
+                &req,
+                self.hub.cfg.default_request_timeout,
+                &mut self.cancel,
+            )
+            .await?
+        {
+            DbDriverResponse::QueryResult(p) => Ok(p),
+            resp => Err(DriverHub::fail(&self.slot.driver_id, "execute_query", resp)),
+        }
+    }
+}
+
+impl Drop for RebuildLease<'_> {
+    fn drop(&mut self) {
+        if !self.clean {
+            self.slot.clear(&mut self.guard);
+        }
+    }
 }
 
 enum IoFailure {
@@ -593,7 +661,7 @@ impl DriverHub {
             .or_insert_with(|| {
                 Arc::new(DriverSlot {
                     driver_id: driver_id.to_string(),
-                    conn: Mutex::new(None),
+                    conn: Arc::new(Mutex::new(None)),
                     cancel: watch::channel(0).0,
                     stats: StdMutex::new(SlotStats::default()),
                 })
@@ -772,7 +840,7 @@ impl DriverHub {
     async fn exchange(
         &self,
         slot: &DriverSlot,
-        g: &mut tokio::sync::MutexGuard<'_, Option<DriverConn>>,
+        g: &mut Option<DriverConn>,
         req: &SealedRequest,
         timeout: Duration,
         cancel_rx: &mut watch::Receiver<u64>,
@@ -891,6 +959,43 @@ impl DriverHub {
         params.insert("host".into(), local_host);
         params.insert("port".into(), local_port.to_string());
         Ok(())
+    }
+
+    pub(crate) async fn sqlite_rebuild_lease(
+        &self,
+        cfg: &ConnectionConfig,
+    ) -> Result<RebuildLease<'_>, HubError> {
+        if cfg.driver_id != "drv-sqlite" || cfg.read_only {
+            return Err(HubError::Protocol(
+                "rebuild requires writable SQLite".into(),
+            ));
+        }
+        let caps = self.capabilities(&cfg.driver_id).await?;
+        let keys: Vec<_> = caps
+            .connection_fields
+            .iter()
+            .filter(|f| f.secret)
+            .map(|f| f.key.clone())
+            .collect();
+        validate_entry(cfg, &keys).map_err(|e| HubError::Secret(e.to_string()))?;
+        let mut config = MaterializedConfig::materialize(cfg, &*self.secrets)
+            .map_err(|e| HubError::Secret(e.to_string()))?;
+        self.apply_tunnel(&caps, &mut config).await?;
+        let slot = self.slot(&cfg.driver_id);
+        let mut cancel = slot.cancel.subscribe();
+        let mut guard = tokio::select! {
+            guard = slot.conn.clone().lock_owned() => guard,
+            _ = cancel.changed() => return Err(HubError::Cancelled { driver_id: cfg.driver_id.clone() }),
+        };
+        self.ensure_conn(&slot, &mut guard).await?;
+        Ok(RebuildLease {
+            hub: self,
+            slot,
+            guard,
+            cancel,
+            config,
+            clean: false,
+        })
     }
 
     /// Raw channel: validates the config, pre-checks capabilities, materialises credentials and
@@ -1425,6 +1530,25 @@ pub(crate) mod tests {
         lock(rec).iter().filter(|r| pred(r)).count()
     }
 
+    #[tokio::test]
+    async fn rebuild_lease_excludes_other_calls_and_discards_unfinished_process() {
+        let (hub, spawner, _) = fake_hub();
+        let cfg = config("c", "drv-sqlite", "dev");
+        let mut lease = hub.sqlite_rebuild_lease(&cfg).await.unwrap();
+        lease.execute("BEGIN", Page::default()).await.unwrap();
+        let other = hub.test_connection(&cfg);
+        tokio::pin!(other);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut other)
+                .await
+                .is_err()
+        );
+        assert_eq!(hub.total_requests(), 1);
+        drop(lease);
+        other.await.unwrap();
+        assert_eq!(spawner.spawn_count(), 2);
+    }
+
     #[test]
     fn codes_match_contract() {
         assert_eq!(codes::ALL.len(), 11);
@@ -1692,7 +1816,11 @@ pub(crate) mod tests {
         let r2 = rec.clone();
         let spawner = Arc::new(StderrSpawner(
             InMemorySpawner::new(move |id, s| fake_driver(s, caps(id), r2.clone())),
-            b"warn: auth failed for password=hunter2\nAUTH default hunter2\n".to_vec(),
+            format!(
+                "warn: auth failed for password=hunter2\nAUTH default hunter2\nPASSWORD 'hunter2{}",
+                "x".repeat(STDERR_LINE_MAX)
+            )
+            .into_bytes(),
         ));
         let hub = DriverHub::new(test_cfg(), Arc::new(NoSecrets)).with_spawner(spawner);
         hub.test_connection(&config("p", "drv-postgres", "dev"))
@@ -1701,13 +1829,14 @@ pub(crate) mod tests {
         let mut tail = Vec::new();
         for _ in 0..50 {
             tail = hub.running().await[0].stderr_tail.clone();
-            if tail.len() == 2 {
+            if tail.len() == 3 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(tail.len(), 2, "{tail:?}");
-        assert!(tail.iter().all(|l| !l.contains("hunter2")), "{tail:?}");
+        assert_eq!(tail.len(), 3);
+        assert_eq!(tail[2], "[redacted] [truncated]");
+        assert!(tail.iter().all(|l| !l.contains("hunter2")));
     }
 
     #[tokio::test]
@@ -1740,7 +1869,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn demo_configs_are_initialised_write_capable_once_per_process() {
         let (hub, spawner, rec) = fake_hub();
-        let mut demo = config("demo", "drv-sqlite", "dev");
+        let mut demo = config(crate::connections::DEMO_CONNECTION_ID, "drv-sqlite", "dev");
         demo.params.insert("path".into(), "/tmp/demo.sqlite".into());
         demo.params.insert("demo_seed".into(), "true".into());
         let ops = |rec: &Recorded| -> Vec<&'static str> {
@@ -1782,7 +1911,6 @@ pub(crate) mod tests {
 
         lock(&rec).clear();
         let mut ro = demo.clone();
-        ro.id = "ro".into();
         ro.read_only = true;
         hub.execute(
             &ro,
@@ -1793,12 +1921,13 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        let plain = config("plain", "drv-sqlite", "dev");
+        let mut plain = demo.clone();
+        plain.id = "other".into();
         hub.list_schemas(&plain).await.unwrap();
         assert_eq!(
             ops(&rec),
             ["execute_query", "list_schemas"],
-            "only demo_seed, never read-only"
+            "writable initialization is reserved for the built-in SQLite demo"
         );
     }
 

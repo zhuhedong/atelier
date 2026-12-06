@@ -7,9 +7,7 @@ use mod_db::connections::{DEMO_CONNECTION_ID, demo_db_path};
 use mod_db::devkit::codegen::{CodegenOptions, CodegenTarget, generate_entity};
 use mod_db::devkit::export::{ExportFormat, Exporter, copy_as_insert};
 use mod_db::devkit::faker::{FakerLocale, FakerSpec, generate_rows};
-use mod_db::devkit::mcp::{
-    DbMcpHandler, ERR_AI_EXCLUDED, ERR_READ_ONLY, McpConfig, serve_mcp_http,
-};
+use mod_db::devkit::mcp::{DbMcpHandler, ERR_NOT_FOUND, ERR_READ_ONLY, McpConfig, serve_mcp_http};
 use mod_db::safety::audit::AuditOutcome;
 use mod_db::safety::guard::SafetyReason;
 use mod_db::schema_diff::data_diff::{DataDiffOptions, diff_table_data, plan_data_sync};
@@ -899,6 +897,7 @@ async fn s13_ai_context_masking_and_exclusion() {
 async fn s14_prod_guard_rails_and_audit() {
     let env = Env::new();
     let prod = env.add_demo_copy("prod", "prod");
+    env.hub.test_connection(&prod).await.unwrap();
 
     for sql in ["DELETE FROM customers", "DROP TABLE customers"] {
         let run = env.run("prod", sql, true).await;
@@ -1041,6 +1040,41 @@ fn tool_call(id: u64, name: &str, args: Value) -> Value {
 }
 
 #[tokio::test]
+async fn mcp_metadata_does_not_create_missing_sqlite_file() {
+    let env = Env::new();
+    let path = env.dir.join("missing.sqlite");
+    let config = env.config(
+        "missing",
+        "dev",
+        &[
+            ("path", path.to_str().unwrap()),
+            ("create_if_missing", "true"),
+        ],
+    );
+    let mut entry = DbConnectionEntry::new(config);
+    entry.mcp_enabled = true;
+    env.wb.upsert_connection(entry).unwrap();
+    let handler =
+        DbMcpHandler::new(env.wb.clone(), McpConfig::new("readonly-metadata-test")).unwrap();
+    for tool in ["list_tables", "describe_table"] {
+        let request = tool_call(
+            1,
+            tool,
+            json!({"connection_id": "missing", "table": "missing"}),
+        );
+        let reply = handler.handle_jsonrpc(&request).await.unwrap();
+        assert!(
+            reply["error"].is_object()
+                || reply["result"]["structuredContent"]["tables"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)
+        );
+        assert!(!path.exists(), "{tool} created a database");
+    }
+    env.close().await;
+}
+
+#[tokio::test]
 async fn s15_readonly_mcp() {
     let env = Env::new();
     let mut hidden = env.config(
@@ -1053,6 +1087,15 @@ async fn s15_readonly_mcp() {
     );
     hidden.ai_exclude = true;
     env.add(hidden);
+
+    env.add_file("disabled", "dev");
+    let mut demo = env.wb.connection(DEMO).unwrap();
+    env.hub.test_connection(&demo.config).await.unwrap();
+    demo.mcp_enabled = true;
+    env.wb.upsert_connection(demo).unwrap();
+    let mut excluded = env.wb.connection("hidden").unwrap();
+    excluded.mcp_enabled = true;
+    env.wb.upsert_connection(excluded).unwrap();
 
     let token = "e2e-token-0123456789abcdef0123456789";
     let mut cfg = McpConfig::new(token);
@@ -1098,7 +1141,20 @@ async fn s15_readonly_mcp() {
         .as_array()
         .unwrap();
     assert!(conns.iter().any(|c| c["id"] == DEMO));
-    assert!(!conns.iter().any(|c| c["id"] == "hidden"));
+    assert!(
+        !conns
+            .iter()
+            .any(|c| c["id"] == "hidden" || c["id"] == "disabled")
+    );
+    for id in ["disabled", "absent"] {
+        let (_, denied) = http(
+            addr,
+            &tool_call(2, "list_tables", json!({"connection_id":id})),
+            Some(token),
+        )
+        .await;
+        assert_eq!(denied["error"]["code"], ERR_NOT_FOUND);
+    }
 
     let q = json!({ "connection_id": DEMO, "sql": "SELECT id, name, email, phone, password_hash FROM customers ORDER BY id", "limit": 100 });
     let (status, v) = http(addr, &tool_call(3, "run_readonly_query", q), Some(token)).await;
@@ -1126,14 +1182,14 @@ async fn s15_readonly_mcp() {
     let before = env.hub.total_requests();
     let ex = json!({ "connection_id": "hidden", "sql": "SELECT 1" });
     let (_, v) = http(addr, &tool_call(5, "run_readonly_query", ex), Some(token)).await;
-    assert_eq!(v["error"]["code"], ERR_AI_EXCLUDED, "{v}");
+    assert_eq!(v["error"]["code"], ERR_NOT_FOUND, "{v}");
     let (_, v) = http(
         addr,
         &tool_call(6, "list_tables", json!({ "connection_id": "hidden" })),
         Some(token),
     )
     .await;
-    assert_eq!(v["error"]["code"], ERR_AI_EXCLUDED, "{v}");
+    assert_eq!(v["error"]["code"], ERR_NOT_FOUND, "{v}");
     assert_eq!(env.hub.total_requests(), before);
 
     let mut open = McpConfig::new(token);
@@ -1494,5 +1550,99 @@ async fn s23_sqlite_rebuild_success_is_atomic_and_converges() {
         matches!(bad.runs[0].outcome, StatementOutcome::Failed { .. }),
         "foreign keys are enforced again"
     );
+    env.close().await;
+}
+
+#[tokio::test]
+async fn s24_sqlite_rebuild_leaves_callers_transaction_open() {
+    let env = Env::new();
+    env.add_file("src", "dev");
+    env.add_file("dst", "dev");
+    env.exec("src", "CREATE TABLE t (v TEXT NOT NULL)").await;
+    env.exec("dst", "CREATE TABLE t (v TEXT)").await;
+    let plan = rebuild_plan(&env).await;
+    env.exec("dst", "BEGIN; INSERT INTO t VALUES ('pending')")
+        .await;
+    assert!(env.wb.apply_sync_plan("dst", &plan, true).await.is_err());
+    env.exec("dst", "COMMIT").await;
+    assert_eq!(
+        env.scalar("dst", "SELECT count(*) FROM t").await,
+        DbValue::Int64(1)
+    );
+    assert_eq!(foreign_keys_on(&env).await, DbValue::Int64(1));
+    env.close().await;
+}
+
+#[tokio::test]
+async fn s25_sqlite_rebuild_preserves_composite_unique() {
+    let env = Env::new();
+    env.add_file("src", "dev");
+    env.add_file("dst", "dev");
+    env.exec(
+        "src",
+        "CREATE TABLE t (a TEXT, b TEXT, c TEXT NOT NULL, UNIQUE(a,b))",
+    )
+    .await;
+    env.exec("dst", "CREATE TABLE t (a TEXT, b TEXT, c TEXT, UNIQUE(a,b)); INSERT INTO t VALUES ('one','two','ok')").await;
+    let plan = rebuild_plan(&env).await;
+    assert!(
+        env.wb
+            .apply_sync_plan("dst", &plan, true)
+            .await
+            .unwrap()
+            .succeeded()
+    );
+    assert!(
+        !env.run("dst", "INSERT INTO t VALUES ('one','two','other')", true)
+            .await
+            .succeeded()
+    );
+    env.exec("dst", "INSERT INTO t VALUES ('one','three','other')")
+        .await;
+    env.exec(
+        "src",
+        "DROP TABLE t; CREATE TABLE t (a TEXT, b TEXT, c TEXT)",
+    )
+    .await;
+    let different = rebuild_plan(&env).await;
+    assert!(different.errors.iter().any(|msg| msg.contains("UNIQUE")));
+    assert!(
+        env.wb
+            .apply_sync_plan("dst", &different, true)
+            .await
+            .is_err()
+    );
+    env.close().await;
+}
+
+#[tokio::test]
+async fn s26_sqlite_rebuild_refuses_check_before_drop() {
+    let env = Env::new();
+    env.add_file("src", "dev");
+    env.add_file("dst", "dev");
+    env.exec("src", "CREATE TABLE t (v INTEGER NOT NULL)").await;
+    env.exec(
+        "dst",
+        "CREATE TABLE t (v INTEGER CHECK(v > 0)); INSERT INTO t VALUES (1)",
+    )
+    .await;
+    let plan = rebuild_plan(&env).await;
+    let err = env
+        .wb
+        .apply_sync_plan("dst", &plan, true)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("cannot preserve"));
+    assert!(
+        !env.run("dst", "INSERT INTO t VALUES (-1)", true)
+            .await
+            .succeeded()
+    );
+    assert_eq!(
+        env.scalar("dst", "SELECT count(*) FROM t").await,
+        DbValue::Int64(1)
+    );
+    assert_eq!(leftover_tmp_tables(&env).await, 0);
+    assert_eq!(foreign_keys_on(&env).await, DbValue::Int64(1));
     env.close().await;
 }

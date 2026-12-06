@@ -7,7 +7,7 @@ use crate::connections::{
     ConnectionStore, DbConnectionEntry, QuarantinedConnection, connections_path, db_dir,
 };
 use crate::dialect::Dialect;
-use crate::driver_hub::{DriverHub, HubError, Page, RequestOptions, SchemaSnapshot};
+use crate::driver_hub::{DriverHub, HubError, Page, RebuildLease, RequestOptions, SchemaSnapshot};
 use crate::error::DbError;
 use crate::safety::audit::{AuditEntry, AuditLog, AuditOutcome, safe_statement};
 use crate::safety::guard::{
@@ -390,13 +390,26 @@ impl DbWorkbench {
         sql: &str,
         o: RunOptions,
     ) -> Result<ScriptRun, DbError> {
-        let entry = self.entry(conn_id)?;
+        let mut entry = self.entry(conn_id)?;
+        entry.config.read_only |= self.toggles(conn_id).read_only_lock;
         let cfg = &entry.config;
         let engine = engine_of(cfg)?;
-        let policy = SafetyPolicy::for_connection(cfg, self.toggles(conn_id).read_only_lock);
+        let policy = SafetyPolicy::for_connection(cfg, false);
         let verdict = self.evaluate(engine, &policy, sql);
         let read_only = policy.read_only;
 
+        self.run_evaluated(cfg, verdict, read_only, o, None).await
+    }
+
+    async fn run_evaluated(
+        &self,
+        cfg: &ConnectionConfig,
+        verdict: ScriptVerdict,
+        read_only: bool,
+        o: RunOptions,
+        mut lease: Option<&mut RebuildLease<'_>>,
+    ) -> Result<ScriptRun, DbError> {
+        let conn_id = &cfg.id;
         let halt = match &verdict.overall {
             SafetyVerdict::Block(_) => Some(true),
             SafetyVerdict::RequireConfirm(_) if !o.confirmed => Some(false),
@@ -458,16 +471,20 @@ impl DbWorkbench {
                 continue;
             }
             let started = Instant::now();
-            let res = self
-                .hub
-                .execute(
-                    cfg,
-                    &st.text,
-                    o.page,
-                    read_only,
-                    RequestOptions { timeout: o.timeout },
-                )
-                .await;
+            let res = match lease.as_deref_mut() {
+                Some(lease) => lease.execute(&st.text, o.page).await,
+                None => {
+                    self.hub
+                        .execute(
+                            cfg,
+                            &st.text,
+                            o.page,
+                            read_only,
+                            RequestOptions { timeout: o.timeout },
+                        )
+                        .await
+                }
+            };
             let elapsed = started.elapsed().as_millis() as u64;
             let outcome = match res {
                 Ok(mut page) => {
@@ -533,7 +550,8 @@ impl DbWorkbench {
         sql: &str,
         page: Page,
     ) -> Result<QueryResultPage, DbError> {
-        let entry = self.entry(conn_id)?;
+        let mut entry = self.entry(conn_id)?;
+        entry.config.read_only |= self.toggles(conn_id).read_only_lock;
         let text = single_read_statement(engine_of(&entry.config)?, sql)?;
         let mut result = self
             .hub
@@ -674,7 +692,8 @@ impl DbWorkbench {
         if !refresh && let Some(s) = rlock(&self.schema_cache).get(conn_id) {
             return Ok(s.clone());
         }
-        let entry = self.entry(conn_id)?;
+        let mut entry = self.entry(conn_id)?;
+        entry.config.read_only |= self.toggles(conn_id).read_only_lock;
         let snap = self.hub.list_schemas(&entry.config).await?;
         wlock(&self.schema_cache).insert(conn_id.into(), snap.clone());
         Ok(snap)
@@ -686,7 +705,8 @@ impl DbWorkbench {
     }
 
     pub async fn describe(&self, conn_id: &str, table: &str) -> Result<TableSchema, DbError> {
-        let entry = self.entry(conn_id)?;
+        let mut entry = self.entry(conn_id)?;
+        entry.config.read_only |= self.toggles(conn_id).read_only_lock;
         let t = self.hub.describe_table(&entry.config, table).await?;
         if let Some(snap) = wlock(&self.schema_cache).get_mut(conn_id)
             && let Some(slot) = snap
@@ -791,9 +811,9 @@ impl DbWorkbench {
     /// Runs a structure / data sync plan through [`run_script`](Self::run_script) (same guard
     /// rails; destructive plans need `confirmed`) and drops the schema cache.
     ///
-    /// SQLite table rebuilds run as one transaction with foreign keys off: tables with triggers
-    /// are refused before anything runs, `PRAGMA foreign_key_check` must be clean before
-    /// COMMIT, and every failure path rolls back and switches foreign keys back on.
+    /// SQLite rebuilds hold one exclusive driver lease. Preflight rejects unrepresentable
+    /// target definitions before DDL, and foreign_key_check must pass before COMMIT.
+    /// Cancellation or failed cleanup discards the leased process.
     pub async fn apply_sync_plan(
         &self,
         conn_id: &str,
@@ -834,124 +854,82 @@ impl DbWorkbench {
         if verdict.overall.is_blocked()
             || (matches!(verdict.overall, SafetyVerdict::RequireConfirm(_)) && !confirmed)
         {
-            return self.run_script(&cfg.id, &script, o).await;
+            return self
+                .run_evaluated(cfg, verdict, policy.read_only, o, None)
+                .await;
         }
-        if !plan.rebuilt_tables.is_empty() {
-            let names = plan
-                .rebuilt_tables
-                .iter()
-                .map(|t| d.string_literal(&t.to_lowercase()))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let sql = format!(
-                "SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger' AND lower(tbl_name) IN ({names})"
-            );
-            let page = self
-                .hub
-                .execute(
-                    cfg,
-                    &sql,
-                    Page {
-                        limit: 100,
-                        offset: 0,
-                    },
-                    true,
-                    RequestOptions::default(),
-                )
-                .await?;
-            if !page.rows.is_empty() {
-                let found = page
-                    .rows
-                    .iter()
-                    .map(|r| {
-                        r.iter()
-                            .map(DbValue::to_display_string)
-                            .collect::<Vec<_>>()
-                            .join(" on ")
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(DbError::Invalid(format!(
-                    "rebuilding would drop trigger(s) {found}; drop and recreate them manually, nothing was changed"
-                )));
+        let mut lease = self.hub.sqlite_rebuild_lease(cfg).await?;
+        // BEGIN fails without affecting an existing transaction. Never roll that transaction back.
+        if let Err(e) = lease.execute("BEGIN", o.page).await {
+            if matches!(e, HubError::Driver { .. }) {
+                lease.finish();
             }
+            return Err(e.into());
         }
+        lease.execute("ROLLBACK", o.page).await?;
+        if plan.rebuilt_tables.is_empty() {
+            lease.finish();
+            return Err(DbError::Invalid(
+                "SQLite rebuild plan must identify the tables to inspect".into(),
+            ));
+        }
+        let phase = |sql: &str| self.evaluate(Engine::Sql(d), &policy, sql);
         let n = plan.statements.len();
+        let opening = plan.statements[..2].join(";\n");
         let mut run = self
-            .run_script(&cfg.id, &plan.statements[..n - 2].join(";\n"), o)
+            .run_evaluated(cfg, phase(&opening), false, o, Some(&mut lease))
             .await?;
         if !run.succeeded() {
-            self.sqlite_restore(cfg).await;
+            // BEGIN failed; no transaction was opened by the rebuild.
+            lease.execute(SQLITE_FK_ON, o.page).await?;
+            lease.finish();
             return Ok(run);
         }
-        let check = self
-            .hub
-            .execute(
-                cfg,
-                "PRAGMA foreign_key_check",
-                Page {
-                    limit: 20,
-                    offset: 0,
-                },
-                false,
-                RequestOptions::default(),
-            )
-            .await;
-        match check {
-            Ok(p) if p.rows.is_empty() => {}
-            Ok(p) => {
-                self.sqlite_restore(cfg).await;
-                let sample = p
+        let result = async {
+            for table in &plan.rebuilt_tables {
+                sqlite_check_rebuild_definition(&mut lease, table).await?;
+            }
+            let body = plan.statements[2..n - 2].join(";\n");
+            let body_run = self
+                .run_evaluated(cfg, phase(&body), false, o, Some(&mut lease))
+                .await?;
+            run.runs.extend(body_run.runs);
+            run.audit_failed |= body_run.audit_failed;
+            if run.succeeded()
+                && !lease
+                    .execute("PRAGMA foreign_key_check", o.page)
+                    .await?
                     .rows
-                    .iter()
-                    .map(|r| {
-                        r.iter()
-                            .map(DbValue::to_display_string)
-                            .collect::<Vec<_>>()
-                            .join("/")
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(DbError::Invalid(format!(
-                    "foreign_key_check found violations ({sample}); the rebuild was rolled back"
-                )));
-            }
-            Err(e) => {
-                self.sqlite_restore(cfg).await;
-                return Err(e.into());
-            }
-        }
-        let tail = self
-            .run_script(&cfg.id, &plan.statements[n - 2..].join(";\n"), o)
-            .await?;
-        if !tail.succeeded() {
-            self.sqlite_restore(cfg).await;
-        }
-        run.runs.extend(tail.runs);
-        run.audit_failed |= tail.audit_failed;
-        Ok(run)
-    }
-
-    /// Best effort: no transaction left open, foreign keys enforced again.
-    async fn sqlite_restore(&self, cfg: &ConnectionConfig) {
-        for sql in ["ROLLBACK", SQLITE_FK_ON] {
-            if let Err(e) = self
-                .hub
-                .execute(
-                    cfg,
-                    sql,
-                    Page {
-                        limit: 1,
-                        offset: 0,
-                    },
-                    false,
-                    RequestOptions::default(),
-                )
-                .await
+                    .is_empty()
             {
-                tracing::debug!(code = e.code(), "sqlite restore step `{sql}` failed");
+                return Err(DbError::Invalid(
+                    "foreign_key_check found violations; the rebuild was rolled back".into(),
+                ));
             }
+            Ok(())
         }
+        .await;
+        // A dropped future, transport error, or failed cleanup discards this process.
+        if result.is_err() || !run.succeeded() {
+            if lease.is_live() {
+                lease.execute("ROLLBACK", o.page).await?;
+                lease.execute(SQLITE_FK_ON, o.page).await?;
+                lease.finish();
+            }
+            result?;
+        } else {
+            let closing = plan.statements[n - 2..].join(";\n");
+            let tail = self
+                .run_evaluated(cfg, phase(&closing), false, o, Some(&mut lease))
+                .await?;
+            if tail.succeeded() {
+                lease.finish();
+            }
+            run.runs.extend(tail.runs);
+            run.audit_failed |= tail.audit_failed;
+        }
+        run.verdict = verdict;
+        Ok(run)
     }
 
     /// Target policy first: read-only → Block; Prod: `TruncateFirst` → Block, otherwise
@@ -1067,7 +1045,8 @@ impl DbWorkbench {
         targets: &[String],
         o: &AiSqlOptions,
     ) -> Result<AiSqlContext, AiSqlError> {
-        let entry = self.entry(conn_id)?;
+        let mut entry = self.entry(conn_id)?;
+        entry.config.read_only |= self.toggles(conn_id).read_only_lock;
         ensure_ai_allowed(&entry.config)?;
         let snap = self.schema(conn_id, false).await?;
         build_context(
@@ -1081,6 +1060,84 @@ impl DbWorkbench {
         )
         .await
     }
+}
+
+/// Inspect on the write connection inside the rebuild transaction, so neither a competing client
+/// nor another driver request can replace a checked definition before DROP TABLE.
+async fn sqlite_check_rebuild_definition(
+    lease: &mut RebuildLease<'_>,
+    table: &str,
+) -> Result<(), DbError> {
+    use crate::safety::splitter::{Tok, tokens};
+    let name = Dialect::Sqlite.string_literal(table);
+    let tmp = Dialect::Sqlite.string_literal(&format!("_atelier_new_{table}"));
+    let page = Page {
+        limit: 1,
+        offset: 0,
+    };
+    let exists = format!("SELECT 1 FROM temp.sqlite_master WHERE tbl_name COLLATE NOCASE IN ({name}, {tmp})
+        UNION ALL SELECT 1 FROM main.sqlite_master WHERE type = 'trigger' AND tbl_name = {name} COLLATE NOCASE");
+    if !lease.execute(&exists, page).await?.rows.is_empty() {
+        return Err(DbError::Invalid(format!(
+            "rebuilding `{table}` would affect a trigger or a temporary object"
+        )));
+    }
+    let query = format!(
+        "SELECT sql FROM main.sqlite_master WHERE type='table' AND name = {name} COLLATE NOCASE"
+    );
+    let result = lease.execute(&query, page).await?;
+    let Some([DbValue::Text(sql)]) = result.rows.first().map(Vec::as_slice) else {
+        return Err(DbError::Invalid(format!(
+            "missing SQLite table definition for `{table}`"
+        )));
+    };
+    let (toks, unclosed) = tokens(sql, Dialect::Sqlite);
+    let unsupported = [
+        "CHECK",
+        "ON",
+        "AS",
+        "GENERATED",
+        "COLLATE",
+        "WITHOUT",
+        "STRICT",
+        "AUTOINCREMENT",
+        "DEFERRABLE",
+        "INITIALLY",
+        "MATCH",
+        "VIRTUAL",
+        "ASC",
+        "DESC",
+        "CONSTRAINT",
+    ];
+    if unclosed
+        || toks
+            .iter()
+            .any(|t| t.kind == Tok::Word && unsupported.iter().any(|kw| t.is_word(sql, kw)))
+    {
+        return Err(DbError::Invalid(format!(
+            "cannot preserve the SQLite definition of `{table}` during rebuild"
+        )));
+    }
+    let query = format!(
+        "SELECT 1 FROM pragma_index_list({name}, 'main') i,
+        pragma_index_xinfo(i.name, 'main') x WHERE i.partial OR
+        (x.key AND (x.cid < 0 OR x.desc OR x.coll != 'BINARY' COLLATE NOCASE))"
+    );
+    if !lease.execute(&query, page).await?.rows.is_empty() {
+        return Err(DbError::Invalid(format!(
+            "cannot preserve a partial, expression or ordered index on `{table}`"
+        )));
+    }
+    let query = format!(
+        "SELECT 1 FROM pragma_table_xinfo({name}, 'main') a, pragma_table_xinfo({name}, 'main') b
+        WHERE a.pk > 0 AND b.pk > a.pk AND b.cid < a.cid"
+    );
+    if !lease.execute(&query, page).await?.rows.is_empty() {
+        return Err(DbError::Invalid(format!(
+            "cannot preserve primary key order on `{table}`"
+        )));
+    }
+    Ok(())
 }
 
 fn sync_opts(confirmed: bool) -> RunOptions {
@@ -1109,7 +1166,14 @@ pub(crate) fn single_read_statement(engine: Engine, sql: &str) -> Result<String,
             let [st] = stmts.as_slice() else {
                 return Err(DbError::Blocked(vec![SafetyReason::MultiStatementInMcp]));
             };
-            (st.text.clone(), classify(&st.text, d).is_write)
+            let info = classify(&st.text, d);
+            (
+                st.text.clone(),
+                info.is_write
+                    || info.operations().iter().any(|op| {
+                        op.effective == crate::safety::splitter::StatementKind::Transaction
+                    }),
+            )
         }
         Engine::Redis => {
             let t = sql.trim();
@@ -1298,6 +1362,46 @@ pub(crate) mod tests {
                 .await,
             Err(DbError::ConnectionNotFound(_))
         ));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn transactions_and_metadata_obey_read_only_intent() {
+        let (wb, rec, dir) = workbench();
+        wb.set_read_only_lock("dev", true);
+        for sql in [
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
+            "SAVEPOINT s",
+            "RELEASE s",
+            "END",
+            "SET autocommit=1",
+        ] {
+            assert!(
+                matches!(
+                    wb.fetch_page("dev", sql, Page::default()).await,
+                    Err(DbError::Blocked(_))
+                ),
+                "{sql}"
+            );
+            let run = wb
+                .run_script("dev", sql, RunOptions::default())
+                .await
+                .unwrap();
+            assert!(
+                matches!(run.verdict.overall, SafetyVerdict::Block(_)),
+                "{sql}"
+            );
+        }
+        assert!(executed(&rec).is_empty());
+        wb.schema("dev", true).await.unwrap();
+        assert!(
+            rec.lock().unwrap().iter().any(
+                |req| matches!(req, DbDriverRequest::ListSchemas {config} if config.read_only)
+            )
+        );
+        assert!(!wb.connection("dev").unwrap().config.read_only);
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -1545,6 +1649,10 @@ pub(crate) mod tests {
                                 } else {
                                     vec![]
                                 })
+                            } else if sql.starts_with("SELECT sql FROM main.sqlite_master") {
+                                page(vec![vec![DbValue::Text(
+                                    "CREATE TABLE t (id INTEGER)".into(),
+                                )]])
                             } else if sql == "PRAGMA foreign_key_check" {
                                 page(if mode == Rebuild::Violation {
                                     row()
@@ -1623,14 +1731,17 @@ pub(crate) mod tests {
             .unwrap();
         assert!(run.succeeded());
         let s = sent.lock().unwrap().clone();
-        assert!(s[0].contains("type = 'trigger'"));
-        assert_eq!(s[1..3], ["PRAGMA foreign_keys=OFF", "BEGIN"]);
+        assert_eq!(
+            s[..4],
+            ["BEGIN", "ROLLBACK", "PRAGMA foreign_keys=OFF", "BEGIN"]
+        );
+        assert!(s[4].contains("type = 'trigger'"));
         let check = s
             .iter()
             .position(|x| x == "PRAGMA foreign_key_check")
             .unwrap();
         assert_eq!(s[check + 1..], ["COMMIT", "PRAGMA foreign_keys=ON"]);
-        assert!(!s.contains(&"ROLLBACK".to_string()));
+        assert!(!s[2..].contains(&"ROLLBACK".to_string()));
         std::fs::remove_dir_all(dir).ok();
 
         let (wb, sent, dir) = rebuild_workbench(Rebuild::Trigger);
@@ -1639,7 +1750,12 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("trigger"), "{err}");
-        assert_eq!(sent.lock().unwrap().len(), 1, "only the trigger lookup ran");
+        let s = sent.lock().unwrap().clone();
+        assert_eq!(tail(&s), restore);
+        assert!(
+            s.iter()
+                .all(|sql| !sql.starts_with("DROP ") && !sql.starts_with("CREATE "))
+        );
         std::fs::remove_dir_all(dir).ok();
 
         let (wb, sent, dir) = rebuild_workbench(Rebuild::Violation);

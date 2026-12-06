@@ -2,7 +2,8 @@
 //! 127.0.0.1 only, requires `Authorization: Bearer <token>` (constant-time compare), hides
 //! `ai_exclude` connections, accepts a single SELECT / SHOW / EXPLAIN (no ANALYZE) per call,
 //! always sends `read_only = true`, caps rows and masks sensitive columns and values. Vault
-//! content is never exposed.
+//! content is never exposed. MCP requires explicit per-connection `mcp_enabled` opt-in.
+//! Configure each enabled connection with a read-only, least-privilege database account.
 
 use crate::dialect::Dialect;
 use crate::driver_hub::{HubError, Page, RequestOptions};
@@ -78,13 +79,12 @@ fn tool_ok(structured: Value) -> Value {
     })
 }
 
-/// Compares both inputs zero-padded to a common length of at least 64 bytes, so the time
-/// spent does not depend on where they differ nor on a length mismatch (for tokens up to 64
-/// bytes).
+const MAX_TOKEN_BYTES: usize = 256;
+
+/// Compare a fixed number of slots regardless of the first difference or token length.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let n = a.len().max(b.len()).max(64);
-    let mut diff = u8::from(a.len() != b.len());
-    for i in 0..n {
+    let mut diff = u8::from(a.len() != b.len() || a.len() > MAX_TOKEN_BYTES);
+    for i in 0..MAX_TOKEN_BYTES {
         diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
     }
     diff == 0
@@ -121,10 +121,10 @@ impl DbMcpHandler {
                 cfg.bind.ip()
             )));
         }
-        if cfg.token.len() < 16 {
-            return Err(DbError::Invalid(
-                "MCP token must be at least 16 characters".into(),
-            ));
+        if !(16..=MAX_TOKEN_BYTES).contains(&cfg.token.len()) {
+            return Err(DbError::Invalid(format!(
+                "MCP token must be 16 to {MAX_TOKEN_BYTES} bytes"
+            )));
         }
         Ok(Self { wb, cfg })
     }
@@ -176,19 +176,15 @@ impl DbMcpHandler {
         ])
     }
 
-    /// Visible (non-`ai_exclude`) connection config.
+    /// Snapshot the authorized identity for the entire call.
     fn visible(&self, args: &Value) -> Result<atelier_db_proto::ConnectionConfig, (i64, String)> {
         let id = str_arg(args, "connection_id")?;
-        let entry = self
+        let mut entry = self
             .wb
             .connection(id)
+            .filter(|e| e.mcp_enabled && !e.config.ai_exclude)
             .ok_or_else(|| (ERR_NOT_FOUND, format!("connection not found: {id}")))?;
-        if entry.config.ai_exclude {
-            return Err((
-                ERR_AI_EXCLUDED,
-                format!("connection `{id}` is marked ai_exclude"),
-            ));
-        }
+        entry.config.read_only = true;
         Ok(entry.config)
     }
 
@@ -199,14 +195,19 @@ impl DbMcpHandler {
                     .wb
                     .connections()
                     .into_iter()
-                    .filter(|e| !e.config.ai_exclude)
+                    .filter(|e| e.mcp_enabled && !e.config.ai_exclude)
                     .map(|e| json!({ "id": e.config.id, "name": e.config.name, "driver": e.config.driver_id, "env": e.config.env }))
                     .collect();
                 Ok(tool_ok(json!({ "connections": list })))
             }
             "list_tables" => {
                 let c = self.visible(args)?;
-                let snap = self.wb.schema(&c.id, false).await.map_err(hub_err)?;
+                let snap = self
+                    .wb
+                    .hub()
+                    .list_schemas(&c)
+                    .await
+                    .map_err(|e| hub_err(e.into()))?;
                 let tables: Vec<Value> = snap
                     .tables
                     .iter()
@@ -219,7 +220,12 @@ impl DbMcpHandler {
             "describe_table" => {
                 let c = self.visible(args)?;
                 let table = str_arg(args, "table")?;
-                let t = self.wb.describe(&c.id, table).await.map_err(hub_err)?;
+                let t = self
+                    .wb
+                    .hub()
+                    .describe_table(&c, table)
+                    .await
+                    .map_err(|e| hub_err(e.into()))?;
                 Ok(tool_ok(serde_json::to_value(t).unwrap_or(Value::Null)))
             }
             "run_readonly_query" => self.run_readonly_query(args).await,
@@ -356,7 +362,7 @@ impl DbMcpHandler {
                     r.iter()
                         .enumerate()
                         .map(|(i, v)| {
-                            if sensitive.get(i).copied().unwrap_or(false)
+                            if sensitive.get(i).copied().unwrap_or(true)
                                 && !matches!(v, atelier_db_proto::DbValue::Null)
                             {
                                 Value::String(MASK.into())
@@ -433,7 +439,10 @@ enum Projection {
 /// Views can still rename columns server-side; MCP connections should use accounts without
 /// access to sensitive views.
 fn sql_projection(sql: &str, d: Dialect) -> Projection {
-    let (mut toks, _) = tokens(sql, d);
+    let (mut toks, unclosed) = tokens(sql, d);
+    if unclosed {
+        return Projection::MaskAll;
+    }
     toks.retain(|t| t.kind != Tok::ExecMarker);
     let word = |i: usize| {
         toks.get(i)
@@ -441,11 +450,8 @@ fn sql_projection(sql: &str, d: Dialect) -> Projection {
             .map(|t| t.text(sql).to_ascii_uppercase())
     };
     let punct = |i: usize, c: u8| toks.get(i).is_some_and(|t| t.kind == Tok::Punct(c));
-    match word(0).as_deref() {
-        Some("SELECT") => {}
-        Some("WITH" | "VALUES" | "TABLE") => return Projection::MaskAll,
-        None if punct(0, b'(') => return Projection::MaskAll,
-        _ => return Projection::ByName,
+    if word(0).as_deref() != Some("SELECT") {
+        return Projection::MaskAll;
     }
     let top = |i: usize| toks[i].depth == 0;
     if (0..toks.len()).any(|i| {
@@ -455,22 +461,53 @@ fn sql_projection(sql: &str, d: Dialect) -> Projection {
     }) {
         return Projection::MaskAll;
     }
-    let from = (1..toks.len()).find(|&i| top(i) && word(i).as_deref() == Some("FROM"));
-    if let Some(f) = from
-        && (f..toks.len()).any(|i| {
-            top(i)
-                && punct(i + 1, b'(')
-                && (word(i).is_some_and(|w| matches!(w.as_str(), "FROM" | "JOIN" | "LATERAL"))
-                    || punct(i, b','))
-        })
-    {
+    let Some(from) = (1..toks.len()).find(|&i| top(i) && word(i).as_deref() == Some("FROM")) else {
         return Projection::MaskAll;
+    };
+    // Prove the entire source is a single base name, optionally qualified and aliased.
+    // Unknown syntax (including joins, function calls and alias column lists) masks all.
+    {
+        let ident = |i: usize| {
+            toks.get(i)
+                .is_some_and(|t| matches!(t.kind, Tok::Word | Tok::QuotedIdent))
+        };
+        let end = (from + 1..toks.len())
+            .find(|&i| {
+                top(i)
+                    && word(i).is_some_and(|w| {
+                        matches!(
+                            w.as_str(),
+                            "WHERE" | "GROUP" | "ORDER" | "HAVING" | "LIMIT" | "OFFSET" | "FETCH"
+                        )
+                    })
+            })
+            .unwrap_or(toks.len());
+        let mut i = from + 1;
+        if i >= end || !ident(i) {
+            return Projection::MaskAll;
+        }
+        i += 1;
+        while i + 1 < end && punct(i, b'.') && ident(i + 1) {
+            i += 2;
+        }
+        if word(i).as_deref() == Some("AS") {
+            i += 1;
+            if i >= end || !ident(i) {
+                return Projection::MaskAll;
+            }
+            i += 1;
+        } else if i < end && ident(i) {
+            i += 1;
+        }
+        if i != end {
+            return Projection::MaskAll;
+        }
     }
     let mut start = 1;
     while word(start).is_some_and(|w| matches!(w.as_str(), "DISTINCT" | "ALL")) {
         start += 1;
     }
-    let end = from.unwrap_or(toks.len());
+    let end = from;
     let mut items: Vec<(usize, usize)> = Vec::new();
     let mut a = start;
     for i in start..end {
@@ -489,11 +526,14 @@ fn sql_projection(sql: &str, d: Dialect) -> Projection {
             if t.len() == 1 && matches!(t[0].kind, Tok::Num | Tok::Str) {
                 return false;
             }
-            if t.last().is_some_and(|x| x.kind == Tok::Punct(b'*'))
-                && (t.len() == 1 || (t.len() >= 3 && kind(t.len() - 2) == Some(Tok::Punct(b'.'))))
-            {
+            if t.last().is_some_and(|x| x.kind == Tok::Punct(b'*')) {
                 has_star = true;
-                return false;
+                // Only * or a dotted base identifier followed by .* is a known expansion.
+                let prefix = &t[..t.len() - 1];
+                return !prefix.chunks(2).all(|pair| {
+                    matches!(pair, [name, dot] if matches!(name.kind, Tok::Word | Tok::QuotedIdent)
+                        && dot.kind == Tok::Punct(b'.'))
+                });
             }
             // `a.b.c` chain, optionally `AS <same name>`.
             let mut k = 0;
@@ -804,8 +844,12 @@ mod tests {
         let (wb, rec, dir) = workbench();
         let mut hidden = config("hidden", "drv-sqlite", "prod");
         hidden.ai_exclude = true;
-        wb.upsert_connection(DbConnectionEntry::new(hidden))
-            .unwrap();
+        let mut dev = wb.connection("dev").unwrap();
+        dev.mcp_enabled = true;
+        wb.upsert_connection(dev).unwrap();
+        let mut excluded = DbConnectionEntry::new(hidden);
+        excluded.mcp_enabled = true;
+        wb.upsert_connection(excluded).unwrap();
         let mut cfg = McpConfig::new(TOKEN);
         cfg.max_rows = 5;
         (Arc::new(DbMcpHandler::new(wb, cfg).unwrap()), rec, dir)
@@ -826,6 +870,9 @@ mod tests {
             assert!(DbMcpHandler::new(wb.clone(), cfg).is_err(), "{bad}");
         }
         assert!(DbMcpHandler::new(wb.clone(), McpConfig::new("short")).is_err());
+        assert!(
+            DbMcpHandler::new(wb.clone(), McpConfig::new("x".repeat(MAX_TOKEN_BYTES + 1))).is_err()
+        );
         let h = DbMcpHandler::new(wb, McpConfig::new(TOKEN)).unwrap();
         assert!(h.authorize(Some(&format!("Bearer {TOKEN}"))));
         assert!(h.authorize(Some(&format!("bearer  {TOKEN} "))));
@@ -834,6 +881,45 @@ mod tests {
         assert!(!h.authorize(Some("Basic abc")));
         assert!(!h.authorize(None));
         assert!(!format!("{:?}", h.config()).contains(TOKEN));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn metadata_requires_opt_in_and_uses_read_only_config() {
+        let (h, rec, dir) = handler();
+        let list = call(&h, "list_connections", json!({})).await;
+        let ids = list["result"]["structuredContent"]["connections"]
+            .as_array()
+            .unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(ids[0]["id"], "dev");
+        for tool in ["list_tables", "describe_table", "run_readonly_query"] {
+            for id in ["prod", "hidden", "absent"] {
+                let reply = call(
+                    &h,
+                    tool,
+                    json!({"connection_id": id, "table": "users", "sql": "SELECT 1"}),
+                )
+                .await;
+                assert_eq!(reply["error"]["code"], ERR_NOT_FOUND);
+            }
+        }
+        assert!(rec.lock().unwrap().is_empty());
+        for tool in ["list_tables", "describe_table"] {
+            call(&h, tool, json!({"connection_id": "dev", "table": "users"})).await;
+        }
+        let requests = rec.lock().unwrap();
+        assert!(
+            requests
+                .iter()
+                .any(|r| matches!(r, DbDriverRequest::ListSchemas {config} if config.read_only))
+        );
+        assert!(
+            requests.iter().any(
+                |r| matches!(r, DbDriverRequest::DescribeTable {config,..} if config.read_only)
+            )
+        );
+        assert!(!h.wb.connection("dev").unwrap().config.read_only);
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -869,7 +955,7 @@ mod tests {
 
         assert_eq!(
             call(&h, "list_tables", json!({"connection_id": "hidden"})).await["error"]["code"],
-            ERR_AI_EXCLUDED
+            ERR_NOT_FOUND
         );
         assert_eq!(
             call(
@@ -878,7 +964,7 @@ mod tests {
                 json!({"connection_id": "hidden", "sql": "SELECT 1"})
             )
             .await["error"]["code"],
-            ERR_AI_EXCLUDED
+            ERR_NOT_FOUND
         );
         assert_eq!(
             call(&h, "list_tables", json!({"connection_id": "nope"})).await["error"]["code"],
@@ -893,6 +979,12 @@ mod tests {
             "SELECT 1; SELECT 2",
             "EXPLAIN ANALYZE SELECT 1",
             "SELECT * FROM t FOR UPDATE",
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
+            "SAVEPOINT s",
+            "RELEASE s",
+            "END",
             "PRAGMA foreign_keys=OFF",
             "SELECT load_extension('/tmp/evil.so')",
         ] {
@@ -907,8 +999,9 @@ mod tests {
                 "{sql}"
             );
         }
-        h.wb.upsert_connection(DbConnectionEntry::new(config("pg", "drv-postgres", "dev")))
-            .unwrap();
+        let mut pg = DbConnectionEntry::new(config("pg", "drv-postgres", "dev"));
+        pg.mcp_enabled = true;
+        h.wb.upsert_connection(pg).unwrap();
         for sql in [
             "SELECT pg_terminate_backend(4242)",
             "SELECT pg_catalog.pg_cancel_backend(pid) FROM pg_stat_activity",
@@ -1082,7 +1175,17 @@ mod tests {
         assert_eq!(pg("SELECT *, 1 FROM users"), ByName);
         assert_eq!(pg("SELECT u.* FROM users u WHERE id = 1"), ByName);
         assert_eq!(pg("SELECT email AS email FROM users"), ByName);
-        assert_eq!(pg("SHOW TABLES"), ByName);
+        assert_eq!(pg("SHOW TABLES"), MaskAll);
+        assert_eq!(pg("SELECT note"), MaskAll);
+        assert_eq!(pg("TABLE users"), MaskAll);
+        for sql in [
+            "SELECT note FROM users AS u(note)",
+            "SELECT * FROM users u(note)",
+            "SELECT note FROM generate_series(1,2) AS u(note)",
+            "SELECT note FROM users JOIN other AS o(note) ON true",
+        ] {
+            assert_eq!(pg(sql), MaskAll);
+        }
         assert_eq!(
             pg("SELECT id, password_hash AS note FROM users"),
             MaskColumns(vec![false, true])
@@ -1101,6 +1204,7 @@ mod tests {
             MaskColumns(vec![true])
         );
         assert_eq!(pg("SELECT *, password AS x FROM users"), MaskAll);
+        assert_eq!(pg("SELECT (make_record(users)).* FROM users"), MaskAll);
         assert_eq!(
             pg("SELECT name FROM t UNION SELECT password FROM u"),
             MaskAll
@@ -1210,6 +1314,10 @@ mod tests {
         ] {
             assert!(!local_origin(bad), "{bad}");
         }
+        assert!(!constant_time_eq(
+            &[0; MAX_TOKEN_BYTES + 1],
+            &[0; MAX_TOKEN_BYTES + 1]
+        ));
         assert!(constant_time_eq(b"abc", b"abc"));
         assert!(!constant_time_eq(b"abc", b"abcd"));
         assert!(!constant_time_eq(b"abc\0", b"abc"));

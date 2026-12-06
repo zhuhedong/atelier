@@ -34,9 +34,6 @@ const FALLBACK_SECRET_MARKERS: [&str; 13] = [
     "access_key",
 ];
 
-static URL_USERINFO_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"(?i)^[a-z][a-z0-9+.\-]*://[^/?#\s]*@").expect("userinfo regex")
-});
 static URL_RE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?i)^[a-z][a-z0-9+.\-]*://").expect("url regex"));
 /// libpq / ODBC style `key=value` connection strings embedding a password.
@@ -101,7 +98,118 @@ pub fn url_credential_option(value: &str) -> Option<String> {
 
 /// `true` when `value` looks like a URL that embeds credentials (`scheme://user[:pw]@host`).
 pub fn url_has_userinfo(value: &str) -> bool {
-    URL_USERINFO_RE.is_match(value.trim())
+    value.trim().split_once("://").is_some_and(|(_, rest)| {
+        rest.split(['/', '?', '#'])
+            .next()
+            .is_some_and(|authority| authority.contains('@'))
+    })
+}
+
+/// Recognise the driver-supported subset before the untrusted string can enter the catalogue.
+/// The SQL and Redis drivers take separate host/port fields. Only ClickHouse and MongoDB take URLs.
+fn valid_connection_url(driver: &str, key: &str, value: &str) -> bool {
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    let mongo = match (driver, key, scheme) {
+        ("drv-mongodb", "uri", "mongodb" | "mongodb+srv") => true,
+        ("drv-clickhouse", "url", "http" | "https") => false,
+        _ => return false,
+    };
+    if value.bytes().any(|b| {
+        !b.is_ascii_graphic()
+            || matches!(
+                b,
+                b'\\' | b'#' | b'"' | b'<' | b'>' | b'{' | b'}' | b'|' | b'^' | b'`'
+            )
+    }) || value.match_indices('%').any(|(i, _)| {
+        !value
+            .as_bytes()
+            .get(i + 1..i + 3)
+            .is_some_and(|s| s.iter().all(u8::is_ascii_hexdigit))
+    }) {
+        return false;
+    }
+    let (location, query) = rest
+        .split_once('?')
+        .map_or((rest, None), |(l, q)| (l, Some(q)));
+    let (authority, path) = location.split_once('/').unwrap_or((location, ""));
+    let srv = scheme == "mongodb+srv";
+    if (!mongo || srv) && authority.contains(',') || mongo && path.contains('/') {
+        return false;
+    }
+    if !authority.split(',').all(|host| valid_host_port(host, srv)) {
+        return false;
+    }
+    let Some(query) = query else { return true };
+    mongo
+        && query.split('&').all(|item| {
+            let Some((name, value)) = item.split_once('=') else {
+                return false;
+            };
+            if value.is_empty() || value.contains([';', '?', '=']) {
+                return false;
+            }
+            match name.to_ascii_lowercase().as_str() {
+                "tls" | "retrywrites" | "retryreads" | "directconnection" => {
+                    matches!(value, "true" | "false")
+                }
+                "serverselectiontimeoutms" | "connecttimeoutms" => value.parse::<u32>().is_ok(),
+                "authsource" | "replicaset" | "appname" | "tlscafile" => true,
+                _ => false,
+            }
+        })
+}
+
+fn valid_host_port(endpoint: &str, srv: bool) -> bool {
+    let port = if let Some(v6) = endpoint.strip_prefix('[') {
+        let Some((addr, suffix)) = v6.split_once(']') else {
+            return false;
+        };
+        if srv || addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        if suffix.is_empty() {
+            return true;
+        }
+        let Some(port) = suffix.strip_prefix(':') else {
+            return false;
+        };
+        Some(port)
+    } else {
+        let (name, port) = endpoint
+            .split_once(':')
+            .map_or((endpoint, None), |(n, p)| (n, Some(p)));
+        let name = name.strip_suffix('.').unwrap_or(name);
+        if name.len() > 253
+            || !name.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return false;
+        }
+        if name
+            .rsplit('.')
+            .next()
+            .is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            if srv || name.parse::<std::net::Ipv4Addr>().is_err() {
+                return false;
+            }
+        } else if srv && !name.contains('.') {
+            return false;
+        }
+        port
+    };
+    port.is_none_or(|p| {
+        !srv && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n > 0)
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -124,6 +232,9 @@ pub struct DbConnectionEntry {
     pub tags: Vec<String>,
     #[serde(default)]
     pub ai_samples: AiSampleMode,
+    /// Explicit opt-in to using this connection identity for local MCP requests.
+    #[serde(default)]
+    pub mcp_enabled: bool,
 }
 
 impl DbConnectionEntry {
@@ -132,6 +243,7 @@ impl DbConnectionEntry {
             config,
             group: None,
             tags: Vec::new(),
+            mcp_enabled: false,
             ai_samples: AiSampleMode::default(),
         }
     }
@@ -244,6 +356,7 @@ impl ConnectionStore {
             },
             group: Some("Demo".into()),
             tags: vec!["demo".into(), "sqlite".into()],
+            mcp_enabled: false,
             ai_samples: AiSampleMode::MaskedSamples,
         };
         Self {
@@ -380,14 +493,11 @@ pub fn validate_entry(c: &ConnectionConfig, secret_keys: &[String]) -> Result<()
         if !v.is_empty() && is_credential_key(k, secret_keys) {
             return Err(DbError::PlaintextSecret(k.clone()));
         }
-        if url_has_userinfo(v) {
+        if (matches!(k.as_str(), "uri" | "url") || v.contains("://"))
+            && !valid_connection_url(&c.driver_id, k, v)
+        {
             return Err(DbError::InvalidConnection(format!(
-                "`{k}` must not embed credentials; use the password field"
-            )));
-        }
-        if let Some(opt) = url_credential_option(v) {
-            return Err(DbError::InvalidConnection(format!(
-                "`{k}` must not carry the credential option `{opt}`; store it in the vault"
+                "invalid or unsupported connection URL in `{k}`; use separate credential fields"
             )));
         }
         if DSN_PASSWORD_RE.is_match(v) {
@@ -421,6 +531,13 @@ pub(crate) mod tests {
             read_only: false,
             ai_exclude: false,
         }
+    }
+
+    #[test]
+    fn old_entries_default_to_mcp_disabled() {
+        let old = serde_json::to_value(config("old", "drv-sqlite", "dev")).unwrap();
+        let entry: DbConnectionEntry = serde_json::from_value(old).unwrap();
+        assert!(!entry.mcp_enabled);
     }
 
     #[test]
@@ -541,14 +658,39 @@ pub(crate) mod tests {
         }
         for v in [
             "mongodb://db.example/?tls=true&authSource=admin&tlsCAFile=/etc/ca.pem",
-            "http://ch.example:8123/?database=web",
-            "/var/data/app.sqlite",
+            "mongodb://h1:123,h2:456/db?replicaSet=rs",
             "mongodb+srv://cluster0.example.net/?retryWrites=true",
         ] {
-            assert!(validate_entry(&with_param("uri", v), &[]).is_ok(), "{v}");
+            assert!(validate_entry(&with_param("uri", v), &[]).is_ok());
         }
         assert!(validate_entry(&with_param("tls_key_passphrase", "x"), &[]).is_err());
         assert!(validate_entry(&with_param("password_secret_id", "vault-1"), &[]).is_ok());
+    }
+
+    #[test]
+    fn invalid_urls_never_reach_connections_json() {
+        let dir = temp_dir();
+        let path = connections_path(&dir);
+        let mut store = ConnectionStore::load_or_starter(&path, &dir).unwrap();
+        for (driver, key, value) in [
+            ("drv-clickhouse", "url", "http://user:synthetic marker@host"),
+            ("drv-clickhouse", "url", "http://host/?database=synthetic"),
+            ("drv-clickhouse", "url", "http://[bad]/synthetic"),
+            ("drv-mongodb", "uri", "mongodb://host:bad/synthetic"),
+            ("drv-mongodb", "uri", "mongodb://host/?unknown=synthetic"),
+            ("drv-mongodb", "uri", "mongodb+srv://host:123/synthetic"),
+            ("drv-mongodb", "uri", "synthetic"),
+        ] {
+            let mut cfg = config("invalid", driver, "dev");
+            cfg.params.insert(key.into(), value.into());
+            assert!(store.upsert(DbConnectionEntry::new(cfg), &[]).is_err());
+            store.save().unwrap();
+            assert!(
+                !std::fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("synthetic")
+            );
+        }
     }
 
     #[test]
@@ -589,7 +731,7 @@ pub(crate) mod tests {
             .unwrap();
         store.save().unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(!text.contains("hunter2"), "plaintext written back: {text}");
+        assert!(!text.contains("hunter2"), "plaintext written back");
         assert!(text.contains("\"new\"") && text.contains("\"ok\""));
         let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
             .unwrap()
