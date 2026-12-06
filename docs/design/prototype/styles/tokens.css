@@ -1,0 +1,48 @@
+/* Atelier 界面规范 v3 · tokens */
+:root{
+  --font-ui:"IBM Plex Sans","PingFang SC","Hiragino Sans GB","Microsoft YaHei UI","Microsoft YaHei","Noto Sans SC",system-ui,sans-serif;
+  --font-mono:"IBM Plex Mono","SF Mono","Cascadia Mono",ui-monospace,Menlo,Consolas,"PingFang SC",monospace;
+  --accent:#d8a24a;
+  --ease:cubic-bezier(.22,1,.36,1);
+}
+:root,.theme-dark{
+  color-scheme:dark;
+
+  --bg-0:#111110; --bg-1:#161615; --bg-2:#1c1c1a; --bg-3:#262624;
+  --ink:236 235 231;
+  --text-1:#ecebe7; --text-2:#a8a7a1; --text-3:#8c8b85;
+  --line:rgb(var(--ink) / .08); --line-2:rgb(var(--ink) / .14);
+  --raise:rgb(var(--ink) / .05); --raise-2:rgb(var(--ink) / .09);
+  --danger:#e5604f; --live:#5cc08b;
+  --btn-bg:#ecebe7; --btn-fg:#161615;
+  --accent-ink:var(--accent);
+  --on-accent:#161615;
+  --term-bg:#0c0c0b;
+  --scrim:rgb(0 0 0 / .45);
+  --shadow-pop:0 24px 64px rgb(0 0 0 / .5),0 2px 8px rgb(0 0 0 / .3);
+
+  --ansi-red:#e07a6b; --ansi-yellow:#d6b36a; --ansi-green:#8fc08a; --ansi-cyan:#72b8c0; --ansi-blue:#7fa6d9; --ansi-magenta:#c191d1;
+  --syn-kw:#d9b97f; --syn-str:#9cc494; --syn-num:#dd9c7c; --syn-fn:#8fb5dc;
+  --hl-yellow:rgb(233 196 106 / .30); --hl-green:rgb(143 207 155 / .26); --hl-blue:rgb(127 179 230 / .28); --hl-pink:rgb(231 154 176 / .28); --hl-purple:rgb(183 155 230 / .28);
+  --hl-yellow-ink:#e9c46a; --hl-green-ink:#8fcf9b; --hl-blue-ink:#7fb3e6; --hl-pink-ink:#e79ab0; --hl-purple-ink:#b79be6;
+}
+html[data-theme="light"],.theme-light{
+  color-scheme:light;
+  --bg-0:#efece6; --bg-1:#f7f5f0; --bg-2:#fdfcfa; --bg-3:#ffffff;
+  --ink:29 27 23;
+  --text-1:#1d1b17; --text-2:#57534a; --text-3:#716c62;
+  --line:rgb(var(--ink) / .09); --line-2:rgb(var(--ink) / .16);
+  --raise:rgb(var(--ink) / .045); --raise-2:rgb(var(--ink) / .08);
+  --danger:#c43d2c; --live:#1e8a52;
+  --btn-bg:#1d1b17; --btn-fg:#fdfcfa;
+  --accent-ink:color-mix(in oklab,var(--accent) 52%,#1d1b17);
+  --on-accent:#1d1b17;
+  --term-bg:#fbfaf7;
+  --scrim:rgb(29 27 23 / .22);
+  --shadow-pop:0 24px 64px rgb(29 27 23 / .16),0 2px 8px rgb(29 27 23 / .08);
+
+  --ansi-red:#b8402f; --ansi-yellow:#8a6510; --ansi-green:#2f7d3b; --ansi-cyan:#1f7480; --ansi-blue:#2f5fa8; --ansi-magenta:#8a4aa0;
+  --syn-kw:#8a5f14; --syn-str:#2f7d3b; --syn-num:#a5502a; --syn-fn:#2f5fa8;
+  --hl-yellow:rgb(240 200 80 / .5); --hl-green:rgb(150 210 160 / .5); --hl-blue:rgb(140 185 235 / .5); --hl-pink:rgb(240 160 185 / .45); --hl-purple:rgb(190 165 235 / .45);
+  --hl-yellow-ink:#c9a227; --hl-green-ink:#4fa866; --hl-blue-ink:#4a8fd6; --hl-pink-ink:#d66a8c; --hl-purple-ink:#8d6ad6;
+}
