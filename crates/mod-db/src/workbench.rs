@@ -1793,4 +1793,25 @@ pub(crate) mod tests {
         assert!(blocked.audit_failed);
         std::fs::remove_dir_all(dir).ok();
     }
+
+    #[test]
+    fn open_needs_no_driver() {
+        let dir = temp_dir();
+        let cfg = crate::driver_hub::DriverHubConfig {
+            include_exe_dir: false,
+            ..Default::default()
+        };
+        let hub = DriverHub::new(cfg, Arc::new(crate::secrets::NoSecrets));
+        assert!(matches!(
+            hub.locate("drv-sqlite"),
+            Err(HubError::DriverMissing { .. })
+        ));
+        let wb = DbWorkbench::open(&dir, Arc::new(hub)).unwrap();
+        assert!(
+            wb.connection(crate::connections::DEMO_CONNECTION_ID)
+                .is_some()
+        );
+        assert_eq!(wb.hub().total_requests(), 0);
+        std::fs::remove_dir_all(dir).ok();
+    }
 }

@@ -1277,3 +1277,35 @@ fn s18_error_codes_match_drv_common() {
     sorted.dedup();
     assert_eq!(sorted.len(), drv_common::codes::ALL.len());
 }
+
+#[tokio::test]
+async fn s19_read_only_requests_never_create_or_seed_the_demo() {
+    let env = Env::new();
+    let demo_file = demo_db_path(&env.dir);
+    assert!(!demo_file.exists());
+    let first = env
+        .wb
+        .fetch_page(DEMO, "SELECT count(*) FROM customers", Page::default())
+        .await
+        .unwrap();
+    assert_eq!(first.rows[0][0], DbValue::Int64(50), "lazily initialised");
+    assert!(demo_file.is_file());
+
+    let missing = env.dir.join("never").join("ro_demo.sqlite");
+    let mut ro = env.config(
+        "ro_demo",
+        "dev",
+        &[("path", missing.to_str().unwrap()), ("demo_seed", "true")],
+    );
+    ro.read_only = true;
+    env.add(ro.clone());
+    let err = env
+        .wb
+        .fetch_page("ro_demo", "SELECT 1", Page::default())
+        .await
+        .unwrap_err();
+    assert_eq!(driver_code(&err), Some("connection_failed"), "{err:?}");
+    assert!(env.hub.test_connection(&ro).await.is_err());
+    assert!(!missing.exists() && !missing.parent().unwrap().exists());
+    env.close().await;
+}

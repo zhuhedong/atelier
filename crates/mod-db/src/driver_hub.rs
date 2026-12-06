@@ -312,6 +312,8 @@ struct DriverConn {
     /// request discards the (desynchronised) process.
     poisoned: bool,
     last_used: Instant,
+    /// `demo_seed` configs initialised by a write-capable `TestConnection` in this process.
+    demo_ready: std::collections::HashSet<u64>,
 }
 
 impl Drop for DriverConn {
@@ -428,6 +430,24 @@ async fn read_stderr(mut stderr: Box<dyn AsyncRead + Send + Unpin>, tail: Stderr
     if !line.is_empty() || truncated {
         push(&mut line, &mut truncated);
     }
+}
+
+/// `demo_seed` configs (drv-sqlite creates and seeds the demo database only for write-capable
+/// requests) get one write-capable `TestConnection` before their first other request, so
+/// read-only requests never create or write the demo file. Read-only configs are never seeded.
+fn demo_init_key(cfg: &ConnectionConfig, req: &DbDriverRequest) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let seed = cfg
+        .params
+        .get("demo_seed")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    if !seed || cfg.read_only || matches!(req, DbDriverRequest::TestConnection { .. }) {
+        return None;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    cfg.id.hash(&mut h);
+    cfg.params.hash(&mut h);
+    Some(h.finish())
 }
 
 async fn graceful_shutdown(conn: &mut DriverConn) {
@@ -655,6 +675,7 @@ impl DriverHub {
             stderr_task,
             poisoned: false,
             last_used: Instant::now(),
+            demo_ready: Default::default(),
         };
         let handshake = tokio::time::timeout(self.cfg.handshake_timeout, async {
             write_driver_msg(&mut conn.writer, &DbDriverRequest::Capabilities).await?;
@@ -712,10 +733,14 @@ impl DriverHub {
             .ok_or_else(|| HubError::Protocol("capabilities missing after handshake".into()))
     }
 
+    /// One serial exchange. `init` is a write-capable `TestConnection` sent first, once per driver
+    /// process, for a `demo_seed` config (see [`demo_init_key`]); a non-`Ok` reply to it is
+    /// returned as the reply to `req`.
     async fn roundtrip(
         &self,
         slot: &DriverSlot,
         req: &SealedRequest,
+        init: Option<(u64, &SealedRequest)>,
         timeout: Duration,
     ) -> Result<DbDriverResponse, HubError> {
         let id = slot.driver_id.clone();
@@ -725,6 +750,34 @@ impl DriverHub {
             _ = cancel_rx.changed() => return Err(HubError::Cancelled { driver_id: id }),
         };
         self.ensure_conn(slot, &mut g).await?;
+        if let Some((key, init_req)) = init
+            && !g.as_ref().is_some_and(|c| c.demo_ready.contains(&key))
+        {
+            match self
+                .exchange(slot, &mut g, init_req, timeout, &mut cancel_rx)
+                .await?
+            {
+                DbDriverResponse::Ok { .. } => {
+                    if let Some(c) = g.as_mut() {
+                        c.demo_ready.insert(key);
+                    }
+                }
+                other => return Ok(other),
+            }
+        }
+        self.exchange(slot, &mut g, req, timeout, &mut cancel_rx)
+            .await
+    }
+
+    async fn exchange(
+        &self,
+        slot: &DriverSlot,
+        g: &mut tokio::sync::MutexGuard<'_, Option<DriverConn>>,
+        req: &SealedRequest,
+        timeout: Duration,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Result<DbDriverResponse, HubError> {
+        let id = slot.driver_id.clone();
         self.total_requests.fetch_add(1, Ordering::SeqCst);
         lock(&slot.stats).requests += 1;
         let outcome = {
@@ -763,7 +816,7 @@ impl DriverHub {
                 stderr_tail: Self::stderr_tail(conn).await,
             },
         };
-        slot.clear(&mut g);
+        slot.clear(g);
         Err(err)
     }
 
@@ -870,10 +923,18 @@ impl DriverHub {
                 other => HubError::Secret(other.to_string()),
             })?;
         self.apply_tunnel(&caps, &mut mat).await?;
+        let init = demo_init_key(cfg, &req).map(|key| {
+            let config = mat.config().clone();
+            (
+                key,
+                SealedRequest(DbDriverRequest::TestConnection { config }),
+            )
+        });
         let sealed = mat.seal(req);
         let slot = self.slot(&driver_id);
         let timeout = opts.timeout.unwrap_or(self.cfg.default_request_timeout);
-        self.roundtrip(&slot, &sealed, timeout).await
+        self.roundtrip(&slot, &sealed, init.as_ref().map(|(k, r)| (*k, r)), timeout)
+            .await
     }
 
     fn fail(driver_id: &str, op: &'static str, resp: DbDriverResponse) -> HubError {
@@ -1674,6 +1735,71 @@ pub(crate) mod tests {
             Err(HubError::Secret(_))
         ));
         assert!(lock(&rec).is_empty(), "nothing reached a driver");
+    }
+
+    #[tokio::test]
+    async fn demo_configs_are_initialised_write_capable_once_per_process() {
+        let (hub, spawner, rec) = fake_hub();
+        let mut demo = config("demo", "drv-sqlite", "dev");
+        demo.params.insert("path".into(), "/tmp/demo.sqlite".into());
+        demo.params.insert("demo_seed".into(), "true".into());
+        let ops = |rec: &Recorded| -> Vec<&'static str> {
+            lock(rec)
+                .iter()
+                .filter(|r| !matches!(r, DbDriverRequest::Capabilities))
+                .map(op_name)
+                .collect()
+        };
+        let read = || {
+            hub.execute(
+                &demo,
+                "ROWS 1",
+                Page::default(),
+                true,
+                RequestOptions::default(),
+            )
+        };
+        read().await.unwrap();
+        read().await.unwrap();
+        assert_eq!(
+            ops(&rec),
+            ["test_connection", "execute_query", "execute_query"]
+        );
+        assert!(lock(&rec).iter().all(|r| match r {
+            DbDriverRequest::TestConnection { config } => !config.read_only,
+            _ => true,
+        }));
+
+        hub.shutdown_all().await;
+        lock(&rec).clear();
+        read().await.unwrap();
+        assert_eq!(spawner.spawn_count(), 2);
+        assert_eq!(
+            ops(&rec),
+            ["test_connection", "execute_query"],
+            "new process, new init"
+        );
+
+        lock(&rec).clear();
+        let mut ro = demo.clone();
+        ro.id = "ro".into();
+        ro.read_only = true;
+        hub.execute(
+            &ro,
+            "ROWS 1",
+            Page::default(),
+            true,
+            RequestOptions::default(),
+        )
+        .await
+        .unwrap();
+        let plain = config("plain", "drv-sqlite", "dev");
+        hub.list_schemas(&plain).await.unwrap();
+        assert_eq!(
+            ops(&rec),
+            ["execute_query", "list_schemas"],
+            "only demo_seed, never read-only"
+        );
     }
 
     #[tokio::test]

@@ -414,6 +414,13 @@ mod tests {
         // A second fresh demo database has identical content.
         let fresh = run(|mut c| async move {
             let demo = cfg(&[("path", &b), ("demo_seed", "1")]);
+            let init = DbDriverRequest::TestConnection {
+                config: demo.clone(),
+            };
+            assert!(matches!(
+                c.call(&init).await.unwrap(),
+                DbDriverResponse::Ok { .. }
+            ));
             dump(&mut c, &demo).await
         })
         .await;
@@ -422,6 +429,13 @@ mod tests {
         // In-memory demo works too.
         run(|mut c| async move {
             let demo = cfg(&[("path", ":memory:"), ("demo_seed", "true")]);
+            let init = DbDriverRequest::TestConnection {
+                config: demo.clone(),
+            };
+            assert!(matches!(
+                c.call(&init).await.unwrap(),
+                DbDriverResponse::Ok { .. }
+            ));
             let p = sql_ok(&mut c, &demo, "SELECT count(*) FROM customers").await;
             assert_eq!(p.rows[0][0], DbValue::Int64(50));
         })

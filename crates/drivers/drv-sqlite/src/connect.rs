@@ -14,11 +14,9 @@
 //! Read-only access uses a separate connection opened with `SQLITE_OPEN_READ_ONLY`, which never
 //! creates the file or its directories and never seeds demo data (a missing file is
 //! `connection_failed`). That is the case for every request on a `config.read_only` connection,
-//! and for a read-only `ExecuteQuery` on a write-capable config whose connection is not open yet.
-//! Exception: a write-capable `demo_seed` config is initialised on its write-capable connection
-//! even by a read-only request (the demo database is driver-generated sample data, and `mod-db`
-//! reads it first through read-only DataGrid / MCP queries); the statement itself still runs
-//! under the read-only checks.
+//! and for a read-only `ExecuteQuery` on a write-capable config whose connection is not open yet,
+//! `demo_seed` configs included: the demo database is created and seeded only by a write-capable
+//! request (`mod-db` sends a `TestConnection` before the first other request).
 
 use atelier_db_proto::ConnectionConfig;
 use drv_common::{DriverError, DriverResult, Secrets, codes, params};
@@ -116,18 +114,16 @@ pub struct ConnCache {
 impl ConnCache {
     /// Connection for `cfg`. `cfg.read_only` always gets the read-only connection. A read-only
     /// request on a write-capable config reuses its write-capable connection when that is
-    /// already open, or when the config is a `demo_seed` one (see the module docs); callers
-    /// enforce read-only per statement. Otherwise a read-only connection is opened.
+    /// already open (callers enforce read-only per statement); otherwise a read-only connection
+    /// is opened.
     pub fn get(
         &mut self,
         cfg: &ConnectionConfig,
         read_only: bool,
     ) -> DriverResult<&mut Connection> {
         let base = params::cache_key(cfg, &Secrets::default());
-        let open_read_only = cfg.read_only
-            || (read_only
-                && !self.conns.contains_key(&(base, false))
-                && !params::flag(&cfg.params, "demo_seed"));
+        let open_read_only =
+            cfg.read_only || (read_only && !self.conns.contains_key(&(base, false)));
         let key = (base, open_read_only);
         if self.conns.len() >= MAX_CACHED && !self.conns.contains_key(&key) {
             self.conns.clear();

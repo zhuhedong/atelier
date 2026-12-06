@@ -750,8 +750,27 @@ mod tests {
                 "read-only access modified the file"
             );
 
-            // A write-capable demo config is still generated, even by a read-only first query.
+            // A read-only first request never creates or seeds a write-capable demo config.
+            let fresh = cfg(&[("path", &missing), ("demo_seed", "1")]);
+            let resp = c.call(&exec(&fresh, "SELECT 1", true)).await.unwrap();
+            assert_eq!(err_code(&resp), codes::CONNECTION_FAILED);
+            assert!(!std::path::Path::new(&missing).exists());
             let demo = cfg(&[("path", &empty), ("demo_seed", "1")]);
+            let resp = c
+                .call(&exec(&demo, "SELECT count(*) FROM customers", true))
+                .await
+                .unwrap();
+            assert_eq!(err_code(&resp), codes::QUERY_FAILED, "not seeded yet");
+            assert_eq!(file_state(&empty), empty_before);
+            // A write-capable request seeds it; read-only queries then see the data.
+            assert!(matches!(
+                c.call(&DbDriverRequest::TestConnection {
+                    config: demo.clone()
+                })
+                .await
+                .unwrap(),
+                DbDriverResponse::Ok { .. }
+            ));
             let p = page(
                 c.call(&exec(&demo, "SELECT count(*) FROM customers", true))
                     .await
