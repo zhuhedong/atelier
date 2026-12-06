@@ -246,9 +246,10 @@ impl ChClient {
         let resp = self.send(sql, req).await?;
         let mut lines = LineReader::new(resp);
         let mut out = Vec::new();
+        let mut remaining = drv_common::paging::PAGE_BYTE_BUDGET;
         let mut header_lines = 0;
         while let Some(line) = lines.next_line().await? {
-            let row = parse_json_row(&line)?;
+            let row = parse_metadata_row(&line, &mut remaining)?;
             if header_lines < 2 {
                 header_lines += 1;
                 continue;
@@ -257,6 +258,17 @@ impl ChClient {
         }
         Ok(out)
     }
+}
+
+/// Charge each row (including its delimiter) before allocating decoded values.
+fn parse_metadata_row(line: &[u8], remaining: &mut usize) -> DriverResult<Vec<serde_json::Value>> {
+    *remaining = remaining.checked_sub(line.len() + 1).ok_or_else(|| {
+        DriverError::new(
+            codes::FRAME_TOO_LARGE,
+            "ClickHouse metadata/control response exceeds the cumulative byte budget",
+        )
+    })?;
+    parse_json_row(line)
 }
 
 /// One `JSONCompactEachRow…` line → values; an exception text line becomes an error.
@@ -403,6 +415,19 @@ mod tests {
         kv.iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn metadata_rows_share_one_byte_budget() {
+        let mut remaining = 8;
+        for _ in 0..2 {
+            assert!(parse_metadata_row(b"[1]", &mut remaining).is_ok());
+        }
+        assert_eq!(remaining, 0);
+        assert_eq!(
+            parse_metadata_row(b"[2]", &mut remaining).unwrap_err().code,
+            codes::FRAME_TOO_LARGE
+        );
     }
 
     #[test]

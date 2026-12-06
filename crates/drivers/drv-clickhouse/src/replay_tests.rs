@@ -728,3 +728,23 @@ async fn oversized_row_is_frame_too_large() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn metadata_total_is_bounded_across_valid_rows() {
+    let line = format!("[\"{}\"]\n", "x".repeat(64 * 1024));
+    let count = drv_common::paging::PAGE_BYTE_BUDGET / line.len() + 1;
+    let server = fake_http::start(move |_| {
+        Reply::ok(format!("[\"name\"]\n[\"String\"]\n{}", line.repeat(count)))
+    })
+    .await;
+    run(&server, |mut c, config| async move {
+        let (code, message) = error(
+            c.call(&DbDriverRequest::ListSchemas { config })
+                .await
+                .unwrap(),
+        );
+        assert_eq!(code, codes::FRAME_TOO_LARGE);
+        assert!(message.contains("cumulative byte budget"));
+    })
+    .await;
+}

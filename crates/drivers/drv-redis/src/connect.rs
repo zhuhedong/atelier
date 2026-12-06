@@ -190,6 +190,60 @@ mod tests {
             .collect()
     }
 
+    #[tokio::test]
+    async fn credential_arguments_are_masked_in_protocol_responses() {
+        use atelier_db_proto::{DbDriverRequest, DbDriverResponse};
+        use drv_common::testkit;
+        use tokio::io::AsyncWriteExt;
+
+        // Answer each RESP command over an in-memory stream, including redis-rs setup.
+        let (client, mut server) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let mut decoder = Default::default();
+            while redis::parse_redis_value_async(&mut decoder, &mut server)
+                .await
+                .is_ok()
+            {
+                if server.write_all(b"+OK\r\n").await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (conn, io) = MultiplexedConnection::new(&Default::default(), client)
+            .await
+            .unwrap();
+        tokio::spawn(io);
+        let cfg = testkit::config(crate::DRIVER_ID, &[]);
+        let mut driver = crate::RedisDriver::new();
+        driver
+            .pool
+            .conns
+            .insert(params::cache_key(&cfg, &Secrets::default()), conn);
+        let (served, ()) = testkit::with_driver(driver, |mut c| async move {
+            for sql in [
+                "CONFIG SET masterauth marker-a requirepass marker-b masteruser marker-c",
+                "CONFIG SET tls-key marker-d client-token marker-e shared-secret marker-f",
+                "MIGRATE h 6379 k 0 5000 AUTH marker-g",
+                "MIGRATE h 6379 k 0 5000 AUTH2 marker-h marker-i",
+                "ACL SETUSER bob >marker-j #marker-k",
+            ] {
+                let req = DbDriverRequest::ExecuteQuery {
+                    config: cfg.clone(),
+                    sql: sql.into(),
+                    limit: 1,
+                    offset: 0,
+                    read_only: false,
+                };
+                let DbDriverResponse::QueryResult(result) = c.call(&req).await.unwrap() else {
+                    panic!("expected successful command response");
+                };
+                assert!(!result.executed_sql.contains("marker-"));
+            }
+        })
+        .await;
+        served.unwrap();
+    }
+
     #[test]
     fn target_parsing() {
         assert_eq!(

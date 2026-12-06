@@ -536,7 +536,7 @@ pub fn display_command(args: &[Vec<u8>]) -> String {
         ("CONFIG", "SET") => {
             let mut i = 2;
             while i + 1 < args.len() {
-                if upper(args, i).contains("PASS") || upper(args, i).contains("SECRET") {
+                if crate::value::is_sensitive_config(&String::from_utf8_lossy(&args[i])) {
                     masked[i + 1] = true;
                 }
                 i += 2;
@@ -546,6 +546,16 @@ pub fn display_command(args: &[Vec<u8>]) -> String {
             for (i, a) in args.iter().enumerate().skip(3) {
                 if matches!(a.first(), Some(b'>' | b'<' | b'#' | b'!')) {
                     masked[i] = true;
+                }
+            }
+        }
+        ("AUTH", _) => masked[1..].fill(true),
+        ("HELLO", _) => {
+            for (i, arg) in args.iter().enumerate().skip(1) {
+                if arg.eq_ignore_ascii_case(b"AUTH") {
+                    for credential in masked.iter_mut().skip(i + 1).take(2) {
+                        *credential = true;
+                    }
                 }
             }
         }
@@ -882,6 +892,12 @@ mod tests {
     #[test]
     fn display_masks_credentials() {
         let d = |l: &str| display_command(&tokenize(l).unwrap());
+        for cmd in [
+            "AUTH marker-user marker-pass",
+            "HELLO 3 AUTH marker-user marker-pass SETNAME client",
+        ] {
+            assert!(!d(cmd).contains("marker-"));
+        }
         assert_eq!(d("GET \"a b\""), "GET \"a b\"");
         assert_eq!(d("SET k \"\\xff\""), "SET k \"\\xff\"");
         assert_eq!(

@@ -95,10 +95,10 @@ impl SqliteDriver {
         match req {
             DbDriverRequest::TestConnection { config } => self.test_connection(&config, started),
             DbDriverRequest::ListSchemas { config } => {
-                introspect::list_schemas(self.conns.get(&config, false)?)
+                introspect::list_schemas(self.conns.get(&config, true)?)
             }
             DbDriverRequest::DescribeTable { config, table } => {
-                let conn = self.conns.get(&config, false)?;
+                let conn = self.conns.get(&config, true)?;
                 Ok(DbDriverResponse::TableDetail(introspect::describe(
                     conn, &table,
                 )?))
@@ -137,7 +137,11 @@ impl SqliteDriver {
         config: &ConnectionConfig,
         started: Instant,
     ) -> DriverResult<DbDriverResponse> {
+        let seed = !config.read_only && drv_common::params::flag(&config.params, "demo_seed");
         let conn = self.conns.get(config, false)?;
+        if seed {
+            demo::seed_if_empty(conn).map_err(connect::query_failed)?;
+        }
         let version: String = conn
             .query_row("SELECT sqlite_version()", [], |r| r.get(0))
             .map_err(connect::query_failed)?;

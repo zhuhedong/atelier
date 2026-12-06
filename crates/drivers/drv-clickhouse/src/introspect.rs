@@ -6,7 +6,7 @@ use crate::http::{ChClient, Req};
 use atelier_db_proto::{ColumnDef, IndexDef, TableSchema};
 use drv_common::{DriverError, DriverResult, codes};
 use serde_json::Value as Json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const FULL_DETAIL_MAX_TABLES: usize = 300;
 const SYSTEM_DBS: &str = "'system','INFORMATION_SCHEMA','information_schema'";
@@ -81,22 +81,25 @@ pub fn table_from_row(r: &[Json]) -> TableSchema {
     }
 }
 
-pub fn column_from_row(r: &[Json]) -> ColumnDef {
+fn column_from_row(r: &[Json]) -> DriverResult<ColumnDef> {
     let data_type = text(r.get(3));
     let kind = text(r.get(4));
-    let expr = text(r.get(5));
-    ColumnDef {
+    // ColumnDef has no generation-kind field. Treating ALIAS / MATERIALIZED as
+    // ordinary defaults would change which values callers may insert.
+    if !matches!(kind.as_str(), "" | "DEFAULT") {
+        return Err(DriverError::new(
+            codes::UNSUPPORTED,
+            format!("cannot represent ClickHouse {kind} column in TableSchema"),
+        ));
+    }
+    Ok(ColumnDef {
         name: text(r.get(2)),
         nullable: crate::value::is_nullable(&data_type),
         data_type,
         primary_key: number(r.get(7)) == Some(1),
-        default_expr: match (kind.as_str(), expr.is_empty()) {
-            (_, true) => None,
-            ("" | "DEFAULT", false) => Some(expr),
-            (k, false) => Some(format!("{k} {expr}")),
-        },
+        default_expr: opt_text(r.get(5)),
         comment: opt_text(r.get(6)),
-    }
+    })
 }
 
 type Key = (String, String);
@@ -111,9 +114,16 @@ async fn fill(
     out: &mut BTreeMap<Key, TableSchema>,
 ) -> DriverResult<()> {
     let req = request(describe);
+    let mut names_only = BTreeSet::new();
     for r in c.query_rows(&columns_sql(describe.is_some()), &req).await? {
         if let Some(t) = out.get_mut(&key(&r)) {
-            t.columns.push(column_from_row(&r));
+            match column_from_row(&r) {
+                Ok(col) => t.columns.push(col),
+                Err(e) if describe.is_some() => return Err(e),
+                Err(_) => {
+                    names_only.insert(key(&r));
+                }
+            }
         }
     }
     for r in c.query_rows(&indices_sql(describe.is_some()), &req).await? {
@@ -123,6 +133,13 @@ async fn fill(
                 columns: vec![text(r.get(3))],
                 unique: false,
             });
+        }
+    }
+    // ListSchemas supports lazy detail; keep unrelated tables fully described.
+    for k in names_only {
+        if let Some(t) = out.get_mut(&k) {
+            t.columns.clear();
+            t.indexes.clear();
         }
     }
     Ok(())
@@ -227,7 +244,8 @@ mod tests {
             json!(""),
             json!("pk"),
             json!(1),
-        ]);
+        ])
+        .unwrap();
         assert!(c.primary_key && !c.nullable);
         assert_eq!((c.default_expr, c.comment.as_deref()), (None, Some("pk")));
         let c = column_from_row(&[
@@ -240,8 +258,7 @@ mod tests {
             json!(""),
             json!(0),
         ]);
-        assert!(c.nullable && !c.primary_key);
-        assert_eq!(c.default_expr.as_deref(), Some("MATERIALIZED lower(x)"));
+        assert_eq!(c.unwrap_err().code, codes::UNSUPPORTED);
         let c = column_from_row(&[
             json!("web"),
             json!("hits"),
@@ -251,7 +268,8 @@ mod tests {
             json!("0"),
             json!(""),
             json!(0),
-        ]);
+        ])
+        .unwrap();
         assert_eq!(c.default_expr.as_deref(), Some("0"));
     }
 
