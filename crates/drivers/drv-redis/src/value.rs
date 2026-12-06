@@ -157,13 +157,13 @@ pub fn reply_table(v: &Value) -> DriverResult<Table> {
     })
 }
 
-/// `CONFIG GET` parameters whose value is replaced by `***`: `requirepass`, `masterauth` and
-/// every name containing `pass`, `secret` or `key` (ASCII case-insensitive).
+/// Credential-bearing CONFIG parameters, matched case-insensitively for GET and SET.
 pub fn is_sensitive_config(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    n == "requirepass"
-        || n == "masterauth"
-        || ["pass", "secret", "key"].iter().any(|m| n.contains(m))
+    n == "masteruser"
+        || ["pass", "auth", "secret", "key", "token"]
+            .iter()
+            .any(|m| n.contains(m))
 }
 
 /// `CONFIG GET` reply (RESP3 map or RESP2 flat name/value array) → `field`/`value` table with
@@ -637,7 +637,7 @@ id=4 addr=10.0.0.5:40112 laddr=127.0.0.1:6379 fd=9 name=worker age=12 idle=3 fla
                 assert!(!text.contains(secret), "{text}");
             }
             assert!(shown.contains(&("maxmemory".into(), "0".into())));
-            assert!(shown.contains(&("masteruser".into(), "repl".into())));
+            assert!(shown.contains(&("masteruser".into(), "***".into())));
             assert!(shown.contains(&("requirepass".into(), "***".into())));
         }
         assert!(is_sensitive_config("REQUIREPASS"));

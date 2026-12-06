@@ -11,8 +11,8 @@
 //!   requests and on prod connections (`env` = `prod` / `production` / `prd`), because the
 //!   driver cannot review the commands they run. On prod only the commands listed in
 //!   [`command`] are accepted; unknown commands are refused (`blocked_by_policy`).
-//! - `CONFIG GET` values of `requirepass`, `masterauth` and names containing `pass` / `secret` /
-//!   `key` are returned as `***`.
+//! - Credential-bearing CONFIG values are masked in GET results and SET command displays
+//!   (see [`value::is_sensitive_config`]).
 //!
 //! These checks only cover what the driver sends. **For production, also restrict the driver's
 //! account with a Redis ACL** (e.g. `ACL SETUSER atelier on >… ~* &* +@all -@admin -@dangerous
