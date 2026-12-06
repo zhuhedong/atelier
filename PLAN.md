@@ -103,7 +103,7 @@
     - [x] `crates/drivers/drv-clickhouse`：复用 workspace `reqwest` HTTP JSONEachRow 协议（`system.tables` MergeTree 分区/压缩比元数据、`system.processes`、`KILL QUERY`、分页查询）；
     - [x] `crates/drivers/drv-mongodb`：`mongodb = "3"`（默认已走 `rustls/ring`；列出库/集合/索引、`find`、`aggregate` 管道分步预览、无损保留 `ObjectId`/`DateTime`/`Decimal128`）。
   - [x] **验收测试**：真实拉起 `drv-sqlite` 子进程通过 `mod-db::DriverHub` 跑通建表/外键/查询/Staged Diff/Structure Diff/Data Diff/实体代码生成/Faker/导出/脱敏采样/生产拦截/只读 MCP，且其余 5 个驱动具备能力矩阵与方言单测。
-  - **Track A 集成结果（分支 `feat/track-a`，2026-12-06，macOS arm64 + rustc 1.99.1；以下为交叉评审第 1 轮修复合并后的结果）**：
+  - **Track A 集成结果（分支 `feat/track-a`，2026-12-06，macOS x86_64 (Intel) + rustc 1.99.1；以下为交叉评审第 1 轮修复合并后的结果）**：
     - `cargo test --workspace --locked`：**401 passed / 0 failed / 10 ignored**（10 个 ignored 均为需真实数据库的 live 测试）。其中 `mod-db` 153、`drv-common` 39、`drv-sqlite` 51（含端到端验收 23）、`drv-postgres` 20 + 2 ignored、`drv-mysql` 21 + 3 ignored、`drv-clickhouse` 28 + 2 ignored、`drv-redis` 38 + 2 ignored、`drv-mongodb` 24 + 1 ignored、`atelier-db-proto` 5。（评审前为 342 passed。）
     - 端到端验收 `crates/drivers/drv-sqlite/tests/e2e_mod_db.rs`：真实拉起 `drv-sqlite` 子进程，覆盖实施方案 §6.3 全部 17 个场景，外加错误码一致性检查、demo 懒初始化与只读不建库（s19）、SQLite 重建表的复制失败 / 外键违规 / 触发器拒绝 / 成功四个场景（s20–s23，均断言同一连接的 `PRAGMA foreign_keys` 恢复为 1），23/23 通过。
     - `cargo clippy --workspace --all-targets`：仅基线 3 条警告（`atelier-ipc/src/transport.rs` 2 条、`poc-gpui/src/main.rs` 1 条），Track A 无新增。
@@ -230,7 +230,7 @@
    - 替换动态 `Arc<RenderImage>` 必须先 `window.drop_image(old_img)`。
 5. **跨平台 Local IPC (`interprocess 2.4`)**：
    - `interprocess::local_socket::tokio::{RecvHalf, SendHalf}` 已废弃，统一按 `crates/atelier-ipc` 的 `Arc<Stream>` 方案收发。
-6. **Track A 数据库驱动与协议（macOS arm64 + rustc 1.99.1 实测）**：
+6. **Track A 数据库驱动与协议（macOS x86_64 (Intel) + rustc 1.99.1 实测）**：
    - **serde 内部标记枚举不能包含包着序列的 newtype 变体**：`#[serde(tag = "kind")]` 下 `Sessions(Vec<_>)` 编码时报 `cannot serialize tagged newtype variant ... containing a sequence`，驱动主循环随之退出。已改为结构体变体 `Sessions { sessions }`；`atelier-db-proto` 现有覆盖全部变体的帧往返测试，新增变体前先跑它。
    - **`rusqlite 0.34` 没有默认 feature**：`Column::decl_type()` 需开启 `column_decltype`；`prepare` 会静默忽略第二条语句，多语句必须由调用方拆分或检测。
    - **`DbValue::to_sql_literal` 只能用于展示**：它不转义反斜杠，Bytes 渲染成 `X'..'`（PG `bytea` 不认）。可执行 SQL 一律用 `mod_db::Dialect::literal` 或参数绑定。
