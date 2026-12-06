@@ -726,9 +726,18 @@ dependencies = [
  "gpui",
  "gpui-component",
  "gpui-component-assets",
+ "mod-knowledge",
+ "mod-ssh",
+ "reqwest",
+ "russh",
+ "serde",
+ "serde_json",
  "tokio",
+ "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]

@@ -10,7 +10,9 @@ use atelier_vault::{SecretMetadata, SecretScope, SecretValue, VaultManager};
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::{ActiveTheme as _, Sizable as _, StyledExt as _, Theme, ThemeMode, h_flex, v_flex};
+use gpui_component::{
+    ActiveTheme as _, Sizable as _, StyledExt as _, Theme, ThemeMode, h_flex, v_flex,
+};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -127,6 +129,11 @@ pub struct AtelierApp {
     // Module Store mirror input
     pub mirror_input: Entity<InputState>,
 
+    // Track C: Formal Knowledge Hub & SSH Terminal view states
+    pub knowledge: views::knowledge::KnowledgeViewState,
+    pub ssh: views::ssh::SshViewState,
+    pub pending_db_sql: Option<(String, String)>,
+
     _subscriptions: Vec<Subscription>,
     last_idle_check: Instant,
 }
@@ -178,16 +185,18 @@ impl AtelierApp {
                     "首次使用：设置新的 Vault 主口令..."
                 })
         });
-        let secret_label_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("凭据名称（如 生产 4A 私钥 / OpenAI Key）"));
+        let secret_label_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("凭据名称（如 生产 4A 私钥 / OpenAI Key）")
+        });
         let secret_val_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
                 .placeholder("敏感内容（经 ChaCha20-Poly1305 加密落盘）")
         });
         let proxy_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx)
-                .placeholder("全局代理（可选），例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7891");
+            let mut s = InputState::new(window, cx).placeholder(
+                "全局代理（可选），例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7891",
+            );
             if let Some(p) = &config.network.proxy_url {
                 s = s.default_value(p.clone());
             }
@@ -225,9 +234,36 @@ impl AtelierApp {
         })
         .detach();
 
-        let default_json_out =
-            atelier_host_core::devtools::format_json(r#"{"workbench":"Atelier","arch":"microkernel","platforms":["macOS","Windows"]}"#, true)
-                .unwrap_or_default();
+        // Lightweight PTY screen refresh watcher: only triggers repaint when SSH tab receives new bytes.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let keep_going = this.update(cx, |app, cx| {
+                    if app.active_section == MainSection::SshSlot && app.ssh.has_alive_sessions() {
+                        let total = app.ssh.total_bytes_received();
+                        if total != app.ssh.last_local_bytes {
+                            app.ssh.last_local_bytes = total;
+                            cx.notify();
+                        }
+                    }
+                });
+                if keep_going.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let knowledge = views::knowledge::KnowledgeViewState::new(&paths, window, cx);
+        let ssh = views::ssh::SshViewState::new(&paths, window, cx);
+
+        let default_json_out = atelier_host_core::devtools::format_json(
+            r#"{"workbench":"Atelier","arch":"microkernel","platforms":["macOS","Windows"]}"#,
+            true,
+        )
+        .unwrap_or_default();
 
         Self {
             engine,
@@ -262,7 +298,9 @@ impl AtelierApp {
             last_project_filter: None,
             cached_hits: Vec::new(),
             last_search_dur: Duration::ZERO,
-            status_banner: "欢迎来到 Atelier 微内核工作台 · 按 Ctrl+Shift+K (macOS Cmd+K) 随时唤起全局命令面板".into(),
+            status_banner:
+                "欢迎来到 Atelier 微内核工作台 · 按 Ctrl+Shift+K (macOS Cmd+K) 随时唤起全局命令面板"
+                    .into(),
             active_devtool: DevToolKind::Json,
             devtool_input,
             devtool_output: default_json_out,
@@ -274,6 +312,9 @@ impl AtelierApp {
             no_proxy_test_input,
             no_proxy_test_result: "ugate.corp.internal -> 命中 NO_PROXY 规则，走内网直连".into(),
             mirror_input,
+            knowledge,
+            ssh,
+            pending_db_sql: None,
             _subscriptions: vec![sub_search],
             last_idle_check: Instant::now(),
         }
@@ -330,7 +371,8 @@ impl AtelierApp {
         };
         match res {
             Ok(()) => {
-                self.vault_status_msg = "Vault 已解锁（ChaCha20-Poly1305 AEAD + 最小权限 Scope 已激活）".into();
+                self.vault_status_msg =
+                    "Vault 已解锁（ChaCha20-Poly1305 AEAD + 最小权限 Scope 已激活）".into();
                 self.vault_pass_input.update(cx, |i, cx| {
                     i.set_value(String::new(), window, cx);
                 });
@@ -351,7 +393,8 @@ impl AtelierApp {
         };
         match res {
             Ok(()) => {
-                self.vault_status_msg = "已通过系统原生 Keyring (Keychain / Credential Manager) 解锁 Vault".into();
+                self.vault_status_msg =
+                    "已通过系统原生 Keyring (Keychain / Credential Manager) 解锁 Vault".into();
                 self.sync_vault_state();
             }
             Err(e) => {
@@ -416,15 +459,60 @@ impl AtelierApp {
         cx.notify();
     }
 
-    pub fn activate_catalog_hit(&mut self, title: &str, kind: CatalogKind, cx: &mut Context<Self>) {
+    /// Cross-module Runbook dispatch: Knowledge Hub -> SSH Compose Bar (NEVER auto-executes).
+    pub fn dispatch_runbook_to_ssh(
+        &mut self,
+        rendered_cmd: &str,
+        title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_section = MainSection::SshSlot;
+        self.ssh.ensure_default_local_session();
+        self.ssh.fill_compose_bar(rendered_cmd, title, window, cx);
+        self.status_banner = format!(
+            "知识库 Runbook 联动 -> SSH Compose Bar：「{title}」（已填入草稿，绝不静默执行）"
+        );
+        cx.notify();
+    }
+
+    /// Cross-module Runbook dispatch: Knowledge Hub -> Database Studio (stages SQL + clipboard).
+    pub fn dispatch_runbook_to_db(
+        &mut self,
+        rendered_sql: &str,
+        title: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_db_sql = Some((title.to_string(), rendered_sql.to_string()));
+        cx.write_to_clipboard(ClipboardItem::new_string(rendered_sql.to_string()));
+        self.status_banner = format!(
+            "知识库 SQL Runbook「{title}」已复制到剪贴板并暂存待数据库工作台 (Track D) 打开"
+        );
+        self.knowledge.status_msg = format!(
+            "SQL Runbook「{title}」已暂存并复制到剪贴板（长度 {} 字符）",
+            rendered_sql.len()
+        );
+        cx.notify();
+    }
+
+    pub fn activate_catalog_hit(
+        &mut self,
+        title: &str,
+        kind: CatalogKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.palette_open = false;
         self.status_banner = format!("Action Broker 路由 -> [{:?}] {title}", kind);
         match kind {
             CatalogKind::Knowledge | CatalogKind::Runbook => {
                 self.active_section = MainSection::KnowledgeSlot;
+                self.knowledge
+                    .select_document_by_title_or_id(title, window, cx);
             }
             CatalogKind::SshHost => {
                 self.active_section = MainSection::SshSlot;
+                self.ssh.select_host_by_title(title);
             }
             CatalogKind::Database | CatalogKind::RdpHost => {
                 self.active_section = MainSection::ModuleStore;
@@ -435,7 +523,13 @@ impl AtelierApp {
     }
 
     pub fn apply_workspace_preset(&mut self, preset_id: &str, cx: &mut Context<Self>) {
-        if let Some(p) = self.config.presets.iter().find(|p| p.id == preset_id).cloned() {
+        if let Some(p) = self
+            .config
+            .presets
+            .iter()
+            .find(|p| p.id == preset_id)
+            .cloned()
+        {
             self.config.active_preset_id = p.id;
             self.active_project_id = p.active_project_id;
             self.active_section = match p.active_section.as_str() {
@@ -480,7 +574,11 @@ impl AtelierApp {
 
     pub fn trigger_remote_registry_refresh(&mut self, cx: &mut Context<Self>) {
         let mirror = self.mirror_input.read(cx).value().trim().to_owned();
-        self.config.modman.mirror_prefix = if mirror.is_empty() { None } else { Some(mirror) };
+        self.config.modman.mirror_prefix = if mirror.is_empty() {
+            None
+        } else {
+            Some(mirror)
+        };
         self.save_config();
 
         let task_id = self.tasks.push_task(
@@ -518,7 +616,9 @@ impl AtelierApp {
                 Err(e) => {
                     tasks.update_task(
                         &task_id,
-                        TaskStatus::Failed(format!("远程未发布或网络受限（继续使用本地预览清单）: {e}")),
+                        TaskStatus::Failed(format!(
+                            "远程未发布或网络受限（继续使用本地预览清单）: {e}"
+                        )),
                         None,
                     );
                 }
@@ -628,7 +728,11 @@ impl AtelierApp {
             )
     }
 
-    fn render_activity_rail(&self, m: &HostMetricsSnapshot, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_activity_rail(
+        &self,
+        m: &HostMetricsSnapshot,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
         let bg = theme.secondary;
         let border = theme.border;
@@ -716,8 +820,8 @@ impl AtelierApp {
                             .xsmall()
                             .ghost()
                             .label("跳转")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.activate_catalog_hit(&title_act, kind, cx);
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.activate_catalog_hit(&title_act, kind, window, cx);
                             })),
                     ),
             );
@@ -747,7 +851,12 @@ impl AtelierApp {
                             .w_full()
                             .items_center()
                             .justify_between()
-                            .child(div().text_sm().font_semibold().child("Atelier 全局命令面板"))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .child("Atelier 全局命令面板"),
+                            )
                             .child(
                                 h_flex()
                                     .gap_2()
@@ -785,10 +894,16 @@ impl Focusable for AtelierApp {
 }
 
 impl Render for AtelierApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.last_idle_check.elapsed() >= Duration::from_secs(5) {
             self.last_idle_check = Instant::now();
             self.sync_vault_state();
+        }
+
+        self.knowledge.drain_async_events(window, cx);
+        self.ssh.drain_async_events(window, cx);
+        if self.active_section == MainSection::SshSlot {
+            self.ssh.ensure_default_local_session();
         }
 
         let metrics = self.engine.metrics();
@@ -796,8 +911,8 @@ impl Render for AtelierApp {
 
         let content: AnyElement = match self.active_section {
             MainSection::Launcher => views::launcher::render_launcher(self, &metrics, cx),
-            MainSection::KnowledgeSlot => views::launcher::render_knowledge_slot(self, cx),
-            MainSection::SshSlot => views::launcher::render_ssh_slot(self, &metrics, cx),
+            MainSection::KnowledgeSlot => views::knowledge::render_knowledge(self, cx),
+            MainSection::SshSlot => views::ssh::render_ssh(self, cx),
             MainSection::DevTools => views::devtools::render_devtools(self, cx),
             MainSection::ModuleStore => views::store::render_module_store(self, cx),
             MainSection::Settings => views::settings::render_settings(self, &metrics, cx),
