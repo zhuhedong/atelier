@@ -3,6 +3,9 @@
 //! Supported ops: `TestConnection`, `ListSchemas`, `DescribeTable`, `ExecuteQuery` (EXPLAIN is a
 //! plain query; read-only uses `readonly=2`), `ApplyStagedEdits` (non-atomic mutations, plan
 //! D11), `InspectSessions`, `KillSession` (session id = `query_id`).
+//!
+//! Each cached reqwest client retains its own authentication header values until eviction or
+//! shutdown. Marking headers sensitive suppresses debug output but does not zeroize that copy.
 
 #[cfg(test)]
 mod fake_http;
