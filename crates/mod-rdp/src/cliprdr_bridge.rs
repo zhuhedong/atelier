@@ -81,6 +81,14 @@ impl ClipboardBridgeHandle {
     /// Returns `true` if a brand-new local clipboard item was just announced to remote Windows.
     /// On Windows uses `GetClipboardSequenceNumber()` so idle polling costs 0 CPU / 0 allocations even with 4K screenshots!
     pub fn poll_local_os_clipboard(&self) -> bool {
+        self.poll_local_os_clipboard_with_options(true)
+    }
+
+    /// Poll local OS clipboard with optional image scanning.
+    /// Background ticks on platforms without a cheap sequence counter (macOS/Linux) pass
+    /// `include_images = false` so 4K clipboard screenshots aren't decoded & hashed repeatedly,
+    /// while `Cmd+V` / `Ctrl+V` and window-focus triggers pass `include_images = true`.
+    pub fn poll_local_os_clipboard_with_options(&self, include_images: bool) -> bool {
         let cur_seq = os_clipboard_sequence();
         let (enabled, allow_text, allow_images, ready, unchanged) = match self.state.lock() {
             Ok(s) => (
@@ -135,7 +143,8 @@ impl ClipboardBridgeHandle {
         }
 
         // 2. Fallback to RGBA image (screenshots copied on Host -> pasted into Remote!)
-        if allow_images
+        if include_images
+            && allow_images
             && let Ok(img) = cb.get_image()
             && img.width > 0
             && img.height > 0
@@ -451,7 +460,7 @@ pub fn encode_utf16le_crlf_nul(text: &str) -> Vec<u8> {
 /// Decode Windows `CF_UNICODETEXT` (UTF-16LE with optional trailing NUL) into UTF-8.
 pub fn decode_utf16le_nul(bytes: &[u8]) -> String {
     let mut units = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let u = u16::from_le_bytes([pair[0], pair[1]]);
         if u == 0 {
             break;
@@ -548,7 +557,7 @@ pub fn decode_dib_to_rgba(dib: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     }
     // Windows 32bpp BGRX screenshots frequently leave the 4th byte as 0; treat all-zero alpha as opaque.
     if bytes_per_px == 4 && !any_nonzero_alpha {
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
     }

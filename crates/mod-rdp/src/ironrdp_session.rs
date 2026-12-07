@@ -62,6 +62,149 @@ pub fn cert_der_fingerprint_sha256(cert_der: &[u8]) -> String {
     )
 }
 
+/// Negotiated RDP transport & authentication security mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RdpSecurityMode {
+    /// CredSSP / Network Level Authentication (NLA) over TLS.
+    CredSspNla,
+    /// Pure TLS fallback after CredSSP/NLA negotiation was rejected by peer/gateway.
+    PureTlsDowngraded,
+}
+
+impl RdpSecurityMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CredSspNla => "TLS + NLA",
+            Self::PureTlsDowngraded => "纯 TLS（NLA 已降级）",
+        }
+    }
+
+    pub fn is_downgraded(self) -> bool {
+        matches!(self, Self::PureTlsDowngraded)
+    }
+}
+
+/// Structured TOFU server certificate mismatch error so UI layers can render expected vs observed
+/// fingerprints and offer an explicit user confirmation to re-pin without string parsing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RdpCertMismatchError {
+    pub host_port: String,
+    pub expected: String,
+    pub observed: String,
+}
+
+impl std::fmt::Display for RdpCertMismatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "远程桌面服务器证书指纹发生变化（{}）：已固定 {}，本次收到 {}。可能存在中间人拦截或服务器重装了证书，已阻止凭据发送。",
+            self.host_port, self.expected, self.observed
+        )
+    }
+}
+
+impl std::error::Error for RdpCertMismatchError {}
+
+/// Format a `host:port` socket address safely for IPv4, hostnames, and IPv6 literals.
+pub fn format_socket_addr(host: &str, port: u16) -> String {
+    let h = host.trim();
+    if h.contains(':') && !h.starts_with('[') && !h.ends_with(']') {
+        format!("[{h}]:{port}")
+    } else {
+        format!("{h}:{port}")
+    }
+}
+
+/// Parse user-entered RDP host/address (`host`, `host:port`, `[::1]`, `[::1]:3389`, or bare IPv6 `::1`).
+/// Rejects empty addresses, malformed IPv6 brackets, port `0`, or non-numeric port suffixes.
+pub fn parse_host_port(raw: &str, default_port: u16) -> Result<(String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("请输入远程桌面主机地址（例如 192.168.1.10 或 host:3389）");
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once(']') else {
+            bail!("IPv6 地址缺少右括号 `]`：{trimmed}");
+        };
+        let host = host.trim();
+        if host.is_empty() {
+            bail!("IPv6 主机地址不能为空");
+        }
+        if after.is_empty() {
+            return Ok((host.to_string(), default_port));
+        }
+        let Some(port_str) = after.strip_prefix(':') else {
+            bail!("IPv6 地址格式无效：{trimmed}（请使用 [地址]:端口）");
+        };
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| anyhow::anyhow!("端口 `{port_str}` 无效（有效范围 1–65535）"))?;
+        if port == 0 {
+            bail!("端口不能为 0（有效范围 1–65535）");
+        }
+        return Ok((host.to_string(), port));
+    }
+
+    // Multiple colons without brackets -> bare IPv6 literal (e.g. `::1` or `fe80::1`).
+    let colon_count = trimmed.bytes().filter(|&b| b == b':').count();
+    if colon_count > 1 {
+        if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+            return Ok((trimmed.to_string(), default_port));
+        }
+        bail!("IPv6 地址格式无效：{trimmed}（带端口时请使用 [地址]:端口）");
+    }
+
+    if let Some((host, port_str)) = trimmed.split_once(':') {
+        let host = host.trim();
+        if host.is_empty() {
+            bail!("主机地址不能为空");
+        }
+        let port_str = port_str.trim();
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| anyhow::anyhow!("端口 `{port_str}` 无效（有效范围 1–65535）"))?;
+        if port == 0 {
+            bail!("端口不能为 0（有效范围 1–65535）");
+        }
+        return Ok((host.to_string(), port));
+    }
+
+    Ok((trimmed.to_string(), default_port))
+}
+
+/// Clamp mouse wheel rotation units into the 9-bit signed range `[-255, 255]` supported by
+/// `[MS-RDPBCGR] 2.2.8.1.1.3.1.1.3` (`MousePdu` truncates `i16 as u8`), preventing wrap-around.
+pub fn clamp_wheel_rotation_units(delta: i16) -> i16 {
+    delta.clamp(-255, 255)
+}
+
+/// Compute the exact `Operation` deltas required to synchronize remote modifier keys
+/// (`Ctrl`/`Shift`/`Alt`/`Win`) with `target`, respecting `mac_cmd_to_ctrl`.
+pub fn compute_modifier_sync_ops(
+    db: &InputDatabase,
+    target: HostKeyModifiers,
+    mac_cmd_to_ctrl: bool,
+) -> Vec<Operation> {
+    let mut ops = Vec::new();
+    let want_ctrl = target.ctrl || (mac_cmd_to_ctrl && target.cmd);
+    let want_win = target.cmd && !mac_cmd_to_ctrl;
+    let pairs = [
+        (Scancode::from_u8(false, scancodes::LCTRL), want_ctrl),
+        (Scancode::from_u8(false, scancodes::LSHIFT), target.shift),
+        (Scancode::from_u8(false, scancodes::LALT), target.alt),
+        (Scancode::from_u8(true, scancodes::LWIN_EXT), want_win),
+    ];
+    for (sc, desired) in pairs {
+        let currently = db.is_key_pressed(sc);
+        if desired && !currently {
+            ops.push(Operation::KeyPressed(sc));
+        } else if !desired && currently {
+            ops.push(Operation::KeyReleased(sc));
+        }
+    }
+    ops
+}
+
 /// Verify a server certificate fingerprint against an optional TOFU pinned fingerprint.
 pub fn verify_tofu_fingerprint(
     host_port: &str,
@@ -71,9 +214,11 @@ pub fn verify_tofu_fingerprint(
     if let Some(pin) = expected
         && pin != observed
     {
-        bail!(
-            "RDP 服务器证书指纹不匹配（{host_port}）：预期 {pin}，实际 {observed}（疑似中间人攻击或服务器重装证书）"
-        );
+        return Err(anyhow::Error::new(RdpCertMismatchError {
+            host_port: host_port.to_string(),
+            expected: pin.to_string(),
+            observed: observed.to_string(),
+        }));
     }
     Ok(())
 }
@@ -132,12 +277,12 @@ pub fn format_friendly_rdp_error(raw_err: &str) -> String {
     let lower = raw_err.to_ascii_lowercase();
     if lower.contains("0xc000006d") || lower.contains("status_logon_failure") {
         return format!(
-            "身份验证失败：用户名或密码错误（0xC000006D · STATUS_LOGON_FAILURE）。请核对账号（域账号需写 域名\\用户名）、密码（注意大小写锁定/输入法，可点密码框小眼睛核对），确认无误后建议点击「存入 Vault 记密」。\n[详情: {raw_err}]"
+            "身份验证失败：用户名或密码错误（0xC000006D）。请核对账号（域账号请填写 域名\\用户名）和密码，确认无误后可点击「保存密码」存入保险库。\n[详情: {raw_err}]"
         );
     }
     if lower.contains("0xc0000234") || lower.contains("status_account_locked_out") {
         return format!(
-            "账号已被锁定（0xC0000234 · STATUS_ACCOUNT_LOCKED_OUT）：远端 Windows 因多次密码错误临时锁定了该账号，请稍后再试或联系管理员解锁。\n[详情: {raw_err}]"
+            "账号已被锁定（0xC0000234）：远端 Windows 因多次密码错误临时锁定了该账号，请稍后再试或联系管理员解锁。\n[详情: {raw_err}]"
         );
     }
     if lower.contains("0xc0000071")
@@ -151,32 +296,32 @@ pub fn format_friendly_rdp_error(raw_err: &str) -> String {
     }
     if lower.contains("0xc0000072") || lower.contains("status_account_disabled") {
         return format!(
-            "账号已被禁用（0xC0000072 · STATUS_ACCOUNT_DISABLED）：请确认远端 Windows 该账号处于启用状态。\n[详情: {raw_err}]"
+            "账号已被禁用（0xC0000072）：请确认远端 Windows 该账号处于启用状态。\n[详情: {raw_err}]"
         );
     }
     if lower.contains("0xc000006e") || lower.contains("status_account_restriction") {
         return format!(
-            "登录受策略限制（0xC000006E · STATUS_ACCOUNT_RESTRICTION）：远端 Windows 禁止空密码远程登录或限制了该账号的登录策略。\n[详情: {raw_err}]"
+            "登录受策略限制（0xC000006E）：远端 Windows 禁止空密码远程登录或限制了该账号的登录策略。\n[详情: {raw_err}]"
         );
     }
     if lower.contains("0xc000015b") || lower.contains("status_logon_type_not_granted") {
         return format!(
-            "无远程桌面权限（0xC000015B · STATUS_LOGON_TYPE_NOT_GRANTED）：请将该账号加入远端 Windows 的 Remote Desktop Users 组。\n[详情: {raw_err}]"
+            "无远程桌面权限（0xC000015B）：请将该账号加入远端 Windows 的 Remote Desktop Users 组。\n[详情: {raw_err}]"
         );
     }
     if lower.contains("0xc0000022") || lower.contains("status_access_denied") {
         return format!(
-            "远端拒绝访问（0xC0000022 · STATUS_ACCESS_DENIED）：请确认账号权限及远端 NLA 安全策略。\n[详情: {raw_err}]"
+            "远端拒绝访问（0xC0000022）：请确认账号权限及远端安全登录策略。\n[详情: {raw_err}]"
         );
     }
     if lower.contains("connection refused") || lower.contains("积极拒绝") {
         return format!(
-            "目标端口拒绝连接：请确认远端 Windows 已开机、已开启远程桌面（3389）且端口映射正确。\n[详情: {raw_err}]"
+            "目标端口拒绝连接：请确认远端 Windows 已开机、已开启远程桌面（默认 3389）且端口映射正确。\n[详情: {raw_err}]"
         );
     }
     if lower.contains("timed out") || lower.contains("超时") {
         return format!(
-            "连接超时：请检查主机地址/端口、防火墙以及本机代理（如 FlClash）分流规则。\n[详情: {raw_err}]"
+            "连接超时：请检查主机地址与端口、防火墙策略，以及本机系统代理或 VPN 分流规则。\n[详情: {raw_err}]"
         );
     }
     raw_err.to_string()
@@ -355,6 +500,13 @@ pub fn classify_finalization_share_data(pdu: &ShareDataPdu) -> IoShareDataDispos
     }
 }
 
+/// Opaque framed RDP PDU returned by cancel-safe [`LiveIronRdpSession::read_next_pdu`] and
+/// processed uninterruptibly by [`LiveIronRdpSession::process_pdu_and_publish`].
+pub struct IncomingRdpPdu {
+    action: Action,
+    payload: Vec<u8>,
+}
+
 /// Connected pure-Rust IronRDP active session with:
 /// - `CLIPRDR` bidirectional text + image clipboard
 /// - `MS-RDPEDISP` dynamic window resize DVC with safe `DeactivateAll` reactivation
@@ -362,6 +514,7 @@ pub fn classify_finalization_share_data(pdu: &ShareDataPdu) -> IoShareDataDispos
 /// - Full modifier-synchronized keyboard + Chinese/Unicode input + mouse + software cursor
 pub struct LiveIronRdpSession {
     pub server_fingerprint_sha256: String,
+    pub security_mode: RdpSecurityMode,
     pub desktop_width: u16,
     pub desktop_height: u16,
     pub rdpdr_active_share: Option<String>,
@@ -407,12 +560,13 @@ impl LiveIronRdpSession {
         options: RdpSessionOptions,
     ) -> Result<Self> {
         ensure_rustls_crypto_provider();
-        let tcp_addr = format!("{}:{}", target.tcp_host, target.tcp_port);
+        let tcp_addr = format_socket_addr(&target.tcp_host, target.tcp_port);
 
-        // Resilient 3-stage X.224 negotiation:
+        // Resilient 3-stage connection negotiation:
         // 1) Standard CredSSP/NLA + TLS
         // 2) Short retry on transient NAT / FRP / TUN / Windows session-cleanup EOF
         // 3) Pure-TLS fallback (`enable_credssp = false`) for non-NLA / strict gateways that close TCP on HYBRID_EX
+        //    (explicitly surfaced to the UI via `security_mode = RdpSecurityMode::PureTlsDowngraded`!)
         let attempts: &[(bool, u64)] = &[(true, 0), (true, 300), (false, 250)];
         let mut last_x224_err: Option<(String, String)> = None;
         let mut negotiated = None;
@@ -423,7 +577,7 @@ impl LiveIronRdpSession {
             }
             let tcp = TcpStream::connect(&tcp_addr)
                 .await
-                .with_context(|| format!("RDP TCP 连接失败: {tcp_addr}"))?;
+                .with_context(|| format!("远程桌面 TCP 连接失败: {tcp_addr}"))?;
             let _ = tcp.set_nodelay(true);
             let client_addr = tcp.local_addr().context("read local TCP addr")?;
             let peer_label = tcp
@@ -477,6 +631,11 @@ impl LiveIronRdpSession {
             let mut framed = TokioFramed::new(tcp);
             match ironrdp_tokio::connect_begin(&mut framed, &mut connector).await {
                 Ok(should_upgrade) => {
+                    let security_mode = if enable_credssp {
+                        RdpSecurityMode::CredSspNla
+                    } else {
+                        RdpSecurityMode::PureTlsDowngraded
+                    };
                     negotiated = Some((
                         framed,
                         connector,
@@ -484,6 +643,7 @@ impl LiveIronRdpSession {
                         clipboard_bridge,
                         clip_rx,
                         rdpdr_active_share,
+                        security_mode,
                     ));
                     break;
                 }
@@ -505,13 +665,14 @@ impl LiveIronRdpSession {
             clipboard_bridge,
             clip_rx,
             rdpdr_active_share,
+            security_mode,
         )) = negotiated
         else {
             let (peer_label, raw_err) = last_x224_err.unwrap_or_else(|| {
-                (tcp_addr.clone(), "unknown X.224 negotiation error".into())
+                (tcp_addr.clone(), "unknown negotiation error".into())
             });
             bail!(
-                "X.224 握手被对端直接关闭（已连上 {tcp_addr} → {peer_label}，已自动重试并尝试纯 TLS 降级）。常见原因：1) 本机代理/TUN（如 FlClash）拦截或节点异常，建议将目标域名加入直连规则；2) 端口转发/FRP 后端未在线或端口非 RDP 服务；3) 远端 Windows 正在清理旧会话或限制并发。原始错误：{raw_err}"
+                "远程桌面协议握手被对端直接关闭（已连上 {tcp_addr} → {peer_label}，已自动重试并尝试纯 TLS 兼容连接）。常见原因：1) 本机系统代理或 VPN 拦截，建议将目标地址加入直连规则；2) 端口转发后端未在线或该端口非远程桌面服务；3) 远端 Windows 正在清理旧会话或限制并发。\n[详情: {raw_err}]"
             );
         };
 
@@ -519,10 +680,10 @@ impl LiveIronRdpSession {
         let (tls_stream, server_cert) =
             ironrdp_tls::upgrade(initial_stream, &target.server_name)
                 .await
-                .context("IronRDP rustls-ring TLS upgrade failed")?;
+                .context("远程桌面 TLS 安全握手失败")?;
 
         let server_public_key_der = ironrdp_tls::extract_tls_server_public_key(&server_cert)
-            .context("missing subjectPublicKey in RDP server TLS certificate")?
+            .context("服务器 TLS 证书缺少公钥信息")?
             .to_vec();
 
         let observed_fp = cert_der_fingerprint_sha256(&server_public_key_der);
@@ -545,7 +706,7 @@ impl LiveIronRdpSession {
             None,
         )
         .await
-        .context("IronRDP CredSSP/NLA connect_finalize failed")?;
+        .context("远程桌面身份认证与会话初始化失败")?;
 
         let w = connection_result.desktop_size.width;
         let h = connection_result.desktop_size.height;
@@ -555,6 +716,7 @@ impl LiveIronRdpSession {
 
         Ok(Self {
             server_fingerprint_sha256: observed_fp,
+            security_mode,
             desktop_width: w,
             desktop_height: h,
             rdpdr_active_share,
@@ -576,7 +738,17 @@ impl LiveIronRdpSession {
     /// Poll local OS clipboard for user copy actions, flush CLIPRDR, and dispatch any deferred resize.
     /// Returns `true` if a new local clipboard item was just announced to remote Windows.
     pub async fn poll_clipboard_and_flush(&mut self) -> Result<bool> {
-        let announced = self.clipboard_bridge.poll_local_os_clipboard();
+        self.poll_clipboard_and_flush_with_options(true).await
+    }
+
+    /// Poll local OS clipboard (with optional image decoding) and flush pending CLIPRDR / resize frames.
+    pub async fn poll_clipboard_and_flush_with_options(
+        &mut self,
+        include_images: bool,
+    ) -> Result<bool> {
+        let announced = self
+            .clipboard_bridge
+            .poll_local_os_clipboard_with_options(include_images);
         self.flush_cliprdr_commands().await?;
         let _ = self.flush_pending_resize().await?;
         Ok(announced)
@@ -605,12 +777,26 @@ impl LiveIronRdpSession {
         Ok(())
     }
 
-    /// Read one RDP server PDU, process graphics/clipboard/RDPDR updates, and flush SHM.
-    pub async fn step_and_publish(
+    /// Cancel-safe read of the next server PDU frame.
+    /// Safe to use directly inside `tokio::select!`; pass the returned [`IncomingRdpPdu`] to
+    /// [`Self::process_pdu_and_publish`] outside `tokio::select!` so writes and `DeactivateAll`
+    /// reactivation sequences are never dropped mid-flight.
+    pub async fn read_next_pdu(&mut self) -> Result<IncomingRdpPdu> {
+        let (action, payload) = self.framed.read_pdu().await.context("read IronRDP PDU")?;
+        Ok(IncomingRdpPdu {
+            action,
+            payload: payload.to_vec(),
+        })
+    }
+
+    /// Process a previously read [`IncomingRdpPdu`] to completion (uninterruptible) and flush SHM.
+    pub async fn process_pdu_and_publish(
         &mut self,
+        pdu: IncomingRdpPdu,
         publisher: &mut RdpFramebufferPublisher,
     ) -> Result<Option<atelier_protocol::FrameReadySignal>> {
-        let (action, payload) = self.framed.read_pdu().await.context("read IronRDP PDU")?;
+        let action = pdu.action;
+        let payload = pdu.payload;
 
         // Pre-filter IO-channel `ShareDataPdu` variants that `ironrdp-session 0.7.0` rejects
         // (most importantly `ShareDataPdu::MonitorLayout` emitted by Windows right after resize!).
@@ -650,7 +836,7 @@ impl LiveIronRdpSession {
                     return Ok(None);
                 }
                 ActiveStageOutput::Terminate(reason) => {
-                    bail!("RDP session terminated by server: {reason}");
+                    bail!("远端服务器已断开会话: {reason}");
                 }
                 _ => {}
             }
@@ -659,6 +845,17 @@ impl LiveIronRdpSession {
         // Flush any CLIPRDR responses triggered while processing server PDUs!
         self.flush_cliprdr_commands().await?;
         Ok(publisher.flush())
+    }
+
+    /// Read one RDP server PDU, process graphics/clipboard/RDPDR updates, and flush SHM.
+    /// Note: NOT cancel-safe as a combined future; callers using `tokio::select!` MUST split
+    /// into [`Self::read_next_pdu`] + [`Self::process_pdu_and_publish`].
+    pub async fn step_and_publish(
+        &mut self,
+        publisher: &mut RdpFramebufferPublisher,
+    ) -> Result<Option<atelier_protocol::FrameReadySignal>> {
+        let pdu = self.read_next_pdu().await?;
+        self.process_pdu_and_publish(pdu, publisher).await
     }
 
     /// Safely drive the Deactivation-Reactivation Sequence (`MS-RDPBCGR 1.3.1.3`) across
@@ -961,22 +1158,7 @@ impl LiveIronRdpSession {
 
     /// Synchronize exact modifier key state (`Ctrl`/`Shift`/`Alt`/`Win`) into `ops`.
     fn push_modifier_sync(&self, target: HostKeyModifiers, mac_cmd_to_ctrl: bool, ops: &mut Vec<Operation>) {
-        let want_ctrl = target.ctrl || (mac_cmd_to_ctrl && target.cmd);
-        let want_win = target.cmd && !mac_cmd_to_ctrl;
-        let pairs = [
-            (Scancode::from_u8(false, scancodes::LCTRL), want_ctrl),
-            (Scancode::from_u8(false, scancodes::LSHIFT), target.shift),
-            (Scancode::from_u8(false, scancodes::LALT), target.alt),
-            (Scancode::from_u8(true, scancodes::LWIN_EXT), want_win),
-        ];
-        for (sc, desired) in pairs {
-            let currently = self.input_db.is_key_pressed(sc);
-            if desired && !currently {
-                ops.push(Operation::KeyPressed(sc));
-            } else if !desired && currently {
-                ops.push(Operation::KeyReleased(sc));
-            }
-        }
+        ops.extend(compute_modifier_sync_ops(&self.input_db, target, mac_cmd_to_ctrl));
     }
 
     /// Send translated keyboard scancode actions to the remote Windows host.
@@ -1018,13 +1200,19 @@ impl LiveIronRdpSession {
                 self.keymap = km;
                 return Ok(None);
             }
+            RdpInputEvent::PollClipboardNow => {
+                let _ = self.poll_clipboard_and_flush_with_options(true).await?;
+                return Ok(None);
+            }
             RdpInputEvent::ReleaseAllKeys => {
                 let fp_events: Vec<_> = self.input_db.release_all().into_iter().collect();
                 return self.send_fastpath_events_chunked(&fp_events, publisher).await;
             }
             RdpInputEvent::SyncModifiers(mods) => {
                 let mut ops = Vec::new();
-                self.push_modifier_sync(mods, false, &mut ops);
+                // Respect `self.keymap.mac_cmd_to_ctrl` so pressing `Cmd` on macOS maps to
+                // remote `Ctrl` instead of firing `Win` (which popped up the Windows Start Menu!).
+                self.push_modifier_sync(mods, self.keymap.mac_cmd_to_ctrl, &mut ops);
                 ops
             }
             RdpInputEvent::TypeUnicodeString(text) => {
@@ -1049,19 +1237,16 @@ impl LiveIronRdpSession {
             } => {
                 let mut ops = Vec::new();
                 let key_lower = key.trim().to_ascii_lowercase();
-                let is_ergonomic_cmd = self.keymap.mac_cmd_to_ctrl
-                    && modifiers.cmd
-                    && matches!(
-                        key_lower.as_str(),
-                        "a" | "c" | "f" | "l" | "n" | "p" | "r" | "s" | "t" | "v" | "w" | "x"
-                            | "y" | "z"
-                    );
+                let map_cmd_to_ctrl = self.keymap.mac_cmd_to_ctrl;
 
                 // If pasting with Ctrl+V / Cmd+V, poll local clipboard immediately first so remote sees latest data!
                 if press
                     && key_lower == "v"
-                    && (modifiers.ctrl || is_ergonomic_cmd)
-                    && self.poll_clipboard_and_flush().await.unwrap_or(false)
+                    && (modifiers.ctrl || (map_cmd_to_ctrl && modifiers.cmd))
+                    && self
+                        .poll_clipboard_and_flush_with_options(true)
+                        .await
+                        .unwrap_or(false)
                 {
                     // Give remote `rdpclip.exe` a brief moment to register the new FormatList before Ctrl+V lands!
                     tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1081,7 +1266,7 @@ impl LiveIronRdpSession {
                         }
                     }
                 } else {
-                    self.push_modifier_sync(modifiers, is_ergonomic_cmd, &mut ops);
+                    self.push_modifier_sync(modifiers, map_cmd_to_ctrl, &mut ops);
                     if let Some((sc, ext)) = logical_key_to_scancode(&key_lower) {
                         let scancode = Scancode::from_u8(ext, sc);
                         if press {
@@ -1128,7 +1313,7 @@ impl LiveIronRdpSession {
             RdpInputEvent::MouseWheel { vertical, delta } => {
                 vec![Operation::WheelRotations(WheelRotations {
                     is_vertical: vertical,
-                    rotation_units: delta,
+                    rotation_units: clamp_wheel_rotation_units(delta),
                 })]
             }
         };

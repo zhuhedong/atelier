@@ -34,10 +34,12 @@ pub use framebuffer::{
     RdpFramebufferPublisher, ResizeDebouncer, swizzle_rgba_to_bgra_in_place,
 };
 pub use ironrdp_session::{
-    IoShareDataDisposition, LiveIronRdpSession, RdpDialTarget, RdpSessionOptions,
-    build_ironrdp_config, cert_der_fingerprint_sha256, classify_active_io_share_data,
-    classify_finalization_share_data, encode_key_actions_fastpath, ensure_rustls_crypto_provider,
-    format_friendly_rdp_error, is_retryable_x224_error, key_actions_to_ironrdp_ops,
+    IncomingRdpPdu, IoShareDataDisposition, LiveIronRdpSession, RdpCertMismatchError,
+    RdpDialTarget, RdpSecurityMode, RdpSessionOptions, build_ironrdp_config,
+    cert_der_fingerprint_sha256, clamp_wheel_rotation_units, classify_active_io_share_data,
+    classify_finalization_share_data, compute_modifier_sync_ops, encode_key_actions_fastpath,
+    ensure_rustls_crypto_provider, format_friendly_rdp_error, format_socket_addr,
+    is_retryable_x224_error, key_actions_to_ironrdp_ops, parse_host_port,
     preview_fastpath_event_count, quality_to_performance_flags, safe_mstshash_cookie,
     verify_tofu_fingerprint,
 };
@@ -46,7 +48,8 @@ pub use keymap::{
     ctrl_alt_del_sequence, logical_key_to_scancode, scancodes, translate_chord, win_key_sequence,
 };
 pub use native_fallback::{
-    NativeLaunchPlan, generate_safe_rdp_file, prepare_native_launch, spawn_native_client,
+    NativeLaunchPlan, cleanup_stale_rdp_files, generate_safe_rdp_file, prepare_native_launch,
+    spawn_native_client,
 };
 pub use portal_rdp::{PortalRdpTarget, parse_rdp_file, parse_rdp_uri};
 pub use rdpdr_bridge::{AtelierRdpdrBackend, active_drive_announcement, wildcard_match};
@@ -327,7 +330,7 @@ mod tests {
         assert!(pub_fb.flush().is_none(), "idle flush must emit nothing");
 
         let mut patch = vec![0u8; 4 * 4 * 4];
-        for px in patch.chunks_exact_mut(4) {
+        for px in patch.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[255, 128, 64, 255]);
         }
         pub_fb.blit_dirty_rect(8, 10, 4, 4, &patch).unwrap();
@@ -527,11 +530,11 @@ mod tests {
 
         // 2b. Windows 32bpp BGRX screenshot with all-zero alpha byte must decode opaque (alpha=255)
         let mut zero_alpha_dib = dib.clone();
-        for px in zero_alpha_dib[40..].chunks_exact_mut(4) {
+        for px in zero_alpha_dib[40..].as_chunks_mut::<4>().0 {
             px[3] = 0;
         }
         let (_, _, opaque_decoded) = decode_dib_to_rgba(&zero_alpha_dib).expect("decode BGRX DIB");
-        assert!(opaque_decoded.chunks_exact(4).all(|px| px[3] == 255));
+        assert!(opaque_decoded.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
 
         // 3. RDPDR wildcard matching
         assert!(wildcard_match("*", "report.xlsx"));
@@ -656,10 +659,136 @@ mod tests {
         assert!(is_retryable_x224_error("[read frame by hint] custom error: not enough bytes"));
         assert!(!is_retryable_x224_error("invalid password"));
 
-        // Verify friendly Chinese RDP error code translations
-        assert!(format_friendly_rdp_error("STATUS_LOGON_FAILURE [0xc000006d]").contains("用户名或密码错误"));
+        // Verify friendly Chinese RDP error code translations (and no internal/brand jargon!)
+        let logon_err = format_friendly_rdp_error("STATUS_LOGON_FAILURE [0xc000006d]");
+        assert!(logon_err.contains("用户名或密码错误"));
+        assert!(!logon_err.contains("Vault 记密"));
         assert!(format_friendly_rdp_error("0xc0000234").contains("账号已被锁定"));
         assert!(format_friendly_rdp_error("0xc000015b").contains("无远程桌面权限"));
         assert!(format_friendly_rdp_error("os error: Connection refused").contains("拒绝连接"));
+        let timeout_err = format_friendly_rdp_error("connection timed out");
+        assert!(timeout_err.contains("连接超时"));
+        assert!(!timeout_err.contains("FlClash"));
+    }
+
+    #[test]
+    fn wave5_rdp_security_redlines_tofu_symlink_native_ro_modifiers_and_ipv6() {
+        // 1. Starter hosts must NOT falsely claim a Vault secret ID before user saves a password
+        let starters = RdpAssetStore::starter_assets();
+        assert!(starters.hosts.iter().all(|h| h.auth_secret_id.is_none()));
+
+        // 2. TOFU mismatch returns structured RdpCertMismatchError
+        let err = verify_tofu_fingerprint("10.0.0.1:3389", Some("SHA256:aaa"), "SHA256:bbb")
+            .unwrap_err();
+        let mismatch = err
+            .downcast_ref::<RdpCertMismatchError>()
+            .expect("must downcast to structured RdpCertMismatchError");
+        assert_eq!(mismatch.expected, "SHA256:aaa");
+        assert_eq!(mismatch.observed, "SHA256:bbb");
+
+        // 3. SyncModifiers respects mac_cmd_to_ctrl (never fires LWIN_EXT when mac_cmd_to_ctrl = true!)
+        let db = ironrdp::input::Database::new();
+        let ops_mapped = compute_modifier_sync_ops(
+            &db,
+            HostKeyModifiers {
+                cmd: true,
+                ..Default::default()
+            },
+            true,
+        );
+        assert!(matches!(
+            ops_mapped.as_slice(),
+            [ironrdp::input::Operation::KeyPressed(sc)]
+                if *sc == ironrdp::input::Scancode::from_u8(false, scancodes::LCTRL)
+        ));
+        let ops_raw = compute_modifier_sync_ops(
+            &db,
+            HostKeyModifiers {
+                cmd: true,
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(matches!(
+            ops_raw.as_slice(),
+            [ironrdp::input::Operation::KeyPressed(sc)]
+                if *sc == ironrdp::input::Scancode::from_u8(true, scancodes::LWIN_EXT)
+        ));
+
+        // 4. Wheel rotation clamping prevents 9-bit wrap-around in MousePdu
+        assert_eq!(clamp_wheel_rotation_units(120), 120);
+        assert_eq!(clamp_wheel_rotation_units(-120), -120);
+        assert_eq!(clamp_wheel_rotation_units(600), 255);
+        assert_eq!(clamp_wheel_rotation_units(-600), -255);
+
+        // 5. IPv6 / port validation in parse_host_port & format_socket_addr
+        assert_eq!(parse_host_port("10.0.0.1", 3389).unwrap(), ("10.0.0.1".into(), 3389));
+        assert_eq!(parse_host_port("10.0.0.1:3390", 3389).unwrap(), ("10.0.0.1".into(), 3390));
+        assert_eq!(parse_host_port("[::1]:3391", 3389).unwrap(), ("::1".into(), 3391));
+        assert_eq!(parse_host_port("[::1]", 3389).unwrap(), ("::1".into(), 3389));
+        assert_eq!(parse_host_port("::1", 3389).unwrap(), ("::1".into(), 3389));
+        assert!(parse_host_port("", 3389).is_err());
+        assert!(parse_host_port("10.0.0.1:0", 3389).is_err());
+        assert!(parse_host_port("10.0.0.1:abc", 3389).is_err());
+        assert!(parse_host_port("[::1", 3389).is_err());
+        assert_eq!(format_socket_addr("::1", 3389), "[::1]:3389");
+        assert_eq!(format_socket_addr("10.0.0.1", 3389), "10.0.0.1:3389");
+
+        // 6. Folder share rejects $HOME and symlink escapes, AND native fallback never escalates RO to RW
+        let mut policy = RdpdrFolderPolicy::disabled();
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            assert!(
+                policy.grant_single_folder(home, "home", true).is_err(),
+                "must reject sharing entire user home directory"
+            );
+        }
+
+        let base_tmp = std::env::temp_dir().join(format!(
+            "atelier_rdp_wave5_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let shared = base_tmp.join("exchange");
+        let outside = base_tmp.join("secret_outside");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+
+        policy.grant_single_folder(&shared, "exchange", true).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, shared.join("escape_dir")).unwrap();
+            std::os::unix::fs::symlink(outside.join("secret.txt"), shared.join("escape_file")).unwrap();
+            assert!(
+                policy.resolve_access("escape_file", false).is_err(),
+                "must block file symlink escaping shared folder"
+            );
+            assert!(
+                policy.resolve_access("escape_dir/secret.txt", false).is_err(),
+                "must block directory symlink escaping shared folder"
+            );
+            assert!(!policy.is_entry_confined(&shared.join("escape_file")));
+        }
+
+        // Native fallback MUST strip read-only folder share to prevent RW escalation in Windows App / mstsc
+        let plan = prepare_native_launch(
+            &starters.hosts[1],
+            "::1",
+            3389,
+            &policy,
+            &base_tmp,
+        )
+        .unwrap();
+        assert!(plan.folder_share_stripped_for_safety);
+        let rdp_content = std::fs::read_to_string(&plan.temp_rdp_path).unwrap();
+        assert!(rdp_content.contains("full address:s:[::1]:3389"));
+        assert!(rdp_content.contains("drivestoredirect:s:\r\n"));
+        assert!(!rdp_content.contains(&shared.display().to_string()));
+
+        // Stale .rdp cleanup removes files matching age threshold
+        let removed = cleanup_stale_rdp_files(&base_tmp, Duration::ZERO);
+        assert!(removed >= 1);
+
+        let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }

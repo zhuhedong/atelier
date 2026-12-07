@@ -77,6 +77,8 @@ pub enum RdpInputEvent {
     UpdateClipboardEnabled(bool),
     /// Update keymap (`mac_cmd_to_ctrl`) live inside an active session.
     UpdateKeymap(RdpKeymapConfig),
+    /// Immediately synchronize local OS clipboard (text + image) to the remote session.
+    PollClipboardNow,
 }
 
 /// Canonical PS/2 Set 1 scancodes used across RDP keyboard mapping.

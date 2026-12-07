@@ -1,20 +1,25 @@
 use crate::assets::{RdpAsset, RdpDisplayMode};
 use crate::channels::RdpdrFolderPolicy;
+use crate::ironrdp_session::format_socket_addr;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime};
 
 /// Generate a safe temporary `.rdp` configuration for OS native client fallback
 /// (`mstsc.exe` on Windows, Windows App / FreeRDP on macOS/Linux).
-/// Disk redirection (`drivestoredirect`) is strictly disabled unless explicitly granted.
+/// Disk redirection (`drivestoredirect`) is strictly disabled by default AND NEVER emitted for
+/// read-only grants (because native RDP clients cannot enforce read-only folder sharing and
+/// would silently escalate the grant to read-write!).
 pub fn generate_safe_rdp_file(
     asset: &RdpAsset,
     effective_host: &str,
     effective_port: u16,
     folder_policy: &RdpdrFolderPolicy,
 ) -> String {
+    let addr = format_socket_addr(effective_host, effective_port);
     let mut lines = vec![
-        format!("full address:s:{effective_host}:{effective_port}"),
+        format!("full address:s:{addr}"),
         format!("username:s:{}", asset.display_user()),
         "authentication level:i:2".into(),
         "enablecredsspsupport:i:1".into(),
@@ -45,8 +50,13 @@ pub fn generate_safe_rdp_file(
         lines.push("gatewayusagemethod:i:1".into());
     }
 
-    // Strict RFC-05 safety policy: NEVER map entire local drives by default.
-    if let Some(grant) = folder_policy.active_grant() {
+    // Strict RFC-05 safety policy:
+    // 1. NEVER map entire local drives by default.
+    // 2. NEVER escalate a read-only grant into read-write in OS native clients (macOS Windows App /
+    //    mstsc do not support read-only `drivestoredirect`).
+    if let Some(grant) = folder_policy.active_grant()
+        && !grant.read_only
+    {
         lines.push(format!(
             "drivestoredirect:s:{}",
             grant.host_root.display()
@@ -63,6 +73,37 @@ pub struct NativeLaunchPlan {
     pub program: String,
     pub args: Vec<String>,
     pub temp_rdp_path: PathBuf,
+    /// `true` when an active read-only folder grant was intentionally omitted from the `.rdp`
+    /// file to prevent native clients from mounting it read-write.
+    pub folder_share_stripped_for_safety: bool,
+}
+
+/// Remove stale temporary `atelier_*.rdp` files older than `max_age` in `temp_dir`.
+pub fn cleanup_stale_rdp_files(temp_dir: &Path, max_age: Duration) -> usize {
+    let Ok(rd) = std::fs::read_dir(temp_dir) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("atelier_") || !name.ends_with(".rdp") {
+            continue;
+        }
+        let is_stale = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age >= max_age);
+        if is_stale && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Write a temporary `.rdp` file in `temp_dir` and prepare the OS-native client launch command.
@@ -74,12 +115,17 @@ pub fn prepare_native_launch(
     temp_dir: &Path,
 ) -> Result<NativeLaunchPlan> {
     std::fs::create_dir_all(temp_dir)?;
+    let _ = cleanup_stale_rdp_files(temp_dir, Duration::from_secs(5 * 60));
+
     let safe_id: String = asset
         .id
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .collect();
     let rdp_path = temp_dir.join(format!("atelier_{safe_id}_{}.rdp", uuid::Uuid::new_v4()));
+    let folder_share_stripped_for_safety = folder_policy
+        .active_grant()
+        .is_some_and(|g| g.read_only);
     let content = generate_safe_rdp_file(asset, effective_host, effective_port, folder_policy);
     std::fs::write(&rdp_path, content)
         .with_context(|| format!("write temporary .rdp file {}", rdp_path.display()))?;
@@ -100,6 +146,7 @@ pub fn prepare_native_launch(
         program,
         args,
         temp_rdp_path: rdp_path,
+        folder_share_stripped_for_safety,
     })
 }
 

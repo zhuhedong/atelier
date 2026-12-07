@@ -371,9 +371,13 @@ impl AtelierRdpdrBackend {
             let mut entries = Vec::new();
             if let Ok(rd) = std::fs::read_dir(&h.path) {
                 for entry in rd.flatten() {
+                    let path = entry.path();
+                    if !self.policy.is_entry_confined(&path) {
+                        continue;
+                    }
                     let name = entry.file_name().to_string_lossy().to_string();
                     if wildcard_match(&pattern, &name) {
-                        entries.push((name, entry.path()));
+                        entries.push((name, path));
                     }
                 }
             }
