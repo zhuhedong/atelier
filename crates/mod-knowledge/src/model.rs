@@ -305,3 +305,71 @@ pub struct KnowledgeSearchHit {
     pub score: f32,
     pub ai_exclude: bool,
 }
+
+/// Summary of an incremental workspace scan against disk (`sync_workspace_from_disk`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskSyncReport {
+    pub added: usize,
+    pub updated: usize,
+    pub removed: usize,
+}
+
+/// Table-of-contents heading entry (H1–H4) extracted from Markdown body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TocHeading {
+    pub level: u8,
+    pub text: String,
+    pub line: u32,
+}
+
+/// Node in the bidirectional wikilink knowledge graph.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphNode {
+    pub doc_id: String,
+    pub title: String,
+    pub kind: KnowledgeKind,
+    pub ai_exclude: bool,
+    pub in_degree: usize,
+    pub out_degree: usize,
+}
+
+/// Directed edge (`from_id` -> `to_id`) parsed from `[[wikilink]]` references.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphEdge {
+    pub from_id: String,
+    pub to_id: String,
+    pub label: String,
+}
+
+/// Complete backlink graph of a Knowledge Space.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeGraph {
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+}
+
+/// Lightweight indexed document summary loaded in a single SQLite query (zero disk reads).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexedDocSummary {
+    pub id: String,
+    pub rel_path: String,
+    pub title: String,
+    pub kind: KnowledgeKind,
+    pub project: String,
+    pub tags: Vec<String>,
+    pub source_url: String,
+    pub ai_exclude: bool,
+    pub favorite: bool,
+    pub later: bool,
+    pub updated_at: DateTime<Utc>,
+    pub highlight_count: usize,
+}
+
+/// Chunk produced by `chunk_markdown` for semantic embedding storage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkdownChunk {
+    pub chunk_idx: usize,
+    pub heading: String,
+    pub text: String,
+    pub content_hash: String,
+}

@@ -3,6 +3,7 @@
 //! GitHub Repo Radar discovery, and `zhi-stack`-style CJK unigram+bigram indexing.
 
 use crate::model::{ExecutableSnippet, Frontmatter, KnowledgeKind};
+pub use crate::model::{MarkdownChunk, TocHeading};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Parser, Tag, TagEnd};
 use regex::Regex;
 use std::collections::BTreeMap;
@@ -491,4 +492,194 @@ fn is_cjk(c: char) -> bool {
         c as u32,
         0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
     )
+}
+
+fn parse_fence_marker(line: &str) -> Option<(char, usize)> {
+    let leading = line.bytes().take_while(|&b| b == b' ').count();
+    if leading > 3 || leading >= line.len() {
+        return None;
+    }
+    let rest = &line[leading..];
+    let ch = rest.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let count = rest.chars().take_while(|&c| c == ch).count();
+    if count < 3 {
+        return None;
+    }
+    if ch == '`' && rest[count..].contains('`') {
+        return None;
+    }
+    Some((ch, count))
+}
+
+fn is_closing_fence(line: &str, fence_ch: char, min_len: usize) -> bool {
+    let leading = line.bytes().take_while(|&b| b == b' ').count();
+    if leading > 3 || leading >= line.len() {
+        return false;
+    }
+    let rest = &line[leading..];
+    let count = rest.chars().take_while(|&c| c == fence_ch).count();
+    count >= min_len && rest[count..].trim().is_empty()
+}
+
+fn parse_atx_heading(line: &str, max_level: u8) -> Option<(u8, String)> {
+    let leading = line.bytes().take_while(|&b| b == b' ').count();
+    if leading > 3 || leading >= line.len() {
+        return None;
+    }
+    let rest = &line[leading..];
+    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+    if hashes == 0 || hashes > max_level as usize {
+        return None;
+    }
+    let after = &rest[hashes..];
+    if !after.is_empty() && !after.starts_with(' ') && !after.starts_with('\t') {
+        return None;
+    }
+    let mut text = after.trim();
+    let trimmed_right = text.trim_end_matches('#');
+    if trimmed_right.len() < text.len()
+        && (trimmed_right.is_empty() || trimmed_right.ends_with([' ', '\t']))
+    {
+        text = trimmed_right.trim();
+    }
+    if text.is_empty() {
+        return None;
+    }
+    Some((hashes as u8, text.to_owned()))
+}
+
+/// Extracts H1–H4 headings with their 1-based line numbers while skipping fenced code blocks.
+pub fn extract_toc(body: &str) -> Vec<TocHeading> {
+    let mut headings = Vec::new();
+    let mut active_fence: Option<(char, usize)> = None;
+
+    for (idx, raw_line) in body.lines().enumerate() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some((fch, flen)) = active_fence {
+            if is_closing_fence(line, fch, flen) {
+                active_fence = None;
+            }
+            continue;
+        }
+        if let Some(fence) = parse_fence_marker(line) {
+            active_fence = Some(fence);
+            continue;
+        }
+        if let Some((level, text)) = parse_atx_heading(line, 4) {
+            headings.push(TocHeading {
+                level,
+                text,
+                line: (idx + 1) as u32,
+            });
+        }
+    }
+    headings
+}
+
+/// Splits Markdown `body` into heading-aware chunks capped at `max_chars` Unicode characters each,
+/// computing a deterministic BLAKE3 `content_hash` for incremental embedding reuse.
+pub fn chunk_markdown(body: &str, max_chars: usize) -> Vec<MarkdownChunk> {
+    let limit = max_chars.max(1);
+    let mut chunks: Vec<MarkdownChunk> = Vec::new();
+    let mut active_fence: Option<(char, usize)> = None;
+    let mut current_heading = String::new();
+    let mut buf = String::new();
+    let mut buf_chars = 0usize;
+
+    let emit_text = |chunks: &mut Vec<MarkdownChunk>, heading: &str, text: &str| {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut start = 0usize;
+        while start < trimmed.len() {
+            let slice = &trimmed[start..];
+            if slice.chars().count() <= limit {
+                let piece = slice.trim();
+                if !piece.is_empty() {
+                    let hash_input = format!("{heading}\n{piece}");
+                    let content_hash = blake3::hash(hash_input.as_bytes()).to_hex().to_string();
+                    chunks.push(MarkdownChunk {
+                        chunk_idx: chunks.len(),
+                        heading: heading.to_owned(),
+                        text: piece.to_owned(),
+                        content_hash,
+                    });
+                }
+                break;
+            }
+            // Find byte offset of `limit`-th char
+            let mut end = slice.len();
+            for (ci, (byte_idx, _)) in slice.char_indices().enumerate() {
+                if ci == limit {
+                    end = byte_idx;
+                    break;
+                }
+            }
+            // Prefer splitting on a newline or space within the second half of the window
+            let candidate = &slice[..end];
+            let split_at = candidate
+                .rfind('\n')
+                .filter(|&p| p > end / 2)
+                .or_else(|| candidate.rfind(' ').filter(|&p| p > end / 2))
+                .unwrap_or(end);
+            let piece = slice[..split_at].trim();
+            if !piece.is_empty() {
+                let hash_input = format!("{heading}\n{piece}");
+                let content_hash = blake3::hash(hash_input.as_bytes()).to_hex().to_string();
+                chunks.push(MarkdownChunk {
+                    chunk_idx: chunks.len(),
+                    heading: heading.to_owned(),
+                    text: piece.to_owned(),
+                    content_hash,
+                });
+            }
+            start += split_at;
+            while start < trimmed.len()
+                && trimmed[start..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_whitespace)
+            {
+                start += trimmed[start..].chars().next().unwrap().len_utf8();
+            }
+        }
+    };
+
+    for raw_line in body.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let line_chars = line.chars().count();
+
+        if let Some((fch, flen)) = active_fence {
+            if is_closing_fence(line, fch, flen) {
+                active_fence = None;
+            }
+        } else if let Some(fence) = parse_fence_marker(line) {
+            active_fence = Some(fence);
+        } else if let Some((_lvl, heading_text)) = parse_atx_heading(line, 4) {
+            emit_text(&mut chunks, &current_heading, &buf);
+            buf.clear();
+            buf_chars = 0;
+            current_heading = heading_text;
+        }
+
+        if buf_chars > 0 && buf_chars + line_chars + 1 > limit {
+            emit_text(&mut chunks, &current_heading, &buf);
+            buf.clear();
+            buf_chars = 0;
+        }
+
+        if !buf.is_empty() {
+            buf.push('\n');
+            buf_chars += 1;
+        }
+        buf.push_str(line);
+        buf_chars += line_chars;
+    }
+
+    emit_text(&mut chunks, &current_heading, &buf);
+    chunks
 }

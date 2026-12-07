@@ -30,4 +30,5 @@ regex = "1"
 url = "2"
 sha2.workspace = true
 hex.workspace = true
+notify.workspace = true
 zip = { version = "2", default-features = false, features = ["deflate"] }
