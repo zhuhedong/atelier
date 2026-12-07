@@ -8,6 +8,7 @@
 > - **RFC-04（已定稿）**：[rfc_04_db.md](./rfc_04_db.md) — `mod-db` 数据库工作室（融合 DBX + Navicat + DataGrip + 首批 6 大全动态驱动包）
 > - **RFC-05（已定稿）**：[rfc_05_rdp.md](./rfc_05_rdp.md) — `mod-rdp` 远程桌面（IronRDP + Shared Memory 零拷贝帧流 + 系统客户端兜底）
 > - **RFC-06（已定稿）**：[rfc_06_host_platform.md](./rfc_06_host_platform.md) — `atelier-host-core` 主壳系统级闭环（自更新/首启引导、Vault 生物识别锁屏、布局持久化与场景预设、多进程诊断日志台、跨 App 统一项目视图、代理分流与私有 CA、E2E 同步、终端防抢占快捷键）
+> - **RFC-07（已定稿）**：[rfc_07_sync_service.md](./rfc_07_sync_service.md) — `atelier-sync-server` 多人零知识数据保留、L1/L2/L3 全量增量同步、不可变审计留存与 URL Fragment 安全分享链接服务
 
 ---
 

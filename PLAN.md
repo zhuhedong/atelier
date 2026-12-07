@@ -1,8 +1,9 @@
 # Atelier 完整开发计划与多智能体协同任务书 (`PLAN.md`)
 
 > **仓库地址**：`https://github.com/zhuhedong/atelier`
-> **最后更新**：2026-12-06
+> **最后更新**：2026-12-07
 > **目标**：打造 **macOS + Windows 双端原生 Rust 微内核个人工作台**（基于 **GPUI**），通过统一主壳聚合可按需动态下载的 Sidecar 应用（知识聚合 / SSH & 4A 终端 / 数据库工作室 + 6 大动态驱动 / RDP 远程桌面），保持零重型依赖膨胀、离线可用与企业级安全隐私边界。
+> **状态**：✅ **Phase 1（Tracks A–F）+ Phase 2（2.1 生产闭环 · 2.2 主力体验 · 2.3 分发与微内核强化）全部完成**（23 个 Crate 全量通过 `cargo test --workspace --locked` **494 passed / 0 failed / 10 ignored**、`cargo clippy --workspace --all-targets --locked -- -D warnings` **0 警告**、依赖树红线 100% CLEAN、`scripts/package_module.py` 10/10 通过）。
 
 ---
 
@@ -20,7 +21,8 @@
 | **RFC-04 数据库工作室** | [`docs/architecture/rfc_04_db.md`](docs/architecture/rfc_04_db.md) | 二级微内核（`mod-db` 零重驱动）+ 6 大动态驱动 + Navicat/DBX/DataGrip 全能力 |
 | **RFC-05 RDP 远程桌面** | [`docs/architecture/rfc_05_rdp.md`](docs/architecture/rfc_05_rdp.md) | 纯 Rust `IronRDP` + SHM 脏矩形流 + macOS 键位映射 + 本机客户端兜底 |
 | **RFC-06 主壳平台底座** | [`docs/architecture/rfc_06_host_platform.md`](docs/architecture/rfc_06_host_platform.md) | Vault、远程 AI、模块市场、双端 E2E 同步、Project/Env、网络分流、任务中心 |
-| **界面设计规范 v3** | [`docs/design/README.md`](docs/design/README.md) | **已定稿**：色板、字体、尺寸、图标、文案规则，以及 13 个界面原型（`docs/design/prototype/`）；尚未落到 `atelier-desktop` 代码 |
+| **RFC-07 服务端数据保留与分享** | [`docs/architecture/rfc_07_sync_service.md`](docs/architecture/rfc_07_sync_service.md) | **已定稿 v1.0**：多人/多租户零知识 E2EE 增量同步、L1/L2/L3 数据保留引擎、CAS 去重、不可服务端搜索、URL Fragment 安全分享链接 |
+| **界面设计规范 v3** | [`docs/design/README.md`](docs/design/README.md) | **已定稿并全量落地到 `atelier-desktop`**：`theme.rs`、`icons.rs`（Kubai 线性图标）、`ui.rs`、主壳与全部 10 个视图均已按 v3 规范重构，零硬编码色彩 |
 
 ---
 
@@ -53,14 +55,14 @@
 | ✅ | `crates/atelier-ipc` | Windows Named Pipe / macOS UDS、`session_token` 鉴权、`SidecarProcessGuard`（Windows Job Object）、`ShmFrameBuffer` 零拷贝双缓冲 | 已通过 |
 | ✅ | `crates/atelier-vault` | OS Keyring + Argon2id + ChaCha20-Poly1305 原子 `vault.enc`、`zeroize`、空闲自动锁定、`SecretScope` 隔离 | 已通过 |
 | ✅ | `crates/atelier-ai` | 统一远程 AI 网关（OpenAI 兼容 / Claude / Gemini Chat + Embeddings）、代理与私有 CA、`ai_exclude` 硬阻断 | 已通过 |
-| ✅ | `crates/atelier-modman` | GitHub Public Releases `registry.json`、镜像前缀改写、`semver` 兼容检查、依赖解析、SHA-256 + Ed25519 验签、防 Zip-Slip `.tar.zst` 原子安装与回滚、10 模块预览目录 | 已通过 |
-| ✅ | `crates/atelier-sync` | Mac ↔ Windows 端到端加密同步信封（Argon2id + zstd + ChaCha20-Poly1305）、本地目录冲突备份同步、WebDAV 推拉、一键加密备份与恢复 | 已通过 |
-| ✅ | `crates/atelier-host-core` | `HostEngine`（Sidecar 托管与 IPC 调度）、Stage-1 10k 模糊搜索（`/` `@` `#` `>`）、进程 RSS 指标、Project/Env 词表、`NetworkProfile` (`NO_PROXY`)、任务中心、场景预设、本地开发微工具（JSON/时间戳/JWT/Base64/UUID） | 已通过 |
+| ✅ | `crates/atelier-modman` | GitHub Public Releases (`zhuhedong/atelier`) `registry.json`、镜像前缀改写、`semver` 兼容检查、依赖解析、SHA-256 + Ed25519 验签、防 Zip-Slip `.tar.zst` 原子安装与回滚、10 模块全平台预览目录 | 已通过 |
+| ✅ | `crates/atelier-sync` | Mac ↔ Windows 端到端加密同步信封（Argon2id + zstd + ChaCha20-Poly1305）、全量桌面资产采集（`config.json`/`vault.enc`/`ssh_assets.toml`/`rdp_assets.toml`/`db/connections.json`/`knowledge/spaces.toml`）、本地目录冲突备份同步、WebDAV 推拉、一键加密备份与恢复 | 已通过 |
+| ✅ | `crates/atelier-host-core` | `HostEngine`（Sidecar 托管与 IPC 调度）、Stage-1 10k 模糊搜索（`/` `@` `#` `>`）、进程 RSS 指标、Project/Env 词表、`NetworkProfile` (`NO_PROXY`)、`SyncProfile`（零明文持久化）、任务中心、场景预设、本地开发微工具（JSON/时间戳/JWT/Base64/UUID） | 已通过 |
 | ✅ | `crates/atelier-db-proto` | RFC-04 统一动态驱动协议：`DriverCapabilities`、无损 `DbValue`、`TableSchema`/`StagedRowEdit`/`SessionProcessInfo`/`KvEntryDetail`、`DbDriverRequest`/`DbDriverResponse` 帧编解码（Track A：`Sessions` 改为结构体变体 `Sessions { sessions }`，全部 13 个请求 + 10 个响应变体帧往返测试） | 已通过 |
 | ✅ | `crates/mod-knowledge` | 多 Space 文件优先 `.md` + 内嵌 `rusqlite` FTS5 CJK 一元/二元分词索引 + 字段加权 + RRF 混合检索、5 色 Text-Quote 划线、`atelier:ssh`/`atelier:db` Runbook 解析、SSRF 防护网页采集（微信/GitHub API/通用正文）、`roxmltree` RSS/OPML 与 `primed` 防洪峰、RAG、本地 MCP、Sidecar 入口 | 已通过 |
 | ✅ | `crates/mod-ssh` | `SshAssetStore` + 只读 `~/.ssh/config` 解析 + 4A Web Portal URI 解析、RFC 6238 TOTP、ANSI 剥离 4A Expect 自动应答状态机、高危命令 `SafetyGuard`、Xshell Highlight Sets、3 层防护多终端广播、`russh-sftp` + `<5MiB` mtime 校验 + Zmodem (`rz`/`sz`) 探测、`/proc` 监控解析（4A 自动静默）+ 脱敏日志、真实 `portable-pty` + `alacritty_terminal` 本地终端、真实 `russh 0.66` (`ring` + Legacy 算法开关 + TOFU) 与 `TunnelBroker` | 已通过 |
 | ✅ | `crates/mod-rdp` | 纯 Rust `IronRDP 0.13`（TLS `rustls-ring` + CredSSP/NLA + TOFU 证书指纹 + Fast-Path 输入）、`CLIPRDR` 双向文本/截图剪贴板（`arboard` + 防回声哈希）、`MS-RDPEDISP` 动态窗口分辨率调整 + 300ms 防抖、`RDPDR` + `RDPSND` 单目录安全共享隔离（`\\tsclient\atelier_share`）、修饰键同步 + 中文/Unicode 直输 + macOS `Cmd→Ctrl`、`ShmFrameBuffer` 零拷贝脏矩形帧流、4A `.rdp`/`rdp://` 解析、本机 `mstsc`/Windows App 兜底与完整 IPC Sidecar | 已通过 (6/6) |
-| ✅ | `crates/atelier-desktop` | GPUI 正式主壳（Top Bar / Activity Rail / 总启动台 + 项目卡片 / `Ctrl+Shift+K` & `Cmd+K` 命令面板 / **Track C 知识聚合正式视图 + SSH & 4A 终端正式视图 + Runbook 跨模块联动** / **RDP 独立原生窗口远程桌面** / 开发微工具 / 模块市场 / 设置：Vault·AI·网络·进程诊断与任务中心） | 已通过（7 单测 + 构建） |
+| ✅ | `crates/atelier-desktop` | GPUI 正式主壳（Top Bar / Activity Rail / 总启动台 + 项目卡片 / `Ctrl+Shift+K` & `Cmd+K` 命令面板 / **Track C 知识聚合正式视图 + SSH & 4A 终端正式视图 + Runbook 跨模块联动** / **Track D 数据库工作室正式视图 (`views/database.rs`，零重驱动经 `mod-db` + `drv-*` Sidecar) + RDP 独立原生窗口远程桌面 (`views/rdp.rs`) + E2E 双端同步与备份 (`views/settings_sync.rs`)** / 开发微工具 / 模块市场 / 设置：Vault·Sync·AI·网络·进程诊断与任务中心） | 已通过（11 单测含真实 `drv-sqlite` E2E + Release 构建） |
 | ✅ | `crates/mod-db` | Track A 数据库工作室主控（零重驱动）：`DriverHub`（定位 / `DriverInstaller` 热安装 / `SidecarProcessGuard` 拉起 / 握手 / 串行请求 / 超时与杀进程取消 / 凭据与隧道注入 / 能力预检）、`DbWorkbench` 门面、`safety`（拆分器 / 分类 / 护栏 / JSONL 审计 / 脱敏 / Row Inspector）、`schema_diff`（类型 / DDL / Structure Diff & Sync / Data Diff / Transfer）、`ai_sql`、`devkit`（代码生成 / Faker / 导出 / ER 图 / 只读 MCP）、KV 与文档工具、Sidecar 入口 | 已通过 |
 | ✅ | `crates/drivers/drv-common` | 驱动共享层：`DbDriver::handle(req, &Secrets)`：serve 把凭据移入 Secrets、对 executed_sql 与错误做 redact、响应编码按帧上限截止；另有 `run_main`、错误码 `codes`、`params`、`sqltext` 词法、`paging::plan_page`、`redact`、`testkit` | 已通过 |
 | ✅ | `crates/drivers/drv-sqlite` | `rusqlite 0.34`（bundled + `column_decltype`）：执行 / 分页 / 引擎级只读（只读打开 + prepare 前 authorizer）、PK/复合 FK/索引/视图内省、Staged 乐观锁提交、确定性 Demo 库（5 表 303 行） | 已通过（含 `tests/e2e_mod_db.rs` 端到端验收） |
@@ -166,54 +168,144 @@
 
 ---
 
-### Track D：`atelier-desktop` UI 集成 — 数据库工作室、RDP 远程桌面 & E2E 同步设置
+### Track D：`atelier-desktop` UI 集成 — 数据库工作室、RDP 远程桌面 & E2E 同步设置 — ✅ 已完成
 - **依赖**：Track A (`mod-db` + `drv-sqlite`)、Track B (`mod-rdp`)、`atelier-sync`（✅ 已就绪）
 - **独占文件**：
   - `crates/atelier-desktop/src/views/database.rs`
   - `crates/atelier-desktop/src/views/rdp.rs`
-  - `crates/atelier-desktop/src/views/settings_sync.rs`（或在 `views/settings.rs` 新增 `SettingsTab::Sync`）
+  - `crates/atelier-desktop/src/views/settings_sync.rs`
 - **协调文件**：
-  - `crates/atelier-desktop/Cargo.toml`（添加 `atelier-sync`、`atelier-db-proto`、`mod-db`、`mod-rdp`）
-  - `crates/atelier-desktop/src/app.rs`（Activity Rail 新增 `Database`、`Rdp` 入口；`SettingsTab` 新增 `Sync`）
+  - `crates/atelier-desktop/Cargo.toml`（添加 `atelier-sync`、`atelier-db-proto`、`mod-db`、`mod-rdp`、`anyhow`、`futures-util`；严格零重型远端 DB 驱动入主壳）
+  - `crates/atelier-desktop/src/app.rs` & `crates/atelier-desktop/src/views/mod.rs` & `crates/atelier-desktop/src/views/settings.rs`（Activity Rail 新增 `Database` 入口；`SettingsTab` 新增 `Sync`；`dispatch_runbook_to_db` 升级为自动跳转数据库工作室并以铅笔稿草稿填入 SQL 编辑器、绝不自动执行；`CatalogKind::Database` 路由至数据库视图）
 - **核心任务清单**：
-  - [ ] **数据库工作室视图 (`views/database.rs`)**：
-    - [ ] 左侧连接树（预置开箱可用的本地 Demo SQLite 库通过真实 `drv-sqlite` 运行 + PG/MySQL/Redis/ClickHouse/MongoDB 连接配置与缺驱动一键跳转模块市场）；
-    - [ ] Schema 对象树 + 全局对象搜索（Find in DB）；
-    - [ ] SQL 编辑器（运行全部/选中、顶部一键只读锁、演示脱敏模式开关、`env=prod` 红标护栏）；
-    - [ ] 虚拟化结果网格 + Navicat 积木筛选条 + 右键复制为 `INSERT` / `IN (...)` + Staged Diff 暂存提交预览；
-    - [ ] **右侧竖排 Row Inspector 抽屉**（自动换算 Unix 时间戳、美化 JSON、外键穿透按钮）；
-    - [ ] 功能子页签：表设计器 / Structure Diff / ER 图画布 / 实体代码生成（Rust/Go/Java/TS/Python）/ Faker / 导出（CSV/JSON/SQL/MD）/ SQL 审计历史 / AI SQL 助手（DDL + 脱敏采样开关）。
+  - [x] **数据库工作室视图 (`views/database.rs`)**：
+    - [x] 左侧连接树（预置开箱可用的本地 Demo SQLite 库通过真实 `drv-sqlite` Sidecar 运行；支持新建/删除 PG/MySQL/SQLite/Redis/ClickHouse/MongoDB 连接，密码走 `atelier-vault` `SecretScope::Db` 零明文落盘，支持关联 `mod-ssh::TunnelBroker` SSH 跳板机隧道，缺驱动时提供一键跳转「模块市场」）；
+    - [x] Schema 对象树 + 全局对象搜索（`workbench.find_in_db` 按表/列/注释秒搜并跳转）；
+    - [x] SQL 编辑器（运行全部/首条、顶部一键「只读」锁、「脱敏」模式开关、生产连接 2px 红色标识与二次确认栏、知识库 Runbook / AI 生成的 SQL 以黄铜色铅笔稿来源提示填入）；
+    - [x] 虚拟化结果网格（`uniform_list` 分页）+ Navicat 积木筛选条 + 一键复制为 `INSERT` / `IN (...)` + Staged Diff 暂存编辑与事务预览/提交；
+    - [x] **右侧竖排 Row Inspector 抽屉**（自动换算 10/13 位 Unix 时间戳、美化 JSON/XML、Base64/UUID 解码、脱敏标记、外键一键穿透查询与单元格改值暂存）；
+    - [x] 功能子页签：表设计器（列增删改与 DDL/同步计划预览）/ Structure Diff（跨库拓扑对比与应用）/ ER 图画布（`build_er_graph` 外键拓扑布局）/ 实体代码生成（Rust serde·sqlx / Go GORM / Java JPA / TS / Python Pydantic）/ Faker & 导出（CSV/JSON/JSONL/SQL/MD，自动遵守脱敏）/ SQL 审计历史 / AI SQL 助手（`ai_exclude` 硬拦截 + DDL 与脱敏采样预览 + SQL 草稿回填）/ 会话诊断 & Redis SCAN 前缀树 & Mongo 管道预览。
   - [x] **RDP 远程桌面视图 (`views/rdp.rs`)**（✅ 全部核心能力已补齐并实测真机连通）：
     - [x] 主窗口 RDP 资产与多会话控制台 + `.rdp` / `rdp://` 导入 + `atelier-vault` 加密记密（`SecretScope::Rdp`）与留空自动取密登录 + `mod-ssh` 3389 跳板机隧道（支持密码与私钥、`TunnelBroker` 断开自动回收）+ `RDPDR` 单目录安全授权；
     - [x] 每次连接弹出独立原生系统窗口 `RdpSessionWindowView`（全画幅 `CanvasFrameSurface` + `ShmFrameBuffer` + `window.drop_image` 释放显存 + `MS-RDPEDISP` 拖拽窗口自适应分辨率 + `CLIPRDR` 双向文本/截图剪贴板 + `on_modifiers_changed` 全修饰键精准同步 + 可折叠「中文直输」条 + `DeactivateAll` 登录/改分辨率重激活）；
     - [x] 独立窗口顶部紧凑工具栏：自适应分辨率开关、macOS `Cmd→Ctrl` 映射开关、剪贴板实时开关、「中文直输」条、`Ctrl+Alt+Del` / `Win` 快捷发送、`\\tsclient\atelier_share` / SSH 隧道 / TOFU 指纹徽章、一键断开并关闭；主窗口支持分辨率档位、画质档位与一键本机 `mstsc` / Windows App 兜底。
-  - [ ] **E2E 双端加密同步与备份 (`views/settings.rs` / `settings_sync.rs`)**：
-    - [ ] 接入真实 `atelier-sync`：配置同步口令、选择本地网盘目录（iCloud/OneDrive/Syncthing）或 WebDAV URL、一键 Push/Pull 与冲突备份提示、一键导出/恢复加密备份包。
+  - [x] **E2E 双端加密同步与备份 (`views/settings_sync.rs` + `HostConfig::sync`)**：
+    - [x] 接入真实 `atelier-sync`：设备 ID 持久化、同步口令与 WebDAV 密码严禁明文落盘（支持 `SecretScope::Sync` 存取 Vault）、本地同步目录（iCloud/OneDrive/Syncthing）与 WebDAV（复用统一代理/CA）一键推送与拉取恢复、冲突副本路径醒目提示、一键整库加密备份导出与两步确认恢复、实时预览纳入同步的本机资产清单与 `TaskCenter` 联动。
+- **验收结果（2026-12-07）**：
+  - `atelier-desktop` 新增 4 项 Track D 单测与端到端测试（`filter_builder_generates_safe_quoted_sql`、`vault_secret_source_and_ai_exclude_enforced_in_workbench`、`desktop_db_workbench_e2e_with_real_drv_sqlite`、`sync_vault_scope_isolation_and_local_roundtrip`），全套 11/11 通过；其中 `desktop_db_workbench_e2e_with_real_drv_sqlite` 真实拉起 `drv-sqlite` 子进程跑通 Demo 库自动建库、5 表内省、Find in DB、查询与演示脱敏、Row Inspector、Rust 代码生成、ER 图、Faker、只读锁拦截与审计落盘。
 
 ---
 
-### Track E：GitHub Actions CI 与 Public Releases 自动化流水线
-- **依赖**：无（可立即并行开工！）
-- **独占目录**：
+### Track E：GitHub Actions CI 与 Public Releases 自动化流水线 — ✅ 已完成
+- **独占文件**：
   - `.github/workflows/ci.yml`
   - `.github/workflows/release-host.yml`
   - `.github/workflows/release-modules.yml`
-  - `scripts/package_module.py`（或 Rust/PowerShell/Shell 打包与 `registry.json` 生成脚本）
+  - `scripts/package_module.py`
+  - `scripts/test_package_module.py`
 - **核心任务清单**：
-  - [ ] `ci.yml`：在 `windows-latest` 与 `macos-14`（Apple Silicon）双端执行 `cargo test --workspace` 与 `cargo clippy --workspace --all-targets -- -D warnings`；
-  - [ ] `release-host.yml`：tag `v*` 触发，双端编译 `atelier-desktop` Release 产物体积校验并发布到 GitHub Releases；
-  - [ ] `release-modules.yml`：矩阵构建全部 Sidecar 模块（`mod-knowledge`、`mod-ssh`、`mod-db`、`mod-rdp` 及 6 个 `drv-*`），打包为 `.tar.zst`，计算 SHA-256、使用 Secrets 中的 Ed25519 私钥签名并自动生成/更新静态 `registry.json` 上传至 GitHub Releases。
+  - [x] `ci.yml`：在 `windows-latest` 与 `macos-14` 双端执行架构红线检查（`mod-db`/`atelier-desktop` 零重型 DB 驱动、全工作区零 `openssl-sys`、非 RDP 全 Crate 零 `aws-lc-rs`）、`cargo clippy --workspace --all-targets --locked -- -D warnings`、构建 `drv-sqlite` + `cargo test --workspace --locked`，并在双端运行 `scripts/test_package_module.py`；
+  - [x] `release-host.yml`：tag `v*` 与 `workflow_dispatch` 触发，构建 `x86_64-pc-windows-msvc`、`aarch64-apple-darwin`、`x86_64-apple-darwin` 三目标 `atelier-desktop` Release 产物，打包 `.tar.zst`（Windows 另附 `.zip`）、输出体积预算审计与 `SHA256SUMS-host.txt` 并发布至 GitHub Releases（预留 macOS `APPLE_DEVELOPER_ID_APPLICATION` 签名钩子）；
+  - [x] `release-modules.yml` + `scripts/package_module.py`：零额外 pip 依赖（内置纯 Python RFC 8032 Ed25519 与 Zstd 自动后端），矩阵构建全部 10 个 Sidecar（`mod-knowledge`/`mod-ssh`/`mod-db`/`mod-rdp` 及 6 个 `drv-*`），打包为扁平根安全 `.tar.zst`、计算 SHA-256、使用 `secrets.ATELIER_ED25519_PRIVATE_KEY_B64` 对原始 32 字节摘要进行 Ed25519 签名（100% 匹配 `atelier-modman` `vk.verify(&digest_bytes, &sig)`）、生成符合 `atelier_modman::RegistryManifest` 精确 Schema 的静态 `registry.json` 并先执行 `verify` 自检后再上传 GitHub Releases。
+- **验收结果（2026-12-07）**：
+  - `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p "test_*.py" -v`：**10/10 通过**（含 RFC 8032 §7.1 测试向量、OpenSSL 4.1.0 `pkeyutl -verify -rawin` 交叉验签、Zip-Slip/symlink/权限拒绝、10 模块×3 平台共 30 个归档全流程签名验签、`Cargo.toml` 成员一致性校验）；
+  - 3 份 YAML 流水线均经 `YAML.load_file` 校验通过，并用本机真实 Release 编译产物实测跑通 `pack-host` + 10 个 Sidecar `pack` -> `build-registry` -> `verify` 100% 通过。
 
 ---
 
-### Track F：全局收口联调、零警告 Clippy 与 Release 构建验收
-- **依赖**：Track A–E 全部合入 `main`
+### Track F：全局收口联调、零警告 Clippy 与 Release 构建验收 — ✅ 已完成（2026-12-07）
+- **依赖**：Track A–E 全部完成并集成
 - **核心任务清单**：
-  - [ ] 全工作区 `cargo test --workspace` 100% 通过；
-  - [ ] 全工作区 `cargo clippy --workspace --all-targets` 0 警告；
-  - [ ] 全工作区 `cargo build --release --workspace` 成功并记录主壳与全部 10+ Sidecar 二进制体积；
-  - [ ] 验证跨模块端到端闭环（知识库 Runbook -> SSH Compose Bar；SSH 隧道 -> DB/RDP；Vault Scope 隔离；`ai_exclude` 隔离）；
-  - [ ] 更新 `README.md` 与 `PLAN.md` 最终状态。
+  - [x] 全工作区 `cargo test --workspace --locked` **100% 通过**：**440 passed / 0 failed / 10 ignored**（10 个 ignored 为需真实远端数据库的 live 测试）；
+  - [x] 全工作区 `cargo clippy --workspace --all-targets --locked -- -D warnings` **0 警告**（已彻底清理 `mod-rdp`、`atelier-ipc`、`poc-gpui` 全部 9 处 `chunks_exact` 历史警告并升级为兼容 MSRV 1.89 的 `as_chunks` / `as_chunks_mut`）；
+  - [x] 全工作区 `cargo build --release --workspace --locked` 成功并实测记录主壳与全部 Sidecar 二进制体积（实测环境：macOS `x86_64-apple-darwin` + `rustc 1.99.1`，默认 release 未开 strip/LTO）：
+    | 二进制 | 原始 Release 体积 | `.tar.zst` 压缩体积 | 说明 |
+    | :--- | ---: | ---: | :--- |
+    | `atelier-desktop` | 50.09 MiB | **12.69 MiB** | GPUI 主壳（集成 4 大业务视图） |
+    | `mod-knowledge` | 7.69 MiB | **2.13 MiB** | 知识聚合 Sidecar |
+    | `mod-ssh` | 2.40 MiB | **0.67 MiB** | SSH & 4A 终端 Sidecar |
+    | `mod-db` | 7.11 MiB | **1.54 MiB** | 数据库主控 Sidecar（零重驱动） |
+    | `mod-rdp` | 4.53 MiB | **1.10 MiB** | RDP 远程桌面 Sidecar |
+    | `mod-demo` | 1.92 MiB | — | Phase 0 压测参考 Sidecar |
+    | `drv-sqlite` | 5.15 MiB | **1.69 MiB** | SQLite 动态驱动 |
+    | `drv-postgres` | 4.43 MiB | **1.16 MiB** | PostgreSQL 动态驱动 |
+    | `drv-mysql` | 8.62 MiB | **2.05 MiB** | MySQL / MariaDB 动态驱动 |
+    | `drv-redis` | 4.14 MiB | **1.07 MiB** | Redis 动态驱动 |
+    | `drv-clickhouse` | 9.46 MiB | **2.38 MiB** | ClickHouse 动态驱动 |
+    | `drv-mongodb` | 16.31 MiB | **3.78 MiB** | MongoDB 动态驱动 |
+  - [x] 验证跨模块端到端闭环：知识库 Runbook (`atelier:ssh` / `atelier:db`) -> SSH Compose Bar / DB SQL 铅笔稿草稿（绝不自动执行）；SSH 隧道桥接 (`mod-ssh::TunnelBroker`) -> DB (`TunnelProvider`) & RDP；Vault 最小权限 Scope 隔离（`VaultSsh` / `VaultDb` / `VaultRdp` / `RemoteAi` / `Sync`）；`ai_exclude` 硬隔离；真实 `drv-sqlite` 子进程从 `atelier-desktop` 端到端跑通；
+  - [x] 对齐 `atelier-modman` 默认 `registry_url` 至 `https://github.com/zhuhedong/atelier/releases/latest/download/registry.json` 并更新 `README.md` 与 `PLAN.md` 最终状态。
+
+---
+
+### Phase 2：生产可用闭环、主力体验深化与分发强化 — ✅ 已完成（2026-12-07）
+- **Phase 2.1（生产闭环 & 前后端接实）**：
+  - [x] **数据库纯 Rust TLS（零 `openssl-sys` / 零 `aws-lc-rs`）**：`drv-postgres` 实现 5 档 `sslmode`（`disable`/`prefer`/`require`/`verify-ca`/`verify-full`）+ `sslrootcert` 自定义 CA；`drv-redis` 实现 `rediss://` / `tls=true` / `tls_insecure` / `tls_ca_file` 且严守无 userinfo 红线；`mod-db` 连接校验放行对应参数。
+  - [x] **AI 服务可视化管理与角色路由（`views/settings_ai.rs`）**：Provider 完整增删改、DeepSeek/Claude/Gemini/Ollama 模板填充、按场景（RAG / Embedding / SQL / SSH 诊断）路由模型、异步连通性测试。
+  - [x] **本地 MCP 控制面板（`views/settings_mcp.rs` + `mod-knowledge::mcp::KnowledgeMcpServer` + `mod-db::devkit::mcp`）**：一键启停 `127.0.0.1` 知识库与数据库只读 MCP 服务、常量时间 Bearer Token 校验与轮换（Vault 存储）、逐数据库连接 `mcp_enabled` 开关、一键复制 Claude Code / Cursor / Codex 配置。
+  - [x] **模块市场真实热下载、回滚、卸载与主程序自更新检查（`atelier-modman` + `views/store.rs`）**：接入流式下载、`TaskCenter` 进度条、SHA-256 + Ed25519 验签、原子安装/升级/回滚/卸载，以及数据库视图缺驱动一键热装。
+  - [x] **数据对比（DataDiff）与跨库迁移（DataTransfer）入 UI（`views/database.rs`）**：完整接入主键差异对比（生成铅笔稿同步 DML）与跨引擎无损流式迁移。
+- **Phase 2.2（主力工具级体验）**：
+  - [x] **数据库工作室增强**：连接编辑与一键测试连接、PG/Redis/MySQL TLS 配置、多查询 Tab、SQL 格式化、基于内省 Schema 的表名/列名自动补全、SQL 语法预览条与只读 `EXPLAIN` 执行计划。
+  - [x] **SSH 终端增强（`mod-ssh` + `views/ssh.rs`）**：字号调节持久化、历史滚屏回溯（scrollback + 滚轮）、终端内关键字搜索高亮、一键复制输出、双终端并排对比、SFTP 上传/新建目录/删除与进度队列、Zmodem 完整协议帧编解码与 `ZmodemSession` 交互横幅、AI 终端报错脱敏诊断抽屉（建议命令仅填草稿，支持一键存为知识库 Runbook）。
+  - [x] **知识库增强（`mod-knowledge` + `views/knowledge.rs`）**：实时双栏编辑预览、H1–H4 TOC 大纲、本地图片安全内联渲染（严禁越界与外链）、`notify` 外部修改监听与一键磁盘热同步、增量分块语义向量表（`chunk_embeddings`）+ RRF 混合检索、双链关系图谱抽屉、RSS 未读/已读管理与全部刷新。
+  - [x] **通用分屏、真实场景持久化、Stage-2 搜索与 9 合 1 微工具（`atelier-host-core` + `views/split.rs` / `launcher.rs` / `devtools.rs` / `app.rs`）**：左右任意模块分屏与比例调节、窗口尺寸/标签/场景预设持久化、首启引导提示条、命令面板 Stage-2 全文 FTS5 与库表列命中、新增 Cron 表达式预览 / URL 编解码 / 正则测试 / 复用代理分流的 HTTP API 调试器（支持脱敏 curl 导出）。
+- **Phase 2.3（微内核监控、同步扩展与双端分发强化）**：
+  - [x] **Sidecar 进程状态诊断与休眠（`atelier-host-core::engine` + `views/settings.rs`）**：跨平台进程 RSS 监控、诊断页展示各托管模块 PID/内存/空闲时长与休眠控制。
+  - [x] **同步引擎扩展（`atelier-sync` + `views/settings_sync.rs`）**：新增私有 Git 仓库目录加密同步、定时自动同步间隔与快照摘要。
+  - [x] **Release 瘦身与 macOS `.dmg` 分发**：根 `Cargo.toml` 配置 `[profile.release]`（`lto = "thin"`, `strip = "symbols"`, `codegen-units = 1`），`.github/workflows/release-host.yml` 增加 macOS `.app` Bundle + `.dmg` 镜像打包与签名钩子。
+  - [x] **应用图标与单色字形（`docs/design/src/brand.mjs` + `crates/atelier-desktop/{examples/gen_app_icon.rs, src/brand.rs, build.rs, assets/brand/}`）**：定稿为「两脚规」方案（字母 A、黄铜铰链与手柄、虚线弧横梁、石墨底），按完整 / 简化 / 微型三档细节为 macOS 与 Windows 各出一组 SVG 源（`docs/design/brand/`）；`gen_app_icon` 用 gpui 已锁定的 `resvg` 光栅化出 `Atelier.icns`、`atelier.ico`、`app-icon-512.png`（未新增任何包）；`release-host.yml` 的 `.app` 带上 `Atelier.icns` 与 `CFBundleIconFile`，Windows 由 `build.rs` 嵌入图标资源，macOS 未打包直接运行时由 `brand::apply_dock_icon` 设置 Dock 图标；单色字形 `Icon::Atelier` 用在设置页状态栏，设计规范与 `system.html` 已补「应用图标」。验证（macOS x86_64，2026-12-07）：`cargo test --workspace --locked` **494 passed / 0 failed / 10 ignored**（+4 图标资源测试）、`cargo clippy --workspace --all-targets --locked -- -D warnings` **0 警告**、本地 `.app` 经 `NSWorkspace` 确认能取到图标、隔离数据目录启动主壳 7 秒无崩溃；**Windows 图标资源尚未在真机或 CI 上验证**。
+- **Phase 2 全量验收结果（2026-12-07）**：
+  - `cargo test --workspace --locked`：**490 passed / 0 failed / 10 ignored**（+50 新测试，涵盖 TLS、Cron/URL/Regex/HTTP、配置兼容、ModMan 卸载/更新、Sync Git/自动同步、向量/RRF/磁盘同步/TOC/图谱/MCP HTTP、Zmodem 帧/AI 诊断、数据库/知识库/SSH 桌面单测）；
+  - `cargo clippy --workspace --all-targets --locked -- -D warnings`：**0 警告**；
+  - 架构红线（`mod-db`/`atelier-desktop` 零重驱动、全工作区零 `openssl-sys`、非 RDP 全 Crate 零 `aws-lc-rs`）全部通过；
+  - `python3 -m unittest discover -s scripts -p "test_*.py" -v`：**10/10 通过**，3 份 CI/Release YAML 语法校验通过。
+
+---
+
+### Phase 3：多人零知识服务端数据保留、增量同步与安全分享链接（Tracks G–J） — 📋 规划中（依据 [`docs/architecture/rfc_07_sync_service.md`](docs/architecture/rfc_07_sync_service.md)）
+
+> **并行原则**：Track G 冻结协议与密码学原语后，**Track H（服务端）** 与 **Track I（客户端同步引擎前置改造）** 可完全并行开发；Track J 在 Track I 稳定后收口桌面端 UI。全程严守仓库红线：`atelier-desktop` 与 `mod-db` 绝不依赖 `atelier-sync-server` 或重型 DB 驱动，全工作区保持 0 `openssl-sys`、非 RDP 0 `aws-lc-rs`。
+
+#### Track G：共享协议与零知识密码学底座 (`atelier-sync-proto`)
+- **独占目录**：`crates/atelier-sync-proto/**`
+- **共享文件改动**：根 `Cargo.toml` 追加成员与 `x25519-dalek`、`hkdf`、`blake3` 纯 Rust 依赖。
+- **核心任务清单**：
+  - [ ] 密钥派生链：`Argon2id` + `HKDF-SHA256` 域分离派生 `AuthKey` / `KEK` / `ItemKey` / `ScopeDedupKey`，`UserRootKey` + `Ed25519`/`X25519` 密钥包与 `RecoveryKey` 容灾包装；
+  - [ ] 团队密钥分发与轮换：`ScopeKey[epoch]` X25519 非对称包装与 Admin Ed25519 签名验证；
+  - [ ] 统一密文信封 `EncryptedEnvelopeV2`（zstd + ChaCha20-Poly1305 + 强制结构化 AAD 绑定）与域内 4 MiB CAS `chunk_id` 计算；
+  - [ ] `ShareBundle` 编解码、Fragment `#k=...` 密钥解析、提取码 `ContentKey` 联合派生与 `access_code_proof`、全部 REST/WS DTO 类型；
+  - [ ] 密码学测试向量与负向测试（篡改 AAD / 错口令 / 错 `key_epoch` / 伪造 `grant_sig` 必须拒绝）。
+
+#### Track H：多人服务端与零知识 Web Viewer (`atelier-sync-server`)
+- **依赖**：Track G (`atelier-sync-proto`)
+- **独占目录**：`crates/atelier-sync-server/**`（含 `migrations/`、`viewer/`、`Dockerfile`）
+- **核心任务清单**：
+  - [ ] PostgreSQL 16 迁移脚本（RFC-07 §7 全部表结构、索引与 RLS 隔离策略）与纯 Rust `sqlx`（`tls-rustls-ring`）仓储层；
+  - [ ] 认证与多租户接口：登录防枚举 `kdf-params`、注册/登录/Refresh、设备列表与一键远程吊销、Org 与 Scope RBAC 鉴权、成员管理与 `rotate-key`；
+  - [ ] 增量同步账本与实时推送：`GET /v1/scopes/{id}/changes`、`POST /v1/scopes/{id}/push`（乐观锁 `409`、旧世代拒写、批量误删 `428` 熔断、幂等键）、`GET /v1/ws`（支持 Redis Pub/Sub 与单机 PG `LISTEN/NOTIFY` 双模）；
+  - [ ] CAS 块存储与 L3 审计接口：`object_store` 统一适配 S3/R2/MinIO 与本地目录，Pre-signed URL 直传下载、配额校验、L3 `audit_segments` `prev_hash` 链校验与 S3 Object Lock 兼容；
+  - [ ] 后台 `RetentionWorker`（PG Advisory Lock）：软删除回收站过期清理、GFS 阶梯版本压缩（保留 `pinned`）、两阶段延迟物理 GC；
+  - [ ] 零知识安全分享接口与 `rust-embed` 内嵌静态只读 Web Viewer（`/s/{id}` 强 CSP / `no-referrer` / `noindex` / `no-store`、WASM/JS 浏览器本地解密渲染与 DOMPurify 净化、提取码 5 次错误锁定限流、`max_views` 原子自增与 `410 Gone` 吊销）；
+  - [ ] 端到端集成测试（零知识落库检查、多人密钥轮换前向隔离、冲突/熔断/回收站/回滚、并发阅后即焚与安全响应头校验）。
+
+#### Track I：客户端引擎与前置改造 (`atelier-vault` / `mod-knowledge` / `atelier-sync`)
+- **依赖**：Track G (`atelier-sync-proto`)
+- **主要改动目录**：`crates/atelier-vault/**`、`crates/mod-knowledge/**`、`crates/atelier-sync/**`、`crates/atelier-host-core/src/platform.rs`
+- **核心任务清单**：
+  - [ ] `atelier-vault` 升级：引入 `KEK/DEK` 两层密钥包装与 `RecoveryKey` 导出，保持本机 OS Keyring 免密体验，提供按 `vault_secret` 条目导出/合并接口；
+  - [ ] `mod-knowledge` 剥离非派生状态：`highlights` / `item_state` / `doc_read_state` / `feed_entries` 变更导出与合并接口，拆分逻辑 `kb_space` 与本机私有 `<data_dir>/knowledge/local_mounts.json`；
+  - [ ] `atelier-sync` 新增 `RemoteService` 后端：本地 SQLite Outbox 离线队列、L1 全对象同步、L2 4 MiB 分块 CAS 上传下载、409 冲突合并与 `.conflict-*.md` 保底副本、L3 SQL/SSH 审计分段加密上传、WS 断线重连；
+  - [ ] 分享打包器：安全预检（硬禁 Vault、拦截 `ai_exclude`、Runbook 内网脱敏预览）、生成 `public_snapshot` / `public_live` / `internal` 密文包与本地 `share_registry` 管理；
+  - [ ] `HostConfig::sync` 扩展服务端绑定配置（零明文凭据，Token 与 RootKey 仅入 Vault / OS Keyring）。
+
+#### Track J：桌面端 UI 闭环 (`atelier-desktop`)
+- **依赖**：Track I
+- **主要改动文件**：`crates/atelier-desktop/src/views/settings_sync.rs`、`crates/atelier-desktop/src/views/knowledge/{drawers.rs,tasks.rs,mod.rs}`、`crates/atelier-desktop/src/app.rs`
+- **核心任务清单**：
+  - [ ] 「设置 → 同步」新增「Atelier 服务端」面板：账号登录/注册、Recovery Key 导出提示、个人/团队 Scope 列表与成员密钥分发、设备列表与远程吊销、保留策略配置、回收站一键恢复、对象历史版本对比回滚与 `428` 误删熔断红色确认弹窗；
+  - [ ] 「知识聚合」在绑定服务端后解锁「安全分享」抽屉：支持选择静态快照 / 跟随更新 / 组织定向分享、提取码、有效期、阅后即焚、Runbook 脱敏预览、一键复制含 `#k=...` 链接，以及外链统一管理与一键吊销；
+  - [ ] 全量回归验收：`cargo test --workspace --locked` 全绿、`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告、CI 依赖树红线 100% CLEAN。
 
 ---
 
@@ -253,7 +345,7 @@
    - **字面量含义依赖会话设置**：MySQL `NO_BACKSLASH_ESCAPES`、PG `standard_conforming_strings` 都会改变 `'…\…'` 的值；`Dialect::string_literal` 对含反斜杠 / 控制字符的文本改用 `_utf8mb4 X'…'`（MySQL）和 `E'…'`（PG）。MySQL `information_schema.COLUMNS.COLUMN_DEFAULT` 对普通文本默认值不加引号（易与 SQL `NULL` 混淆），且 MySQL 5.7 禁止对 `TEXT`/`BLOB`/`JSON`/`GEOMETRY` 生成 `DEFAULT NULL`；`drv-mysql` 现按源方言合法 SQL 表达式输出 `ColumnDef.default_expr`，与 PG / SQLite / ClickHouse 对齐。
    - **SQLite 整数除法 `1/2=0` 为真、PG 允许在 `FROM` 子句给表列改名（`FROM t AS u(a, b)`）**：静态护栏不能按浮点算术证明常量条件为假，无列引用或涉及方言/类型转换/运算的 `WHERE` 条件默认按无限定拦截（仅对可证明为假的字面量白名单如 `1=0`、`NULL` 及非 SQLite 的 `FALSE` 例外）；MCP 投影分析只对能证明未改名的单一基础关系放行按列名掩码，其余来源默认整列遮蔽。
    - **v1 已知限制**：
-     - PG 只支持 `sslmode=disable`；Redis 不支持 TLS；MongoDB 不支持 Staged Edit；ClickHouse Staged 是非原子 mutation（`mutations_sync=2`），Prod 写入需确认；Sidecar 模式没有取密通道（`NoSecrets`，需要凭据的连接返回 `HubError::Secret`），凭据连接只能在库模式下用。
+     - MongoDB 不支持 Staged Edit；ClickHouse Staged 是非原子 mutation（`mutations_sync=2`），Prod 写入需确认；Sidecar 模式没有取密通道（`NoSecrets`，需要凭据的连接返回 `HubError::Secret`），凭据连接只能在库模式下用。（注：PG 5 档 `sslmode` + `sslrootcert` 与 Redis `rediss://` TLS 已在 Phase 2 补齐。）
      - SQLite 结构同步重建按独占驱动租约执行（开始前确认无活跃事务、绝不回滚他人事务、取消或清理失败时销毁子进程），保留 `sqlite_autoindex_*` 对应的表级 `UNIQUE` 约束；对含触发器、临时同名对象、`CHECK`、带 `ON DELETE/UPDATE` 等动作的 FK、生成列、`COLLATE`、`WITHOUT ROWID`/`STRICT`/`AUTOINCREMENT`、部分/表达式/排序索引或非声明序复合主键的表在删表前拒绝重建；引用被重建表的视图不做检查。
      - `TruncateFirst` 仅在可证明源/目标不重叠时放行；当连接物理身份无法确定（含不同主机名/端口/隧道别名可能指向同一实例）时一律拒绝，提示改用 `Append` 或指向明确不同的库。
      - 跨引擎建表遇到未知类型（enum、tsvector、SQLite 无声明类型列等）或无法转换的默认值直接报错；PG `nextval()` 默认值被丢弃；ClickHouse `ALIAS`/`MATERIALIZED` 列因 `TableSchema` 无法表达生成列语义，在 `DescribeTable` 返回 `unsupported`（`ListSchemas` 降级为仅表名）。
@@ -270,8 +362,17 @@
 7. **IronRDP 与 `russh 0.66` 共存版本锁定 (`mod-rdp`)**：
    - `ironrdp 0.14–0.17` 依赖 `picky 7.0.0-rc.20..26`，后者锁死 `ecdsa@=0.17.0-rc.*` / `rsa@=0.10.0-rc.*`，与 `russh 0.66` 的正式版 `ecdsa 0.17.0` / `rsa 0.10.0` 在同一 workspace 内不可共存；而 `picky 7.0.0-rc.18` 会因 `picky-asn1-x509 0.15.6` 新增 `Mldsa` 变体而编译失败。
    - 已验证无冲突黄金组合：**`ironrdp = "0.13"` + `ironrdp-tokio = "0.7"` + `ironrdp-tls = { version = "0.3", features = ["rustls-ring"] }` + `picky = "=7.0.0-rc.17"`**，全工作区零冲突、零警告编译通过！
-8. **`rustls 0.23` 进程级 `CryptoProvider` 显式安装**：
-   - 当 workspace 同时统一了 `ring` 与 `aws-lc-rs` 特性时，`rustls 0.23` 不会自动猜测加密后端，必须在进程启动或 TLS 握手前调用 `mod_rdp::ensure_rustls_crypto_provider()`（内部调用 `rustls::crypto::ring::default_provider().install_default()` 并加 `#[allow(deprecated)]`），已在 `atelier-desktop` 与 `mod-rdp` 入口统一处理。
+8. **`rustls 0.23` 进程级 `CryptoProvider` 与 `sspi` 上游 `aws-lc-rs` 说明**：
+   - 上游 `ironrdp-connector 0.7.1` 无条件依赖 `sspi 0.16` 的默认 feature（携带 `aws-lc-rs`），因此在含 `mod-rdp` 的 workspace 中 `rustls 0.23` 同时统一了 `ring` 与 `aws-lc-rs` 特性；进程启动或 TLS 握手前必须调用 `mod_rdp::ensure_rustls_crypto_provider()` 显式锁定 `ring` 后端。除 `mod-rdp` 外，全部 12 个核心与数据库驱动 Crate 均严格保持 0 `aws-lc-rs`，全工作区严格保持 0 `openssl-sys`（已纳入 `.github/workflows/ci.yml` 强制门禁）。
+9. **桌面端驱动 `mod-db::DriverHub` 必须使用持久 Tokio Runtime**：
+   - `DriverHub` 在内存中缓存已拉起的 `drv-*` 子进程及其 `tokio::process::ChildStdin/ChildStdout` 句柄；桌面 UI（`views/database.rs`）必须持有持久化的 `Arc<tokio::runtime::Runtime>` 派发数据库异步任务，绝不能为每次查询创建短命 Runtime 后丢弃，否则缓存的驱动管道会在下一次查询时失效。
+10. **GPUI 视图文件内的单元测试宏**：
+   - `use gpui::*;` 会将 `gpui::test` 宏引入作用域，与 Rust 内置 `#[test]` 冲突并触发宏递归上限错误；在 `atelier-desktop` 视图模块的 `mod tests` 中统一使用 `#[::core::prelude::v1::test]`。
+11. **应用图标的生成与接线（macOS 14.8 实测）**：
+   - `.icns` 的 16px / 32px 槽位必须用 `ic04` / `ic05`（`ARGB` 头 + A、R、G、B 四个通道各自游程编码，非预乘 alpha）；把 PNG 放进旧的 `icp4` / `icp5` 槽位会被 macOS 当成游程数据解出花屏。其余槽位（`ic07`–`ic14`）直接放 PNG。
+   - GPUI `0.2.2` 在 Windows 上用可执行文件里编号为 `1` 的图标资源注册窗口类，所以 `crates/atelier-desktop/build.rs` 写的是 `1 ICON "…"`；`embed-resource` 本来就是 gpui 的构建依赖。
+   - macOS 上没打包直接运行的二进制没有 `Info.plist`，Dock 图标要在运行时用 `NSApplication.setApplicationIconImage` 设置（`brand::apply_dock_icon`，在 `.app` 包内运行时跳过）。
+   - 改图标后依次运行 `node docs/design/src/brand.mjs` 和 `cargo run -p atelier-desktop --example gen_app_icon`，两步的产物都要提交。
 
 ---
 
