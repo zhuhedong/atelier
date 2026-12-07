@@ -1,7 +1,9 @@
-//! Redis driver Sidecar (redis-rs, tokio-comp). Plan §3.9.
+//! Redis driver Sidecar (redis-rs, tokio-comp + pure-Rust rustls/ring TLS). Plan §3.9.
 //!
-//! - **No TLS in v1** (plan D6): only plain TCP; `tls`/`ssl` params or `rediss://` hosts are
-//!   rejected with `unsupported`.
+//! - **Pure-Rust TLS** (`rustls` + `ring`): supports plain TCP and TLS via `rediss://host[:port]`,
+//!   `tls=true` / `ssl=true`, or `sslmode=require|verify-ca|verify-full`, plus optional
+//!   `tls_insecure=true` and custom `tls_ca_file` / `sslrootcert` PEM CA files. URLs carrying
+//!   `@` userinfo or embedded credentials are always rejected.
 //! - Keys are enumerated with SCAN only; the KEYS command is never issued and is hard-blocked
 //!   (together with FLUSHALL/FLUSHDB and the other commands in [`command`]) for `ExecuteQuery`.
 //! - Ops: `TestConnection`, `ListSchemas`, `ExecuteQuery` (one redis-cli style command line,
@@ -67,6 +69,30 @@ pub fn capabilities() -> DriverCapabilities {
             ),
             field("password", "密码 (Password)", false, true, None, ""),
             field("db", "数据库编号 (DB index)", false, false, Some("0"), "0"),
+            field(
+                "tls",
+                "启用 TLS (true/false)",
+                false,
+                false,
+                Some("false"),
+                "false",
+            ),
+            field(
+                "tls_insecure",
+                "跳过证书校验 (tls_insecure)",
+                false,
+                false,
+                Some("false"),
+                "false",
+            ),
+            field(
+                "tls_ca_file",
+                "CA 根证书路径 (PEM, 可选)",
+                false,
+                false,
+                None,
+                "/path/to/ca.pem",
+            ),
         ],
     }
 }
@@ -319,7 +345,24 @@ mod tests {
             let tls = DbDriverRequest::TestConnection {
                 config: cfg(&[("tls", "true")]),
             };
-            assert_eq!(error_code(c.call(&tls).await.unwrap()), codes::UNSUPPORTED);
+            assert_eq!(
+                error_code(c.call(&tls).await.unwrap()),
+                codes::CONNECTION_FAILED
+            );
+            let bad_scheme = DbDriverRequest::TestConnection {
+                config: cfg(&[("host", "http://127.0.0.1:1")]),
+            };
+            assert_eq!(
+                error_code(c.call(&bad_scheme).await.unwrap()),
+                codes::INVALID_REQUEST
+            );
+            let embedded_creds = DbDriverRequest::TestConnection {
+                config: cfg(&[("host", "rediss://user:hunter2@127.0.0.1:6380")]),
+            };
+            assert_eq!(
+                error_code(c.call(&embedded_creds).await.unwrap()),
+                codes::INVALID_REQUEST
+            );
             let no_host = DbDriverRequest::TestConnection {
                 config: testkit::config(DRIVER_ID, &[]),
             };
@@ -397,7 +440,19 @@ mod tests {
             .iter()
             .map(|f| f.key.as_str())
             .collect();
-        assert_eq!(keys, ["host", "port", "username", "password", "db"]);
+        assert_eq!(
+            keys,
+            [
+                "host",
+                "port",
+                "username",
+                "password",
+                "db",
+                "tls",
+                "tls_insecure",
+                "tls_ca_file",
+            ]
+        );
         let secrets: Vec<&str> = caps
             .connection_fields
             .iter()

@@ -106,14 +106,25 @@ pub fn url_has_userinfo(value: &str) -> bool {
 }
 
 /// Recognise the driver-supported subset before the untrusted string can enter the catalogue.
-/// The SQL and Redis drivers take separate host/port fields. Only ClickHouse and MongoDB take URLs.
+/// SQL drivers take separate host/port fields; ClickHouse and MongoDB take URLs, and Redis also
+/// accepts scheme-prefixed `redis://` / `rediss://` hosts (single `host[:port]`, no userinfo,
+/// path, query, or fragment).
 fn valid_connection_url(driver: &str, key: &str, value: &str) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum UrlKind {
+        Mongo,
+        ClickHouse,
+        RedisHost,
+    }
+
     let Some((scheme, rest)) = value.split_once("://") else {
         return false;
     };
-    let mongo = match (driver, key, scheme) {
-        ("drv-mongodb", "uri", "mongodb" | "mongodb+srv") => true,
-        ("drv-clickhouse", "url", "http" | "https") => false,
+    let scheme_lower = scheme.to_ascii_lowercase();
+    let kind = match (driver, key, scheme_lower.as_str()) {
+        ("drv-mongodb", "uri", "mongodb" | "mongodb+srv") => UrlKind::Mongo,
+        ("drv-clickhouse", "url", "http" | "https") => UrlKind::ClickHouse,
+        ("drv-redis", "host", "redis" | "rediss") => UrlKind::RedisHost,
         _ => return false,
     };
     if value.bytes().any(|b| {
@@ -134,8 +145,12 @@ fn valid_connection_url(driver: &str, key: &str, value: &str) -> bool {
         .split_once('?')
         .map_or((rest, None), |(l, q)| (l, Some(q)));
     let (authority, path) = location.split_once('/').unwrap_or((location, ""));
-    let srv = scheme == "mongodb+srv";
+    let srv = scheme_lower == "mongodb+srv";
+    let mongo = kind == UrlKind::Mongo;
     if (!mongo || srv) && authority.contains(',') || mongo && path.contains('/') {
+        return false;
+    }
+    if kind == UrlKind::RedisHost && !path.is_empty() {
         return false;
     }
     if !authority.split(',').all(|host| valid_host_port(host, srv)) {
@@ -740,5 +755,73 @@ pub(crate) mod tests {
             .collect();
         assert!(leftovers.is_empty());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn postgres_and_redis_tls_params_and_rediss_hosts_are_validated() {
+        // PostgreSQL TLS params: all sslmodes + sslrootcert are allowed.
+        for mode in ["disable", "prefer", "require", "verify-ca", "verify-full"] {
+            let mut pg = config("pg", "drv-postgres", "prod");
+            pg.params.insert("host".into(), "db.internal".into());
+            pg.params.insert("port".into(), "5432".into());
+            pg.params.insert("user".into(), "app".into());
+            pg.params.insert("sslmode".into(), mode.into());
+            pg.params
+                .insert("sslrootcert".into(), "/etc/ssl/pg-ca.pem".into());
+            pg.params
+                .insert("password_secret_id".into(), "sec_pg".into());
+            assert!(validate_entry(&pg, &["password".into()]).is_ok(), "{mode}");
+        }
+
+        // PostgreSQL must still reject URLs and embedded sslpassword.
+        for (k, v) in [
+            ("host", "postgres://db.internal:5432/app"),
+            ("sslrootcert", "sslpassword=s3cret"),
+        ] {
+            let mut pg = config("pg", "drv-postgres", "dev");
+            pg.params.insert(k.into(), v.into());
+            let err = validate_entry(&pg, &[]).unwrap_err();
+            assert!(!err.to_string().contains("s3cret"), "{err}");
+        }
+
+        // Redis TLS params and scheme-prefixed hosts without credentials/query/path are allowed.
+        for host in [
+            "cache.internal",
+            "rediss://cache.internal:6380",
+            "rediss://cache.internal",
+            "rediss://cache.internal:6380/",
+            "redis://127.0.0.1:6379",
+            "rediss://[::1]:6380",
+        ] {
+            let mut rd = config("rd", "drv-redis", "prod");
+            rd.params.insert("host".into(), host.into());
+            rd.params.insert("tls".into(), "true".into());
+            rd.params.insert("tls_insecure".into(), "false".into());
+            rd.params
+                .insert("tls_ca_file".into(), "/etc/ssl/redis-ca.pem".into());
+            rd.params
+                .insert("sslrootcert".into(), "/etc/ssl/root.pem".into());
+            rd.params
+                .insert("password_secret_id".into(), "sec_rd".into());
+            assert!(validate_entry(&rd, &["password".into()]).is_ok(), "{host}");
+        }
+
+        // Redis URLs with userinfo, query options, fragments, paths, or wrong schemes stay blocked.
+        for bad_host in [
+            "rediss://user:s3cret@cache.internal:6380",
+            "rediss://:s3cret@cache.internal:6380",
+            "redis://user:s3cret@cache.internal:6379",
+            "rediss://cache.internal:6380/?password=s3cret",
+            "rediss://cache.internal:6380/?token=s3cret",
+            "rediss://cache.internal:6380/#insecure",
+            "rediss://cache.internal:6380/0",
+            "rediss://h1:6380,h2:6380",
+            "http://cache.internal:6380",
+        ] {
+            let mut rd = config("rd", "drv-redis", "dev");
+            rd.params.insert("host".into(), bad_host.into());
+            let err = validate_entry(&rd, &[]).unwrap_err();
+            assert!(!err.to_string().contains("s3cret"), "{bad_host}: {err}");
+        }
     }
 }

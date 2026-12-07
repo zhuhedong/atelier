@@ -1,16 +1,17 @@
-//! PostgreSQL driver Sidecar (tokio-postgres). Plan §3.6.
+//! PostgreSQL driver Sidecar (tokio-postgres + pure-Rust rustls/ring TLS). Plan §3.6.
 //!
 //! Supported ops: `TestConnection`, `ListSchemas`, `DescribeTable`, `ExecuteQuery` (EXPLAIN is a
 //! plain query), `ApplyStagedEdits`, `InspectSessions`, `KillSession`.
 //!
-//! Limitation (plan D6): TLS is not supported in v1 — only `sslmode=disable` is accepted; any
-//! other value fails with `connection_failed`.
+//! TLS supports all five libpq `sslmode` values (`disable`, `prefer`, `require`, `verify-ca`,
+//! `verify-full`) and optional `sslrootcert` PEM CA files via `rustls` + `ring`.
 
 pub mod connect;
 pub mod introspect;
 pub mod query;
 pub mod sessions;
 pub mod staged;
+pub mod tls;
 pub mod value;
 
 use atelier_db_proto::{
@@ -60,11 +61,19 @@ pub fn capabilities() -> DriverCapabilities {
             ),
             field(
                 "sslmode",
-                "SSL 模式 (sslmode, v1 仅 disable)",
+                "SSL 模式 (disable|prefer|require|verify-ca|verify-full)",
                 false,
                 false,
                 Some("disable"),
                 "disable",
+            ),
+            field(
+                "sslrootcert",
+                "CA 根证书路径 (PEM, 可选)",
+                false,
+                false,
+                None,
+                "/path/to/ca.pem",
             ),
             field(
                 "statement_timeout_ms",
@@ -228,12 +237,19 @@ mod tests {
                 codes::INVALID_REQUEST
             );
 
+            let bad_ssl = DbDriverRequest::TestConnection {
+                config: cfg(&[("sslmode", "bogus-secret-mode")]),
+            };
+            let (code, msg) = error_code(c.call(&bad_ssl).await.unwrap());
+            assert_eq!(code, codes::INVALID_REQUEST);
+            assert!(!msg.contains("bogus-secret-mode"), "{msg}");
+
             let tls = DbDriverRequest::TestConnection {
                 config: cfg(&[("sslmode", "require")]),
             };
             let (code, msg) = error_code(c.call(&tls).await.unwrap());
             assert_eq!(code, codes::CONNECTION_FAILED);
-            assert!(msg.contains("TLS not supported in v1"));
+            assert!(!msg.contains("hunter2"), "{msg}");
 
             let refused = DbDriverRequest::TestConnection { config: cfg(&[]) };
             let (code, msg) = error_code(c.call(&refused).await.unwrap());
@@ -347,6 +363,7 @@ mod tests {
                 "password",
                 "dbname",
                 "sslmode",
+                "sslrootcert",
                 "statement_timeout_ms",
                 "connect_timeout_s"
             ]

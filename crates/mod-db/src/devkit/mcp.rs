@@ -15,7 +15,7 @@ use crate::safety::splitter::{StatementKind, Tok, classify, split_sql, tokens};
 use crate::workbench::{DbWorkbench, Engine, engine_of, single_read_statement};
 use serde_json::{Value, json};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -67,6 +67,7 @@ impl std::fmt::Debug for McpConfig {
 pub struct DbMcpHandler {
     wb: Arc<DbWorkbench>,
     cfg: McpConfig,
+    live_token: RwLock<String>,
 }
 
 type ToolResult = Result<Value, (i64, String)>;
@@ -126,11 +127,30 @@ impl DbMcpHandler {
                 "MCP token must be 16 to {MAX_TOKEN_BYTES} bytes"
             )));
         }
-        Ok(Self { wb, cfg })
+        let live_token = RwLock::new(cfg.token.clone());
+        Ok(Self {
+            wb,
+            cfg,
+            live_token,
+        })
     }
 
     pub fn config(&self) -> &McpConfig {
         &self.cfg
+    }
+
+    /// Hot-reloads the Bearer token without restarting the running listener.
+    pub fn update_token(&self, new_token: impl Into<String>) -> Result<(), DbError> {
+        let token = new_token.into();
+        if !(16..=MAX_TOKEN_BYTES).contains(&token.len()) {
+            return Err(DbError::Invalid(format!(
+                "MCP token must be 16 to {MAX_TOKEN_BYTES} bytes"
+            )));
+        }
+        if let Ok(mut guard) = self.live_token.write() {
+            *guard = token;
+        }
+        Ok(())
     }
 
     /// `Authorization: Bearer <token>` with a constant-time comparison.
@@ -141,8 +161,13 @@ impl DbMcpHandler {
         let Some((scheme, token)) = h.split_once(' ') else {
             return false;
         };
+        let expected = self
+            .live_token
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.cfg.token.clone());
         scheme.eq_ignore_ascii_case("bearer")
-            && constant_time_eq(token.trim().as_bytes(), self.cfg.token.as_bytes())
+            && constant_time_eq(token.trim().as_bytes(), expected.as_bytes())
     }
 
     fn tools() -> Value {

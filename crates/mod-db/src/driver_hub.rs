@@ -6,7 +6,10 @@ use crate::connections::validate_entry;
 use crate::dialect::supports_staged_edits;
 use crate::error::DbError;
 use crate::safety::audit::redact_sql_secrets;
-use crate::secrets::{MaterializedConfig, SealedRequest, SecretSource, request_config};
+use crate::secrets::{
+    MaterializedConfig, SECRET_REF_SUFFIX, SealedRequest, SecretSource, request_config,
+};
+use atelier_vault::SecretValue;
 use atelier_db_proto::{
     ConnectionConfig, DbDriverRequest, DbDriverResponse, DriverCapabilities, KvEntryDetail,
     QueryResultPage, SessionProcessInfo, StagedRowEdit, TableSchema, read_driver_msg,
@@ -591,6 +594,27 @@ impl DriverHub {
         lock(&self.caps).get(driver_id).cloned()
     }
 
+    /// Drops cached executable paths and capabilities for `driver_id` so subsequent lookups
+    /// reflect installs, upgrades, rollbacks, or uninstalls immediately.
+    pub fn invalidate_driver_cache(&self, driver_id: &str) {
+        lock(&self.installed).remove(driver_id);
+        lock(&self.caps).remove(driver_id);
+    }
+
+    /// Gracefully stops any running sidecar for `driver_id` and invalidates its cached paths/caps.
+    pub async fn reload_driver(&self, driver_id: &str) {
+        self.invalidate_driver_cache(driver_id);
+        let slot = lock(&self.slots).get(driver_id).cloned();
+        if let Some(slot) = slot {
+            slot.cancel.send_modify(|v| *v = v.wrapping_add(1));
+            let mut g = slot.conn.lock().await;
+            if let Some(c) = g.as_mut() {
+                graceful_shutdown(c).await;
+            }
+            slot.clear(&mut g);
+        }
+    }
+
     /// Lookup order: overrides → `ATELIER_DRIVER_DIR` → `search_dirs` → exe dir (+ parent) →
     /// hot-installed paths / `DriverInstaller::installed_path`.
     pub fn locate(&self, driver_id: &str) -> Result<PathBuf, HubError> {
@@ -1006,6 +1030,15 @@ impl DriverHub {
         req: DbDriverRequest,
         opts: RequestOptions,
     ) -> Result<DbDriverResponse, HubError> {
+        self.request_with_ephemeral_secret(req, opts, None).await
+    }
+
+    async fn request_with_ephemeral_secret(
+        &self,
+        req: DbDriverRequest,
+        opts: RequestOptions,
+        ephemeral: Option<(&str, SecretValue)>,
+    ) -> Result<DbDriverResponse, HubError> {
         let Some(cfg) = request_config(&req) else {
             return Err(HubError::Protocol(
                 "request without connection config; use capabilities() / shutdown_all()".into(),
@@ -1022,11 +1055,24 @@ impl DriverHub {
             .collect();
         validate_entry(cfg, &secret_keys).map_err(|e| HubError::Secret(e.to_string()))?;
         Self::precheck(&caps, &req)?;
-        let mut mat =
-            MaterializedConfig::materialize(cfg, &*self.secrets).map_err(|e| match e {
+        let mut cfg_for_mat = cfg.clone();
+        if let Some((key, ref secret)) = ephemeral
+            && !key.trim().is_empty()
+            && !secret.expose().is_empty()
+        {
+            cfg_for_mat
+                .params
+                .remove(&format!("{key}{SECRET_REF_SUFFIX}"));
+        }
+        let mut mat = MaterializedConfig::materialize(&cfg_for_mat, &*self.secrets).map_err(
+            |e| match e {
                 DbError::Secret(m) => HubError::Secret(m),
                 other => HubError::Secret(other.to_string()),
-            })?;
+            },
+        )?;
+        if let Some((key, secret)) = ephemeral {
+            mat.inject_secret(key, &secret);
+        }
         self.apply_tunnel(&caps, &mut mat).await?;
         let init = demo_init_key(cfg, &req).map(|key| {
             let config = mat.config().clone();
@@ -1082,15 +1128,42 @@ impl DriverHub {
 
     /// `(message, latency_ms)`.
     pub async fn test_connection(&self, c: &ConnectionConfig) -> Result<(String, u64), HubError> {
+        self.test_connection_with_ephemeral_secret(c, "password", None)
+            .await
+    }
+
+    /// Tests a connection with an optional in-memory ephemeral secret (e.g. a newly typed
+    /// password in the connection drawer before saving to Vault). The secret is injected only
+    /// into the sealed request and zeroized on drop without touching disk or Vault.
+    pub async fn test_connection_with_ephemeral_secret(
+        &self,
+        c: &ConnectionConfig,
+        secret_key: &str,
+        secret: Option<SecretValue>,
+    ) -> Result<(String, u64), HubError> {
         let req = DbDriverRequest::TestConnection { config: c.clone() };
-        self.call(req, RequestOptions::default(), |r| match r {
+        let op = op_name(&req);
+        let driver_id = c.driver_id.clone();
+        let resp = self
+            .request_with_ephemeral_secret(
+                req,
+                RequestOptions::default(),
+                secret.map(|s| (secret_key, s)),
+            )
+            .await?;
+        if matches!(resp, DbDriverResponse::Error { .. }) {
+            return Err(Self::fail(&driver_id, op, resp));
+        }
+        match resp {
             DbDriverResponse::Ok {
                 message,
                 latency_ms,
-            } => Some((message, latency_ms)),
-            _ => None,
-        })
-        .await
+            } => Ok((message, latency_ms)),
+            other => Err(HubError::Protocol(format!(
+                "unexpected `{}` response to `{op}`",
+                response_kind(&other)
+            ))),
+        }
     }
 
     pub async fn list_schemas(&self, c: &ConnectionConfig) -> Result<SchemaSnapshot, HubError> {
@@ -1411,6 +1484,41 @@ pub(crate) mod tests {
                             })
                             .collect(),
                     },
+                    DbDriverRequest::KillSession { session_id, .. }
+                        if session_id.starts_with("ok_") =>
+                    {
+                        DbDriverResponse::Ok {
+                            message: format!("killed {session_id}"),
+                            latency_ms: 1,
+                        }
+                    }
+                    DbDriverRequest::GetKeyDetail { key, .. } => {
+                        DbDriverResponse::KeyDetail(KvEntryDetail {
+                            key: key.clone(),
+                            key_type: "string".into(),
+                            ttl_secs: 60,
+                            memory_bytes: Some(32),
+                            value_preview: r#"{"email":"alice@corp.io","name":"Alice"}"#.into(),
+                        })
+                    }
+                    DbDriverRequest::FindDocuments { collection, .. }
+                    | DbDriverRequest::AggregatePipeline { collection, .. } => {
+                        DbDriverResponse::QueryResult(QueryResultPage {
+                            columns: vec![QueryColumn {
+                                name: "document".into(),
+                                type_name: "JSON".into(),
+                                comment: None,
+                            }],
+                            rows: vec![vec![DbValue::Json(
+                                r#"{"_id":"1","email":"bob@corp.io","phone":"13812345678","name":"Bob"}"#
+                                    .into(),
+                            )]],
+                            affected_rows: 0,
+                            elapsed_ms: 2,
+                            has_more: false,
+                            executed_sql: collection.clone(),
+                        })
+                    }
                     DbDriverRequest::ExecuteQuery { sql, limit, .. }
                         if sql.starts_with("SELECT email") =>
                     {
@@ -2200,5 +2308,27 @@ pub(crate) mod tests {
         let err = hub.capabilities("drv-cat").await.unwrap_err();
         assert!(matches!(err, HubError::Handshake { .. }), "{err}");
         assert!(hub.running().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_connection_with_ephemeral_secret_injects_without_vault_lookup() {
+        let (hub, _, rec) = fake_hub_with(test_cfg(), Arc::new(NoSecrets));
+        let mut c = config("new-pg", "drv-postgres", "dev");
+        c.params
+            .insert("password_secret_id".into(), "unreachable_vault_id".into());
+        let (msg, _) = hub
+            .test_connection_with_ephemeral_secret(
+                &c,
+                "password",
+                Some(SecretValue::new("ephemeral_pw")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(msg, "ok");
+        let sent_pw = rec.lock().unwrap().iter().find_map(|r| match r {
+            DbDriverRequest::TestConnection { config } => config.params.get("password").cloned(),
+            _ => None,
+        });
+        assert_eq!(sent_pw.as_deref(), Some("ephemeral_pw"));
     }
 }

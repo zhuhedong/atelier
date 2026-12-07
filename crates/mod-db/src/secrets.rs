@@ -159,6 +159,21 @@ impl MaterializedConfig {
         &mut self.0
     }
 
+    /// Injects an ephemeral in-memory secret (e.g. unsaved Connection Drawer password test);
+    /// dropped and zeroized along with `MaterializedConfig` / `SealedRequest`.
+    pub(crate) fn inject_secret(&mut self, key: &str, secret: &SecretValue) {
+        if key.trim().is_empty() || secret.expose().is_empty() {
+            return;
+        }
+        if let Some(mut old) = self
+            .0
+            .params
+            .insert(key.to_string(), secret.expose().to_owned())
+        {
+            old.zeroize();
+        }
+    }
+
     /// Moves the materialized config into `req` (replacing its config) without copying secrets.
     pub(crate) fn seal(mut self, mut req: DbDriverRequest) -> SealedRequest {
         if let Some(slot) = request_config_mut(&mut req) {

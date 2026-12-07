@@ -1,7 +1,7 @@
 //! Sensitive-data masking: column-name detection, demo-mode partial masks and value-pattern
 //! fallback (emails, CN mobile numbers, CN id-card numbers, JWTs, long hex / base64 tokens).
 
-use atelier_db_proto::DbValue;
+use atelier_db_proto::{DbValue, KvEntryDetail, QueryResultPage};
 use std::sync::LazyLock;
 
 pub const MASK: &str = "***";
@@ -188,6 +188,28 @@ impl MaskingPolicy {
             });
         }
         mask_sensitive_values(v)
+    }
+
+    /// Masks every cell of a `QueryResultPage` in place when demo masking is enabled.
+    pub fn mask_page(&self, page: &mut QueryResultPage) {
+        if !self.enabled {
+            return;
+        }
+        for row in &mut page.rows {
+            for (v, c) in row.iter_mut().zip(&page.columns) {
+                *v = self.mask_for_display(&c.name, v);
+            }
+        }
+    }
+
+    /// Masks a Redis / KV entry preview in place when demo masking is enabled.
+    pub fn mask_kv_detail(&self, detail: &mut KvEntryDetail) {
+        if !self.enabled {
+            return;
+        }
+        let val = DbValue::Text(detail.value_preview.clone());
+        let masked = self.mask_for_display(&detail.key, &val);
+        detail.value_preview = masked.to_display_string();
     }
 }
 

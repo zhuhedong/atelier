@@ -23,7 +23,8 @@ use crate::schema_diff::transfer::{
     TransferJob, TransferMode, TransferProgress, TransferReport, run_transfer,
 };
 use atelier_db_proto::{
-    ConnectionConfig, DbValue, QueryColumn, QueryResultPage, StagedRowEdit, TableSchema,
+    ConnectionConfig, DbValue, KvEntryDetail, QueryColumn, QueryResultPage, StagedRowEdit,
+    TableSchema,
 };
 use atelier_protocol::CatalogSearchEntry;
 use serde::{Deserialize, Serialize};
@@ -143,14 +144,7 @@ fn wlock<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 }
 
 fn mask_page(page: &mut QueryResultPage, m: &MaskingPolicy) {
-    if !m.enabled {
-        return;
-    }
-    for row in &mut page.rows {
-        for (v, c) in row.iter_mut().zip(&page.columns) {
-            *v = m.mask_for_display(&c.name, v);
-        }
-    }
+    m.mask_page(page);
 }
 
 pub struct DbWorkbench {
@@ -194,6 +188,15 @@ impl DbWorkbench {
 
     pub fn connections(&self) -> Vec<DbConnectionEntry> {
         rlock(&self.store).list().cloned().collect()
+    }
+
+    /// Reloads `<data_dir>/db/connections.json` from disk (e.g. after E2E Sync pull or backup restore)
+    /// and clears stale cached schemas.
+    pub fn reload_connections(&self) -> Result<(), DbError> {
+        let loaded = ConnectionStore::load_or_starter(&connections_path(&self.data_dir), &self.data_dir)?;
+        *wlock(&self.store) = loaded;
+        wlock(&self.schema_cache).clear();
+        Ok(())
     }
 
     pub fn connection(&self, id: &str) -> Option<DbConnectionEntry> {
@@ -609,6 +612,21 @@ impl DbWorkbench {
                 0,
             );
             return Err(DbError::Blocked(r));
+        }
+        if self.toggles(conn_id).demo_masking {
+            let r = vec![SafetyReason::ReadOnlyLocked];
+            self.record(
+                cfg,
+                &summary,
+                true,
+                "block",
+                AuditOutcome::Blocked { reasons: r },
+                0,
+            );
+            return Err(DbError::Invalid(
+                "demo masking is enabled; disable demo masking before committing staged edits"
+                    .into(),
+            ));
         }
         let mut described: HashMap<String, TableSchema> = HashMap::new();
         for e in &edits {
@@ -1035,6 +1053,201 @@ impl DbWorkbench {
             wlock(&self.schema_cache).remove(&target.id);
         }
         res
+    }
+
+    /// Terminates an active database session through the safety policy (read-only → Block,
+    /// Prod → confirmation) and writes an audit entry for every attempt.
+    pub async fn kill_session(
+        &self,
+        conn_id: &str,
+        session_id: &str,
+        confirmed: bool,
+    ) -> Result<String, DbError> {
+        let entry = self.entry(conn_id)?;
+        let cfg = &entry.config;
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Err(DbError::Invalid("session id is empty".into()));
+        }
+        let summary = format!("-- kill session {sid}");
+        let policy = self.policy(conn_id)?;
+        if policy.read_only {
+            let r = vec![SafetyReason::ReadOnlyLocked];
+            self.record(
+                cfg,
+                &summary,
+                true,
+                "block",
+                AuditOutcome::Blocked { reasons: r.clone() },
+                0,
+            );
+            return Err(DbError::Blocked(r));
+        }
+        if policy.is_prod() && !confirmed {
+            let r = vec![SafetyReason::ProdWrite];
+            self.record(
+                cfg,
+                &summary,
+                false,
+                "require_confirm",
+                AuditOutcome::NeedsConfirmation { reasons: r.clone() },
+                0,
+            );
+            return Err(DbError::NeedsConfirmation(r));
+        }
+        let verdict = if policy.is_prod() {
+            "require_confirm"
+        } else {
+            "allow"
+        };
+        let started = Instant::now();
+        match self.hub.kill_session(cfg, sid).await {
+            Ok(msg) => {
+                self.record(
+                    cfg,
+                    &summary,
+                    false,
+                    verdict,
+                    AuditOutcome::Ok {
+                        affected_rows: 1,
+                        rows_returned: 0,
+                    },
+                    started.elapsed().as_millis() as u64,
+                );
+                Ok(msg)
+            }
+            Err(e) => {
+                let (code, message) = hub_error_parts(&e);
+                self.record(
+                    cfg,
+                    &summary,
+                    false,
+                    verdict,
+                    AuditOutcome::Error { code, message },
+                    started.elapsed().as_millis() as u64,
+                );
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Reads a KV/Redis key detail and applies demo masking when enabled.
+    pub async fn key_detail(&self, conn_id: &str, key: &str) -> Result<KvEntryDetail, DbError> {
+        let mut entry = self.entry(conn_id)?;
+        entry.config.read_only |= self.toggles(conn_id).read_only_lock;
+        let mut detail = self.hub.key_detail(&entry.config, key).await?;
+        self.masking(conn_id).mask_kv_detail(&mut detail);
+        Ok(detail)
+    }
+
+    /// Queries a MongoDB collection with demo masking and audit logging.
+    pub async fn find_documents(
+        &self,
+        conn_id: &str,
+        coll: &str,
+        filter_json: &str,
+        limit: usize,
+    ) -> Result<QueryResultPage, DbError> {
+        let mut entry = self.entry(conn_id)?;
+        let read_only = entry.config.read_only || self.toggles(conn_id).read_only_lock;
+        entry.config.read_only = read_only;
+        let summary = format!("db.{coll}.find({filter_json})");
+        let started = Instant::now();
+        match self
+            .hub
+            .find_documents(&entry.config, coll, filter_json, limit)
+            .await
+        {
+            Ok(mut page) => {
+                let rows = page.rows.len() as u64;
+                self.masking(conn_id).mask_page(&mut page);
+                self.record(
+                    &entry.config,
+                    &summary,
+                    read_only,
+                    "allow",
+                    AuditOutcome::Ok {
+                        affected_rows: 0,
+                        rows_returned: rows,
+                    },
+                    started.elapsed().as_millis() as u64,
+                );
+                Ok(page)
+            }
+            Err(e) => {
+                let (code, message) = hub_error_parts(&e);
+                self.record(
+                    &entry.config,
+                    &summary,
+                    read_only,
+                    "allow",
+                    AuditOutcome::Error { code, message },
+                    started.elapsed().as_millis() as u64,
+                );
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Runs a MongoDB aggregation pipeline, blocking write stages (`$out` / `$merge`),
+    /// applying demo masking, and recording an audit entry.
+    pub async fn aggregate(
+        &self,
+        conn_id: &str,
+        coll: &str,
+        pipeline_json: &str,
+    ) -> Result<QueryResultPage, DbError> {
+        let mut entry = self.entry(conn_id)?;
+        let read_only = entry.config.read_only || self.toggles(conn_id).read_only_lock;
+        entry.config.read_only = read_only;
+        let summary = format!("db.{coll}.aggregate({pipeline_json})");
+        if crate::doc_tools::contains_write_stage(pipeline_json) {
+            let r = vec![SafetyReason::MongoWriteStage];
+            self.record(
+                &entry.config,
+                &summary,
+                read_only,
+                "block",
+                AuditOutcome::Blocked { reasons: r.clone() },
+                0,
+            );
+            return Err(DbError::Blocked(r));
+        }
+        let started = Instant::now();
+        match self
+            .hub
+            .aggregate(&entry.config, coll, pipeline_json)
+            .await
+        {
+            Ok(mut page) => {
+                let rows = page.rows.len() as u64;
+                self.masking(conn_id).mask_page(&mut page);
+                self.record(
+                    &entry.config,
+                    &summary,
+                    read_only,
+                    "allow",
+                    AuditOutcome::Ok {
+                        affected_rows: 0,
+                        rows_returned: rows,
+                    },
+                    started.elapsed().as_millis() as u64,
+                );
+                Ok(page)
+            }
+            Err(e) => {
+                let (code, message) = hub_error_parts(&e);
+                self.record(
+                    &entry.config,
+                    &summary,
+                    read_only,
+                    "allow",
+                    AuditOutcome::Error { code, message },
+                    started.elapsed().as_millis() as u64,
+                );
+                Err(e.into())
+            }
+        }
     }
 
     /// AI context: `ai_exclude` is checked before the schema is read or any row is sampled.
@@ -1938,6 +2151,101 @@ pub(crate) mod tests {
                 .is_some()
         );
         assert_eq!(wb.hub().total_requests(), 0);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn kill_session_respects_read_only_prod_confirm_and_audit() {
+        let (wb, rec, dir) = workbench();
+        wb.upsert_connection(DbConnectionEntry::new(config(
+            "pg_prod",
+            "drv-postgres",
+            "prd",
+        )))
+        .unwrap();
+
+        // Prod requires explicit confirmation
+        let err = wb.kill_session("pg_prod", "ok_42", false).await.unwrap_err();
+        assert!(matches!(err, DbError::NeedsConfirmation(ref r) if r == &[SafetyReason::ProdWrite]));
+        assert!(
+            !rec.lock()
+                .unwrap()
+                .iter()
+                .any(|r| matches!(r, DbDriverRequest::KillSession { .. }))
+        );
+
+        // Read-only lock blocks even when confirmed
+        wb.set_read_only_lock("pg_prod", true);
+        let err = wb.kill_session("pg_prod", "ok_42", true).await.unwrap_err();
+        assert!(matches!(err, DbError::Blocked(ref r) if r == &[SafetyReason::ReadOnlyLocked]));
+
+        // Unlocking and confirming succeeds and records audit
+        wb.set_read_only_lock("pg_prod", false);
+        let msg = wb.kill_session("pg_prod", "ok_42", true).await.unwrap();
+        assert_eq!(msg, "killed ok_42");
+        let audit = wb
+            .audit()
+            .search("kill session ok_42", Some("pg_prod"), 20)
+            .unwrap();
+        assert_eq!(audit.len(), 3);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn commit_staged_refuses_when_demo_masking_enabled() {
+        let (wb, rec, dir) = workbench();
+        wb.set_demo_masking("dev", true);
+        let edit = StagedRowEdit {
+            table: "users".into(),
+            pk_column: "id".into(),
+            pk_value: DbValue::Int64(1),
+            column: "email".into(),
+            old_value: DbValue::Text("a***@corp.io".into()),
+            new_value: DbValue::Text("a***@corp.io".into()),
+        };
+        let err = wb.commit_staged("dev", vec![edit], true).await.unwrap_err();
+        assert!(matches!(err, DbError::Invalid(_)), "{err}");
+        assert!(
+            !rec.lock()
+                .unwrap()
+                .iter()
+                .any(|r| matches!(r, DbDriverRequest::ApplyStagedEdits { .. }))
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn mongo_and_redis_workbench_wrappers_mask_and_block_write_stages() {
+        let (wb, _, dir) = workbench();
+        wb.upsert_connection(DbConnectionEntry::new(config("kv", "drv-redis", "dev")))
+            .unwrap();
+        wb.upsert_connection(DbConnectionEntry::new(config(
+            "doc",
+            "drv-mongodb",
+            "dev",
+        )))
+        .unwrap();
+        wb.set_demo_masking("kv", true);
+        wb.set_demo_masking("doc", true);
+
+        let kv = wb.key_detail("kv", "user:1").await.unwrap();
+        assert!(
+            !kv.value_preview.contains("alice@corp.io"),
+            "redis detail leaked email: {}",
+            kv.value_preview
+        );
+        assert!(kv.value_preview.contains("***"));
+
+        let page = wb.find_documents("doc", "users", "{}", 10).await.unwrap();
+        let doc_str = page.rows[0][0].to_display_string();
+        assert!(!doc_str.contains("bob@corp.io"), "mongo leaked email: {doc_str}");
+        assert!(!doc_str.contains("13812345678"), "mongo leaked phone: {doc_str}");
+
+        let err = wb
+            .aggregate("doc", "users", r#"[{"$out":"evil"}]"#)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DbError::Blocked(ref r) if r == &[SafetyReason::MongoWriteStage]));
         std::fs::remove_dir_all(dir).ok();
     }
 }
