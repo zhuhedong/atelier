@@ -248,7 +248,7 @@ mod tests {
 
         let seq1 = writer.write_frame(|buf, w, h| {
             assert_eq!((w, h), (64, 32));
-            for px in buf.chunks_exact_mut(4) {
+            for px in buf.as_chunks_mut::<4>().0 {
                 px.copy_from_slice(&[10, 20, 30, 255]);
             }
         });
@@ -261,7 +261,7 @@ mod tests {
         assert_eq!(reader.read_latest_rgba(1, &mut out), None);
 
         let seq2 = writer.write_frame(|buf, _, _| {
-            for px in buf.chunks_exact_mut(4) {
+            for px in buf.as_chunks_mut::<4>().0 {
                 px.copy_from_slice(&[99, 88, 77, 255]);
             }
         });

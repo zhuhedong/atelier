@@ -154,6 +154,9 @@ pub struct InstalledModuleRecord {
     pub sha256: String,
     pub installed_at: DateTime<Utc>,
     pub approved_permissions: Vec<PermissionScope>,
+    /// `true` only when an Ed25519 verifying key was configured and verified this release.
+    #[serde(default)]
+    pub signature_verified: bool,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -165,6 +168,27 @@ struct InstalledIndex {
 pub struct DownloadProgress {
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
+}
+
+/// Describes an available upgrade for an already-installed module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvailableUpdate {
+    pub module_id: String,
+    pub name: String,
+    pub current_version: String,
+    pub latest_version: String,
+    pub size_bytes: u64,
+}
+
+/// Structured self-update plan for the `atelier-desktop` host shell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostUpdatePlan {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub download_url: Option<String>,
+    pub sha256: Option<String>,
+    pub release_notes_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,7 +206,7 @@ impl Default for ModManConfig {
     fn default() -> Self {
         Self {
             registry_url:
-                "https://github.com/atelier-workbench/atelier/releases/latest/download/registry.json"
+                "https://github.com/zhuhedong/atelier/releases/latest/download/registry.json"
                     .into(),
             mirror_prefix: None,
             official_public_key_b64: None,
@@ -222,19 +246,11 @@ impl ModuleManager {
             _ => None,
         };
 
-        let mut builder = Client::builder().connect_timeout(Duration::from_secs(15));
-        if let Some(proxy) = config
-            .network
-            .proxy_url
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            builder = builder.proxy(reqwest::Proxy::all(proxy)?);
-        }
-        for ca_path in &config.network.custom_ca_pem_paths {
-            let pem = std::fs::read(ca_path)?;
-            builder = builder.add_root_certificate(reqwest::Certificate::from_pem(&pem)?);
-        }
+        let builder = atelier_ai::configure_reqwest_client(
+            Client::builder().connect_timeout(Duration::from_secs(15)),
+            &config.network,
+        )
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
         let http = builder.build()?;
 
         let installed = if index_path.is_file() {
@@ -262,12 +278,129 @@ impl ModuleManager {
         &self.config
     }
 
+    pub fn is_signature_verification_enabled(&self) -> bool {
+        self.verifying_key.is_some()
+    }
+
     pub fn installed_modules(&self) -> Vec<InstalledModuleRecord> {
         self.installed.modules.values().cloned().collect()
     }
 
     pub fn get_installed(&self, module_id: &str) -> Option<&InstalledModuleRecord> {
         self.installed.modules.get(module_id)
+    }
+
+    /// Alias helper returning the installed metadata record for `module_id`, if installed.
+    pub fn installed_record(&self, module_id: &str) -> Option<&InstalledModuleRecord> {
+        self.get_installed(module_id)
+    }
+
+    /// Compares all locally installed modules against `manifest` and returns those
+    /// with a strictly newer version available.
+    pub fn available_updates(&self, manifest: &RegistryManifest) -> Vec<AvailableUpdate> {
+        let target = current_target_triple();
+        let mut updates = Vec::new();
+        for module in &manifest.modules {
+            let Some(installed) = self.installed.modules.get(&module.id) else {
+                continue;
+            };
+            if is_newer_version(&installed.version, &module.version) {
+                let size_bytes = module
+                    .artifacts
+                    .get(target)
+                    .or_else(|| module.artifacts.values().next())
+                    .map(|a| a.size_bytes)
+                    .unwrap_or(0);
+                updates.push(AvailableUpdate {
+                    module_id: module.id.clone(),
+                    name: module.name.clone(),
+                    current_version: installed.version.clone(),
+                    latest_version: module.version.clone(),
+                    size_bytes,
+                });
+            }
+        }
+        updates
+    }
+
+    /// Evaluates whether a newer `atelier-desktop` host release is available according to `manifest`.
+    ///
+    /// If `manifest` contains an explicit `atelier-desktop` (or `atelier-host`) module entry,
+    /// its version and platform artifact are used directly; otherwise the highest SemVer release
+    /// version across manifest module versions and release download URL tags is compared against
+    /// `current_host_version`.
+    pub fn check_host_update(
+        &self,
+        current_host_version: &str,
+        manifest: &RegistryManifest,
+    ) -> HostUpdatePlan {
+        let current_clean = normalize_version(current_host_version).to_owned();
+        let repo_base = derive_repo_base_url(&self.config.registry_url);
+        let target = current_target_triple();
+
+        if let Some(host_mod) = manifest
+            .modules
+            .iter()
+            .find(|m| m.id == "atelier-desktop" || m.id == "atelier-host")
+        {
+            let latest_clean = normalize_version(&host_mod.version).to_owned();
+            let has_update = is_newer_version(&current_clean, &latest_clean);
+            let artifact = if has_update {
+                host_mod.artifacts.get(target)
+            } else {
+                None
+            };
+            let release_notes_url = if latest_clean.is_empty() {
+                format!("{repo_base}/releases/latest")
+            } else {
+                format!("{repo_base}/releases/tag/v{latest_clean}")
+            };
+            return HostUpdatePlan {
+                current_version: current_clean,
+                latest_version: latest_clean,
+                has_update,
+                download_url: artifact.map(|a| self.apply_mirror(&a.url)),
+                sha256: artifact.map(|a| a.sha256.clone()),
+                release_notes_url,
+            };
+        }
+
+        // Fallback: infer latest release version from release tags in artifact URLs or module versions
+        let mut best_ver: Option<Version> = None;
+        for m in &manifest.modules {
+            if let Ok(v) = Version::parse(normalize_version(&m.version))
+                && best_ver.as_ref().is_none_or(|cur| v > *cur)
+            {
+                best_ver = Some(v);
+            }
+            for artifact in m.artifacts.values() {
+                if let Some(tag_ver) = extract_release_tag_version(&artifact.url)
+                    && let Ok(v) = Version::parse(normalize_version(&tag_ver))
+                    && best_ver.as_ref().is_none_or(|cur| v > *cur)
+                {
+                    best_ver = Some(v);
+                }
+            }
+        }
+
+        let latest_clean = best_ver
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| current_clean.clone());
+        let has_update = is_newer_version(&current_clean, &latest_clean);
+        let release_notes_url = if latest_clean.is_empty() {
+            format!("{repo_base}/releases/latest")
+        } else {
+            format!("{repo_base}/releases/tag/v{latest_clean}")
+        };
+
+        HostUpdatePlan {
+            current_version: current_clean,
+            latest_version: latest_clean,
+            has_update,
+            download_url: None,
+            sha256: None,
+            release_notes_url,
+        }
     }
 
     /// Rewrites a download URL with the configured mirror prefix if present.
@@ -405,7 +538,7 @@ impl ModuleManager {
         }
 
         // 2. Verify Ed25519 signature over the 32-byte SHA-256 digest (when public key configured)
-        if let Some(vk) = &self.verifying_key {
+        let signature_verified = if let Some(vk) = &self.verifying_key {
             let sig_bytes = B64
                 .decode(&artifact.signature)
                 .map_err(|_| ModManError::InvalidSignature {
@@ -422,7 +555,10 @@ impl ModuleManager {
                     module_id: module.id.clone(),
                 });
             }
-        }
+            true
+        } else {
+            false
+        };
 
         // 3. Extract `.tar.zst` safely into staging dir, then atomically move to versioned dir
         let stage_dir = self
@@ -469,6 +605,7 @@ impl ModuleManager {
             sha256: actual_hex,
             installed_at: Utc::now(),
             approved_permissions: module.permissions.clone(),
+            signature_verified,
         };
         self.installed.modules.insert(module.id.clone(), record.clone());
         self.persist_index()?;
@@ -505,23 +642,29 @@ impl ModuleManager {
             sha256: cur.sha256,
             installed_at: Utc::now(),
             approved_permissions: cur.approved_permissions,
+            signature_verified: cur.signature_verified,
         };
         self.installed.modules.insert(module_id.to_owned(), rolled.clone());
         self.persist_index()?;
         Ok(rolled)
     }
 
-    pub fn uninstall_module(&mut self, module_id: &str) -> Result<(), ModManError> {
-        self.installed
+    /// Uninstalls a module by removing its directory from disk and atomically updating `installed.json`.
+    pub fn uninstall_module(&mut self, module_id: &str) -> Result<InstalledModuleRecord, ModManError> {
+        let removed = self
+            .installed
             .modules
             .remove(module_id)
             .ok_or_else(|| ModManError::ModuleNotFound(module_id.to_owned()))?;
         let mod_dir = self.modules_root.join(module_id);
-        if mod_dir.exists() {
-            let _ = std::fs::remove_dir_all(&mod_dir);
+        if mod_dir.exists() && mod_dir.starts_with(&self.modules_root) {
+            std::fs::remove_dir_all(&mod_dir)?;
+        }
+        if removed.install_dir.exists() && removed.install_dir.starts_with(&self.modules_root) {
+            let _ = std::fs::remove_dir_all(&removed.install_dir);
         }
         self.persist_index()?;
-        Ok(())
+        Ok(removed)
     }
 
     fn persist_index(&self) -> Result<(), ModManError> {
@@ -529,6 +672,46 @@ impl ModuleManager {
         std::fs::write(&tmp, serde_json::to_vec_pretty(&self.installed)?)?;
         std::fs::rename(&tmp, &self.index_path)?;
         Ok(())
+    }
+}
+
+fn normalize_version(v: &str) -> &str {
+    let trimmed = v.trim();
+    trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
+}
+
+pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    let curr_s = normalize_version(current);
+    let cand_s = normalize_version(candidate);
+    if cand_s.is_empty() {
+        return false;
+    }
+    match (Version::parse(curr_s), Version::parse(cand_s)) {
+        (Ok(curr), Ok(cand)) => cand > curr,
+        _ => cand_s != curr_s,
+    }
+}
+
+fn derive_repo_base_url(registry_url: &str) -> String {
+    if let Some((prefix, _)) = registry_url.split_once("/releases/")
+        && !prefix.trim().is_empty()
+    {
+        return prefix.trim_end_matches('/').to_owned();
+    }
+    "https://github.com/zhuhedong/atelier".to_owned()
+}
+
+fn extract_release_tag_version(url: &str) -> Option<String> {
+    let (_, after) = url.split_once("/releases/download/")?;
+    let tag = after.split('/').next()?;
+    let trimmed = normalize_version(tag);
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
     }
 }
 
@@ -565,7 +748,7 @@ pub fn builtin_preview_registry() -> RegistryManifest {
         map.insert(
             "x86_64-pc-windows-msvc".into(),
             PlatformArtifact {
-                url: format!("https://github.com/atelier-workbench/atelier/releases/download/{bin_stem}-v0.1.0/{bin_stem}-win-x64.tar.zst"),
+                url: format!("https://github.com/zhuhedong/atelier/releases/download/v0.1.0/{bin_stem}-x86_64-pc-windows-msvc.tar.zst"),
                 size_bytes: mb * 1_000_000,
                 sha256: "pending-release".into(),
                 signature: "pending-release".into(),
@@ -575,7 +758,17 @@ pub fn builtin_preview_registry() -> RegistryManifest {
         map.insert(
             "aarch64-apple-darwin".into(),
             PlatformArtifact {
-                url: format!("https://github.com/atelier-workbench/atelier/releases/download/{bin_stem}-v0.1.0/{bin_stem}-darwin-arm64.tar.zst"),
+                url: format!("https://github.com/zhuhedong/atelier/releases/download/v0.1.0/{bin_stem}-aarch64-apple-darwin.tar.zst"),
+                size_bytes: mb * 950_000,
+                sha256: "pending-release".into(),
+                signature: "pending-release".into(),
+                binary_name: bin_stem.into(),
+            },
+        );
+        map.insert(
+            "x86_64-apple-darwin".into(),
+            PlatformArtifact {
+                url: format!("https://github.com/zhuhedong/atelier/releases/download/v0.1.0/{bin_stem}-x86_64-apple-darwin.tar.zst"),
                 size_bytes: mb * 950_000,
                 sha256: "pending-release".into(),
                 signature: "pending-release".into(),
@@ -881,6 +1074,188 @@ mod tests {
         bad_mod.host_api = "^2.0".into();
         let compat_err = ModuleManager::check_host_api_compat(&bad_mod).unwrap_err();
         assert!(matches!(compat_err, ModManError::IncompatibleHostApi { .. }));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn uninstall_available_updates_and_installed_record_work() {
+        let mut csprng = rand::rngs::OsRng;
+        let signing_key = SigningKey::generate(&mut csprng);
+        let pub_b64 = B64.encode(signing_key.verifying_key().to_bytes());
+
+        let root = std::env::temp_dir().join(format!(
+            "atelier-modman-phase2-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut mgr = ModuleManager::open(
+            &root,
+            ModManConfig {
+                official_public_key_b64: Some(pub_b64),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let target = current_target_triple();
+        let (v1_bytes, v1_sha, v1_sig) =
+            build_signed_tar_zst("drv-sqlite.bin", b"sqlite-v1", &signing_key);
+        let v1_url = serve_bytes_once(v1_bytes).await;
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert(
+            target.into(),
+            PlatformArtifact {
+                url: v1_url,
+                size_bytes: 1234,
+                sha256: v1_sha,
+                signature: v1_sig,
+                binary_name: "drv-sqlite.bin".into(),
+            },
+        );
+        let mod_v1 = RegistryModule {
+            id: "drv-sqlite".into(),
+            kind: ModuleKind::DbDriver,
+            name: "SQLite 驱动".into(),
+            version: "0.1.0".into(),
+            host_api: "^1.0".into(),
+            description: "sqlite".into(),
+            requires: vec![],
+            permissions: vec![PermissionScope::VaultDb],
+            artifacts,
+        };
+
+        assert!(mgr.installed_record("drv-sqlite").is_none());
+        let rec = mgr.install_module(&mod_v1, None, |_| {}).await.unwrap();
+        assert!(rec.binary_path.is_file());
+        assert_eq!(
+            mgr.installed_record("drv-sqlite").map(|r| r.version.as_str()),
+            Some("0.1.0")
+        );
+
+        // Same version in manifest => no available updates
+        let same_manifest = RegistryManifest {
+            schema_version: 1,
+            updated_at: Utc::now(),
+            modules: vec![mod_v1.clone()],
+        };
+        assert!(mgr.available_updates(&same_manifest).is_empty());
+
+        // Newer version in manifest + an uninstalled module => only drv-sqlite update reported
+        let mut mod_v2 = mod_v1.clone();
+        mod_v2.version = "0.2.1".into();
+        mod_v2.artifacts.get_mut(target).unwrap().size_bytes = 4096;
+        let mut uninstalled_mod = mod_v1.clone();
+        uninstalled_mod.id = "drv-redis".into();
+        uninstalled_mod.version = "9.9.9".into();
+
+        let newer_manifest = RegistryManifest {
+            schema_version: 1,
+            updated_at: Utc::now(),
+            modules: vec![mod_v2, uninstalled_mod],
+        };
+        let updates = mgr.available_updates(&newer_manifest);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].module_id, "drv-sqlite");
+        assert_eq!(updates[0].current_version, "0.1.0");
+        assert_eq!(updates[0].latest_version, "0.2.1");
+        assert_eq!(updates[0].size_bytes, 4096);
+
+        // Uninstall deletes files on disk and persists updated installed.json
+        let removed = mgr.uninstall_module("drv-sqlite").expect("uninstall ok");
+        assert_eq!(removed.id, "drv-sqlite");
+        assert_eq!(removed.version, "0.1.0");
+        assert!(!root.join("drv-sqlite").exists());
+        assert!(mgr.installed_record("drv-sqlite").is_none());
+
+        // Re-opening ModuleManager confirms atomic installed.json removal
+        let reopened = ModuleManager::open(&root, ModManConfig::default()).unwrap();
+        assert!(reopened.installed_record("drv-sqlite").is_none());
+
+        // Uninstalling a missing module fails cleanly
+        assert!(matches!(
+            mgr.uninstall_module("drv-sqlite"),
+            Err(ModManError::ModuleNotFound(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn check_host_update_handles_explicit_host_entry_and_manifest_fallback() {
+        let root = std::env::temp_dir().join(format!(
+            "atelier-modman-hostupd-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mgr = ModuleManager::open(
+            &root,
+            ModManConfig {
+                mirror_prefix: Some("https://mirror.example.com".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let target = current_target_triple();
+        let mut host_artifacts = BTreeMap::new();
+        host_artifacts.insert(
+            target.into(),
+            PlatformArtifact {
+                url: "https://github.com/zhuhedong/atelier/releases/download/v0.2.0/atelier-desktop.tar.zst".into(),
+                size_bytes: 12_000_000,
+                sha256: "deadbeef".into(),
+                signature: "sig".into(),
+                binary_name: "atelier-desktop".into(),
+            },
+        );
+        let manifest_with_host = RegistryManifest {
+            schema_version: 1,
+            updated_at: Utc::now(),
+            modules: vec![RegistryModule {
+                id: "atelier-desktop".into(),
+                kind: ModuleKind::App,
+                name: "Atelier Desktop".into(),
+                version: "0.2.0".into(),
+                host_api: "^1.0".into(),
+                description: "Host shell".into(),
+                requires: vec![],
+                permissions: vec![],
+                artifacts: host_artifacts,
+            }],
+        };
+
+        let plan_upgrade = mgr.check_host_update("0.1.0", &manifest_with_host);
+        assert!(plan_upgrade.has_update);
+        assert_eq!(plan_upgrade.current_version, "0.1.0");
+        assert_eq!(plan_upgrade.latest_version, "0.2.0");
+        assert_eq!(
+            plan_upgrade.download_url.as_deref(),
+            Some("https://mirror.example.com/https://github.com/zhuhedong/atelier/releases/download/v0.2.0/atelier-desktop.tar.zst")
+        );
+        assert_eq!(plan_upgrade.sha256.as_deref(), Some("deadbeef"));
+        assert_eq!(
+            plan_upgrade.release_notes_url,
+            "https://github.com/zhuhedong/atelier/releases/tag/v0.2.0"
+        );
+
+        let plan_same = mgr.check_host_update("v0.2.0", &manifest_with_host);
+        assert!(!plan_same.has_update);
+        assert!(plan_same.download_url.is_none());
+        assert!(plan_same.sha256.is_none());
+
+        // Fallback when manifest has no explicit `atelier-desktop` entry
+        let mut preview = builtin_preview_registry();
+        let plan_preview_same = mgr.check_host_update("0.1.0", &preview);
+        assert!(!plan_preview_same.has_update);
+        assert_eq!(plan_preview_same.latest_version, "0.1.0");
+
+        preview.modules[0].version = "0.3.0".into();
+        let plan_preview_newer = mgr.check_host_update("0.1.0", &preview);
+        assert!(plan_preview_newer.has_update);
+        assert_eq!(plan_preview_newer.latest_version, "0.3.0");
+        assert_eq!(
+            plan_preview_newer.release_notes_url,
+            "https://github.com/zhuhedong/atelier/releases/tag/v0.3.0"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

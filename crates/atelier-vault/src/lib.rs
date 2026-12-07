@@ -54,6 +54,8 @@ pub enum SecretScope {
     RemoteAi,
     Sync,
     Proxy,
+    Knowledge,
+    LocalMcp,
 }
 
 impl SecretScope {
@@ -65,6 +67,8 @@ impl SecretScope {
             Self::RemoteAi => "Remote AI",
             Self::Sync => "E2E Sync",
             Self::Proxy => "Network Proxy",
+            Self::Knowledge => "Knowledge / GitHub",
+            Self::LocalMcp => "Local MCP",
         }
     }
 
@@ -76,7 +80,8 @@ impl SecretScope {
             Self::Db => Some(P::VaultDb),
             Self::Rdp => Some(P::VaultRdp),
             Self::RemoteAi => Some(P::RemoteAi),
-            Self::Sync | Self::Proxy => None, // Host-only scopes
+            Self::Knowledge => Some(P::KnowledgeDir),
+            Self::Sync | Self::Proxy | Self::LocalMcp => None, // Host-only scopes
         }
     }
 }
@@ -146,6 +151,7 @@ struct MasterKey([u8; 32]);
 pub struct VaultManager {
     path: PathBuf,
     idle_timeout: Duration,
+    os_keyring_enabled: bool,
     master_key: Option<MasterKey>,
     kdf_salt: [u8; 16],
     payload: Option<VaultPayload>,
@@ -158,11 +164,20 @@ impl VaultManager {
         Self {
             path: path.as_ref().to_path_buf(),
             idle_timeout,
+            os_keyring_enabled: true,
             master_key: None,
             kdf_salt: [0u8; 16],
             payload: None,
             last_activity: Instant::now(),
         }
+    }
+
+    pub fn is_os_keyring_enabled(&self) -> bool {
+        self.os_keyring_enabled
+    }
+
+    pub fn set_os_keyring_enabled(&mut self, enabled: bool) {
+        self.os_keyring_enabled = enabled;
     }
 
     pub fn path(&self) -> &Path {
@@ -290,6 +305,15 @@ impl VaultManager {
         }
     }
 
+    /// Attempts automatic OS Keyring unlock ONLY when the user has enabled `os_keyring_enabled`.
+    /// Background module tasks MUST call this rather than `unlock_or_init_with_os_keyring`.
+    pub fn try_auto_unlock_with_os_keyring(&mut self) -> Result<(), VaultError> {
+        if !self.os_keyring_enabled {
+            return Err(VaultError::Locked);
+        }
+        self.unlock_or_init_with_os_keyring()
+    }
+
     /// Inserts or updates a secret and atomically persists the re-encrypted vault to disk.
     pub fn put_secret(
         &mut self,
@@ -357,6 +381,24 @@ impl VaultManager {
         self.check_idle_lock();
         let payload = self.payload.as_ref().ok_or(VaultError::Locked)?;
         self.last_activity = Instant::now();
+        Ok(payload
+            .secrets
+            .values()
+            .map(|s| SecretMetadata {
+                id: s.id.clone(),
+                label: s.label.clone(),
+                scope: s.scope,
+                created_at: s.created_at,
+                updated_at: s.updated_at,
+            })
+            .collect())
+    }
+
+    /// Passively checks idle timeout and returns secret metadata WITHOUT resetting `last_activity`.
+    /// Intended for periodic UI refresh loops so idle auto-lock is never defeated by keepalive polls.
+    pub fn peek_metadata(&mut self) -> Result<Vec<SecretMetadata>, VaultError> {
+        self.check_idle_lock();
+        let payload = self.payload.as_ref().ok_or(VaultError::Locked)?;
         Ok(payload
             .secrets
             .values()
@@ -514,13 +556,22 @@ mod tests {
                 SecretValue::new("sk-secret-12345"),
             )
             .expect("put ai");
+        let gh_meta = vault
+            .put_secret(
+                Some("sec_kn_github_pat".into()),
+                "GitHub PAT",
+                SecretScope::Knowledge,
+                SecretValue::new("ghp_test_token_987654"),
+            )
+            .expect("put github pat");
 
         // Verify raw file on disk contains zero plaintext secrets
         let disk = std::fs::read_to_string(&path).expect("read disk");
         assert!(!disk.contains("sk-secret-12345"));
         assert!(!disk.contains("OPENSSH PRIVATE KEY"));
+        assert!(!disk.contains("ghp_test_token_987654"));
 
-        // Least-privilege scope enforcement: mod-ssh can read SSH secret but NOT AI secret
+        // Least-privilege scope enforcement: mod-ssh can read SSH secret but NOT AI or Knowledge secret
         let ssh_perms = vec![PermissionScope::VaultSsh];
         let got = vault
             .get_secret_for_module(&ssh_meta.id, &ssh_perms)
@@ -528,6 +579,21 @@ mod tests {
         assert!(got.expose().contains("OPENSSH"));
         assert!(matches!(
             vault.get_secret_for_module(&ai_meta.id, &ssh_perms),
+            Err(VaultError::PermissionDenied { .. })
+        ));
+        assert!(matches!(
+            vault.get_secret_for_module(&gh_meta.id, &ssh_perms),
+            Err(VaultError::PermissionDenied { .. })
+        ));
+
+        // Knowledge module (`KnowledgeDir`) can read `SecretScope::Knowledge` but NOT SSH/AI secrets
+        let kn_perms = vec![PermissionScope::KnowledgeDir];
+        let got_gh = vault
+            .get_secret_for_module(&gh_meta.id, &kn_perms)
+            .expect("knowledge pat allowed");
+        assert_eq!(got_gh.expose(), "ghp_test_token_987654");
+        assert!(matches!(
+            vault.get_secret_for_module(&ssh_meta.id, &kn_perms),
             Err(VaultError::PermissionDenied { .. })
         ));
 
@@ -551,7 +617,7 @@ mod tests {
             .expect("unlock");
         let restored = vault.get_secret_for_host(&ai_meta.id).expect("read ai");
         assert_eq!(restored.expose(), "sk-secret-12345");
-        assert_eq!(vault.list_metadata().unwrap().len(), 2);
+        assert_eq!(vault.list_metadata().unwrap().len(), 3);
 
         let _ = std::fs::remove_file(&path);
     }
@@ -578,6 +644,54 @@ mod tests {
             vault.unlock_with_passphrase("master-pass"),
             Err(VaultError::InvalidKeyOrCorrupted)
         ));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn idle_timeout_locks_vault_during_passive_peek_and_respects_keyring_flag() {
+        let path = temp_vault_path("idle");
+        let mut vault = VaultManager::new(&path, Duration::from_millis(60));
+        vault.initialize_with_passphrase("master-pass").unwrap();
+        vault
+            .put_secret(None, "K", SecretScope::Knowledge, SecretValue::new("ghp_1"))
+            .unwrap();
+        let mcp_meta = vault
+            .put_secret(
+                None,
+                "MCP",
+                SecretScope::LocalMcp,
+                SecretValue::new("atl_mcp_secret"),
+            )
+            .unwrap();
+        assert!(matches!(
+            vault.get_secret_for_module(&mcp_meta.id, &[atelier_protocol::PermissionScope::RemoteAi]),
+            Err(VaultError::PermissionDenied { .. })
+        ));
+        assert_eq!(
+            vault.get_secret_for_host(&mcp_meta.id).unwrap().expose(),
+            "atl_mcp_secret"
+        );
+        assert!(!vault.is_locked());
+
+        // Polling `peek_metadata` must NOT reset `last_activity`
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(25));
+            let _ = vault.peek_metadata();
+        }
+        assert!(
+            vault.is_locked(),
+            "vault must auto-lock after idle timeout even under passive metadata polling"
+        );
+        assert!(matches!(vault.peek_metadata(), Err(VaultError::Locked)));
+
+        // Disabling OS keyring prevents background auto-unlock
+        vault.set_os_keyring_enabled(false);
+        assert!(!vault.is_os_keyring_enabled());
+        assert!(matches!(
+            vault.try_auto_unlock_with_os_keyring(),
+            Err(VaultError::Locked)
+        ));
+
         let _ = std::fs::remove_file(&path);
     }
 }

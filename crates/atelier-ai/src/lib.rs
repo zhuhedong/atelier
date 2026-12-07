@@ -53,6 +53,11 @@ impl AiProviderKind {
             Self::GoogleGemini => "Google Gemini",
         }
     }
+
+    /// Returns `true` if this provider protocol exposes an embedding endpoint.
+    pub fn supports_embedding(self) -> bool {
+        matches!(self, Self::OpenAiCompatible | Self::GoogleGemini)
+    }
 }
 
 /// Non-sensitive AI provider profile (safe to persist & sync via `atelier-sync`).
@@ -94,7 +99,92 @@ impl AiProviderProfile {
 pub struct NetworkClientConfig {
     pub proxy_url: Option<String>,
     #[serde(default)]
+    pub no_proxy_rules: Vec<String>,
+    #[serde(default)]
     pub custom_ca_pem_paths: Vec<PathBuf>,
+}
+
+/// Checks whether a host string matches any configured `NO_PROXY` rule.
+pub fn should_bypass_host(no_proxy_rules: &[String], host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() {
+        return true;
+    }
+    for rule in no_proxy_rules {
+        let r = rule.trim().to_ascii_lowercase();
+        if r.is_empty() {
+            continue;
+        }
+        if let Some(suffix) = r.strip_prefix("*.") {
+            if h == suffix || h.ends_with(&format!(".{suffix}")) {
+                return true;
+            }
+        } else if r.ends_with('.') {
+            if h.starts_with(&r) {
+                return true;
+            }
+        } else if h == r {
+            return true;
+        }
+    }
+    false
+}
+
+/// Applies `NetworkClientConfig` (proxy with `NO_PROXY` split-routing + enterprise custom CA PEMs)
+/// onto a `reqwest::ClientBuilder`. Shared by `atelier-ai`, `atelier-sync`, and `atelier-modman`.
+pub fn configure_reqwest_client(
+    mut builder: reqwest::ClientBuilder,
+    net: &NetworkClientConfig,
+) -> Result<reqwest::ClientBuilder, AiError> {
+    if let Some(proxy_raw) = net.proxy_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        // Validate proxy syntax upfront so invalid proxy URLs surface immediately.
+        let parsed_proxy = reqwest::Url::parse(proxy_raw).map_err(|e| {
+            AiError::InvalidResponse(format!("代理地址格式无效（{proxy_raw}）：{e}"))
+        })?;
+        let rules = net.no_proxy_rules.clone();
+        if rules.is_empty() {
+            builder = builder.proxy(reqwest::Proxy::all(proxy_raw)?);
+        } else {
+            builder = builder.proxy(reqwest::Proxy::custom(move |target_url| {
+                let host = target_url.host_str().unwrap_or("");
+                if should_bypass_host(&rules, host) {
+                    None
+                } else {
+                    Some(parsed_proxy.clone())
+                }
+            }));
+        }
+    }
+    for ca_path in &net.custom_ca_pem_paths {
+        let pem = std::fs::read(ca_path).map_err(|source| AiError::CustomCa {
+            path: ca_path.to_string_lossy().into_owned(),
+            source,
+        })?;
+        let cert = reqwest::Certificate::from_pem(&pem)?;
+        builder = builder.add_root_certificate(cert);
+    }
+    Ok(builder)
+}
+
+fn claude_messages_url(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.ends_with("/messages") {
+        base.to_owned()
+    } else if base.ends_with("/v1") {
+        format!("{base}/messages")
+    } else {
+        format!("{base}/v1/messages")
+    }
+}
+
+fn gemini_models_url(base_url: &str, model: &str, action: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    let clean_model = model.trim().trim_start_matches("models/");
+    if base.ends_with("/v1beta") || base.ends_with("/v1") {
+        format!("{base}/models/{clean_model}:{action}")
+    } else {
+        format!("{base}/v1beta/models/{clean_model}:{action}")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,18 +240,10 @@ pub struct RemoteAiClient {
 
 impl RemoteAiClient {
     pub fn new(net: &NetworkClientConfig) -> Result<Self, AiError> {
-        let mut builder = Client::builder().connect_timeout(Duration::from_secs(15));
-        if let Some(proxy_url) = net.proxy_url.as_deref().filter(|s| !s.trim().is_empty()) {
-            builder = builder.proxy(reqwest::Proxy::all(proxy_url)?);
-        }
-        for ca_path in &net.custom_ca_pem_paths {
-            let pem = std::fs::read(ca_path).map_err(|source| AiError::CustomCa {
-                path: ca_path.to_string_lossy().into_owned(),
-                source,
-            })?;
-            let cert = reqwest::Certificate::from_pem(&pem)?;
-            builder = builder.add_root_certificate(cert);
-        }
+        let builder = configure_reqwest_client(
+            Client::builder().connect_timeout(Duration::from_secs(15)),
+            net,
+        )?;
         Ok(Self {
             http: builder.build()?,
         })
@@ -253,7 +335,7 @@ impl RemoteAiClient {
         api_key: &SecretValue,
         req: &ChatRequest,
     ) -> Result<ChatResponse, AiError> {
-        let url = format!("{}/messages", profile.base_url.trim_end_matches('/'));
+        let url = claude_messages_url(&profile.base_url);
         let system_prompt: String = req
             .messages
             .iter()
@@ -325,11 +407,7 @@ impl RemoteAiClient {
         api_key: &SecretValue,
         req: &ChatRequest,
     ) -> Result<ChatResponse, AiError> {
-        let url = format!(
-            "{}/models/{}:generateContent",
-            profile.base_url.trim_end_matches('/'),
-            profile.chat_model
-        );
+        let url = gemini_models_url(&profile.base_url, &profile.chat_model, "generateContent");
         let contents: Vec<serde_json::Value> = req
             .messages
             .iter()
@@ -432,11 +510,7 @@ impl RemoteAiClient {
             .embedding_model
             .as_deref()
             .unwrap_or("text-embedding-004");
-        let url = format!(
-            "{}/models/{}:batchEmbedContents",
-            profile.base_url.trim_end_matches('/'),
-            model
-        );
+        let url = gemini_models_url(&profile.base_url, model, "batchEmbedContents");
         let requests: Vec<serde_json::Value> = req
             .inputs
             .iter()
@@ -580,5 +654,38 @@ mod tests {
         assert_eq!(emb.vectors[0].len(), 3);
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn claude_and_gemini_urls_normalize_version_prefix_and_no_proxy_matches() {
+        assert_eq!(
+            claude_messages_url("https://api.anthropic.com"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            claude_messages_url("https://api.anthropic.com/v1/"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            gemini_models_url(
+                "https://generativelanguage.googleapis.com",
+                "gemini-2.5-flash",
+                "generateContent"
+            ),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+        );
+        assert_eq!(
+            gemini_models_url(
+                "https://generativelanguage.googleapis.com/v1beta/",
+                "models/text-embedding-004",
+                "batchEmbedContents"
+            ),
+            "https://generativelanguage.googleapis.com/v1beta/models/text-embedding-004:batchEmbedContents"
+        );
+        assert!(!AiProviderKind::AnthropicClaude.supports_embedding());
+        assert!(AiProviderKind::OpenAiCompatible.supports_embedding());
+        assert!(AiProviderKind::GoogleGemini.supports_embedding());
+        assert!(should_bypass_host(&["127.0.0.1".into(), "*.corp.internal".into()], "api.corp.internal"));
+        assert!(!should_bypass_host(&["127.0.0.1".into()], "api.openai.com"));
     }
 }

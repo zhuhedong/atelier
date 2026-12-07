@@ -4,7 +4,7 @@
 //! (with automatic fallback to an embedded local-IPC loopback if the `mod-demo` binary
 //! has not been built adjacent to the PoC executable yet).
 
-use crate::metrics::{FpsCounter, current_process_rss_mb};
+use crate::metrics::{FpsCounter, current_process_rss_mb, process_rss_mb};
 use crate::search::{SearchHit, Stage1SearchIndex};
 use atelier_ipc::{
     ENV_IPC_ENDPOINT, ENV_SESSION_TOKEN, IpcFrame, LocalIpcClient, LocalIpcServer, ShmFrameBuffer,
@@ -20,7 +20,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 const PAGE_SIZE: u64 = 200;
 const MAX_PTY_LINES: usize = 400;
@@ -63,6 +63,38 @@ impl IpcConnectionMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineMode {
+    Connecting,
+    ExternalSidecar,
+    EmbeddedLoopback,
+    Stopped,
+}
+
+impl EngineMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Connecting => "连接中",
+            Self::ExternalSidecar => "独立 Sidecar 进程",
+            Self::EmbeddedLoopback => "进程内 Local-IPC 回环",
+            Self::Stopped => "已停止",
+        }
+    }
+}
+
+/// Live runtime status of a Sidecar module managed by [`HostEngine`],
+/// exposed to the desktop Diagnostics screen for monitoring & lifecycle control.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ManagedModuleStatus {
+    pub id: String,
+    pub mode_label: String,
+    pub pid: Option<u32>,
+    pub rss_mb: f64,
+    pub alive: bool,
+    pub idle_secs: u64,
+    pub uptime_secs: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct HostMetricsSnapshot {
     pub mode: IpcConnectionMode,
@@ -97,6 +129,7 @@ enum HostCommand {
 
 struct SharedState {
     started_at: Instant,
+    last_activity_at: Instant,
     mode: IpcConnectionMode,
     manifest: Option<ModuleManifest>,
     search_index: Stage1SearchIndex,
@@ -116,8 +149,10 @@ struct SharedState {
 
 impl SharedState {
     fn new() -> Self {
+        let now = Instant::now();
         Self {
-            started_at: Instant::now(),
+            started_at: now,
+            last_activity_at: now,
             mode: IpcConnectionMode::Connecting,
             manifest: None,
             search_index: Stage1SearchIndex::default(),
@@ -146,6 +181,7 @@ pub struct HostEngine {
     cmd_tx: mpsc::UnboundedSender<HostCommand>,
     wake_cb: WakeCallback,
     started_shutdown: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
 }
 
 impl HostEngine {
@@ -154,9 +190,13 @@ impl HostEngine {
         let state = Arc::new(RwLock::new(SharedState::new()));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let wake_cb: WakeCallback = Arc::new(Mutex::new(None));
+        let started_shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_notify = Arc::new(Notify::new());
 
         let bg_state = state.clone();
         let bg_wake = wake_cb.clone();
+        let bg_shutdown_flag = started_shutdown.clone();
+        let bg_shutdown_notify = shutdown_notify.clone();
         std::thread::Builder::new()
             .name("atelier-host-runtime".into())
             .spawn(move || {
@@ -165,7 +205,13 @@ impl HostEngine {
                     .enable_all()
                     .build()
                     .expect("build atelier host tokio runtime");
-                rt.block_on(run_host_loop(bg_state, cmd_rx, bg_wake));
+                rt.block_on(run_host_loop(
+                    bg_state,
+                    cmd_rx,
+                    bg_wake,
+                    bg_shutdown_flag,
+                    bg_shutdown_notify,
+                ));
             })
             .expect("spawn atelier-host-runtime thread");
 
@@ -173,7 +219,8 @@ impl HostEngine {
             state,
             cmd_tx,
             wake_cb,
-            started_shutdown: Arc::new(AtomicBool::new(false)),
+            started_shutdown,
+            shutdown_notify,
         };
         // Pre-warm page 0 of the 50k virtual table
         engine.request_db_page(0);
@@ -219,6 +266,7 @@ impl HostEngine {
         };
         if let Ok(mut s) = self.state.write() {
             s.last_search_us = dur.as_micros() as u64;
+            s.last_activity_at = Instant::now();
         }
         (hits, dur)
     }
@@ -276,6 +324,7 @@ impl HostEngine {
         let next = {
             let mut s = self.state.write().expect("write state");
             s.canvas_paused = !s.canvas_paused;
+            s.last_activity_at = Instant::now();
             s.canvas_paused
         };
         let _ = self.cmd_tx.send(HostCommand::SetCanvasPaused(next));
@@ -292,10 +341,78 @@ impl HostEngine {
             .collect()
     }
 
-    pub fn shutdown(&self) {
+    /// Returns the high-level runtime mode of the managed Sidecar engine.
+    pub fn runtime_mode(&self) -> EngineMode {
+        let s = self.state.read().expect("read state");
+        match &s.mode {
+            IpcConnectionMode::Connecting => EngineMode::Connecting,
+            IpcConnectionMode::RealSidecar { .. } => EngineMode::ExternalSidecar,
+            IpcConnectionMode::EmbeddedLoopbackIpc => EngineMode::EmbeddedLoopback,
+            IpcConnectionMode::Disconnected(_) => EngineMode::Stopped,
+        }
+    }
+
+    /// Updates the last-activity timestamp (resets idle time reported in Diagnostics).
+    pub fn touch_activity(&self) {
+        if let Ok(mut s) = self.state.write() {
+            s.last_activity_at = Instant::now();
+        }
+    }
+
+    /// Returns live runtime statuses for all managed Sidecar modules.
+    pub fn managed_module_statuses(&self) -> Vec<ManagedModuleStatus> {
+        let s = self.state.read().expect("read state");
+        let id = s
+            .manifest
+            .as_ref()
+            .map(|m| m.id.clone())
+            .unwrap_or_else(|| "mod-demo".to_owned());
+        let mode_label = s.mode.label();
+        let (pid, rss_mb, alive) = match &s.mode {
+            IpcConnectionMode::RealSidecar { pid } => (Some(*pid), process_rss_mb(*pid), true),
+            IpcConnectionMode::EmbeddedLoopbackIpc => (None, 0.0, true),
+            IpcConnectionMode::Connecting | IpcConnectionMode::Disconnected(_) => (None, 0.0, false),
+        };
+        let uptime_secs = if alive {
+            s.started_at.elapsed().as_secs()
+        } else {
+            0
+        };
+        let idle_secs = s.last_activity_at.elapsed().as_secs();
+        vec![ManagedModuleStatus {
+            id,
+            mode_label,
+            pid,
+            rss_mb,
+            alive,
+            idle_secs,
+            uptime_secs,
+        }]
+    }
+
+    /// Stops the managed Sidecar runtime if it is currently connecting or alive.
+    /// Returns `true` if a running Sidecar was signaled to stop, or `false` if already stopped.
+    pub fn stop_sidecar_if_running(&self) -> bool {
+        let was_running = {
+            let mut s = self.state.write().expect("write state");
+            let running = !matches!(s.mode, IpcConnectionMode::Disconnected(_));
+            if running {
+                s.mode = IpcConnectionMode::Disconnected("已手动停止".into());
+            }
+            running
+        };
         if !self.started_shutdown.swap(true, Ordering::SeqCst) {
             let _ = self.cmd_tx.send(HostCommand::Shutdown);
+            self.shutdown_notify.notify_waiters();
         }
+        if was_running {
+            trigger_wake(&self.wake_cb);
+        }
+        was_running
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.stop_sidecar_if_running();
     }
 }
 
@@ -335,7 +452,13 @@ async fn run_host_loop(
     state: Arc<RwLock<SharedState>>,
     mut cmd_rx: mpsc::UnboundedReceiver<HostCommand>,
     wake_cb: WakeCallback,
+    started_shutdown: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
 ) {
+    if started_shutdown.load(Ordering::SeqCst) {
+        return;
+    }
+
     let endpoint = generate_endpoint_name("atelier-phase0");
     let token = generate_session_token();
     let server = match LocalIpcServer::bind(endpoint.clone()) {
@@ -365,7 +488,9 @@ async fn run_host_loop(
             Ok(child) => {
                 let guard = SidecarProcessGuard::attach(child);
                 let pid = guard.pid();
-                if let Ok(mut s) = state.write() {
+                if !started_shutdown.load(Ordering::SeqCst)
+                    && let Ok(mut s) = state.write()
+                {
                     s.mode = IpcConnectionMode::RealSidecar { pid };
                 }
                 _guard = Some(guard);
@@ -385,27 +510,39 @@ async fn run_host_loop(
                 let _ = mod_demo::run_sidecar_session(r, w, tok).await;
             }
         }));
-        if let Ok(mut s) = state.write() {
+        if !started_shutdown.load(Ordering::SeqCst)
+            && let Ok(mut s) = state.write()
+        {
             s.mode = IpcConnectionMode::EmbeddedLoopbackIpc;
         }
     }
     trigger_wake(&wake_cb);
 
-    let stream = match tokio::time::timeout(Duration::from_secs(10), server.accept()).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            if let Ok(mut s) = state.write() {
-                s.mode = IpcConnectionMode::Disconnected(e.to_string());
+    let stream = tokio::select! {
+        _ = shutdown_notify.notified() => {
+            if let Some(t) = embedded_task {
+                t.abort();
             }
-            trigger_wake(&wake_cb);
             return;
         }
-        Err(_) => {
-            if let Ok(mut s) = state.write() {
-                s.mode = IpcConnectionMode::Disconnected("Sidecar handshake timeout".into());
+        accept_res = tokio::time::timeout(Duration::from_secs(10), server.accept()) => {
+            match accept_res {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    if let Ok(mut s) = state.write() {
+                        s.mode = IpcConnectionMode::Disconnected(e.to_string());
+                    }
+                    trigger_wake(&wake_cb);
+                    return;
+                }
+                Err(_) => {
+                    if let Ok(mut s) = state.write() {
+                        s.mode = IpcConnectionMode::Disconnected("Sidecar handshake timeout".into());
+                    }
+                    trigger_wake(&wake_cb);
+                    return;
+                }
             }
-            trigger_wake(&wake_cb);
-            return;
         }
     };
 
@@ -500,7 +637,19 @@ async fn run_host_loop(
     let mut frame_scratch: Vec<u8> = Vec::new();
     let mut uncredited_pty_bytes: u32 = 0;
 
-    while let Ok(frame) = reader.recv().await {
+    loop {
+        let frame = tokio::select! {
+            _ = shutdown_notify.notified() => {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                break;
+            }
+            recv_res = reader.recv() => {
+                match recv_res {
+                    Ok(f) => f,
+                    Err(_) => break,
+                }
+            }
+        };
         match frame.channel {
             ChannelKind::Control => {
                 let Ok(msg) = frame.decode_payload::<ModuleToHost>() else {
@@ -629,6 +778,12 @@ async fn run_host_loop(
     if let Some(t) = embedded_task {
         t.abort();
     }
+    if let Ok(mut s) = state.write()
+        && !matches!(s.mode, IpcConnectionMode::Disconnected(_))
+    {
+        s.mode = IpcConnectionMode::Disconnected("Sidecar 已退出".into());
+    }
+    trigger_wake(&wake_cb);
 }
 
 fn now_epoch_us() -> u64 {
@@ -670,6 +825,25 @@ mod tests {
         assert!(!hits.is_empty());
         assert_eq!(hits[0].entry.id, "runbook-nginx-502");
         assert!(dur.as_millis() < 100);
+
+        // Verify diagnostics runtime APIs
+        assert!(matches!(
+            engine.runtime_mode(),
+            EngineMode::ExternalSidecar | EngineMode::EmbeddedLoopback
+        ));
+        engine.touch_activity();
+        let statuses = engine.managed_module_statuses();
+        assert_eq!(statuses.len(), 1);
+        assert!(statuses[0].alive);
+        assert_eq!(statuses[0].idle_secs, 0);
+
+        // Stopping sidecar transitions cleanly to Stopped and is idempotent
+        assert!(engine.stop_sidecar_if_running());
+        assert!(!engine.stop_sidecar_if_running());
+        assert_eq!(engine.runtime_mode(), EngineMode::Stopped);
+        let stopped_statuses = engine.managed_module_statuses();
+        assert!(!stopped_statuses[0].alive);
+        assert_eq!(stopped_statuses[0].uptime_secs, 0);
 
         engine.shutdown();
     }

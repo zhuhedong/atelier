@@ -3,14 +3,22 @@
 
 pub mod devtools;
 pub mod engine;
+pub mod http_probe;
 pub mod metrics;
 pub mod platform;
 pub mod search;
 
-pub use engine::{HostEngine, HostMetricsSnapshot, IpcConnectionMode, ShmFrameSnapshot, WorkspaceTab};
-pub use metrics::current_process_rss_mb;
+pub use engine::{
+    EngineMode, HostEngine, HostMetricsSnapshot, IpcConnectionMode, ManagedModuleStatus,
+    ShmFrameSnapshot, WorkspaceTab,
+};
+pub use http_probe::{
+    HttpProbeRequest, HttpProbeResponse, format_curl_command, format_curl_command_with_redaction,
+    is_sensitive_header, redact_header_value, send_http_probe,
+};
+pub use metrics::{current_process_rss_mb, process_rss_mb};
 pub use platform::{
-    AppPaths, HostConfig, NetworkProfile, ProjectInfo, TaskCenter, TaskRecord, TaskStatus,
-    WorkspacePreset,
+    AiRoleRouting, AppPaths, HostConfig, McpSettings, NetworkProfile, ProjectInfo, SyncProfile,
+    TaskCenter, TaskRecord, TaskStatus, WindowLayoutState, WorkspacePreset,
 };
 pub use search::{SearchHit, Stage1SearchIndex};

@@ -40,6 +40,66 @@ pub fn current_process_rss_mb() -> f64 {
     }
 }
 
+/// Returns the Resident Set Size (working set) in megabytes for an arbitrary process ID,
+/// or `0.0` if the process cannot be inspected or has exited.
+pub fn process_rss_mb(pid: u32) -> f64 {
+    if pid == 0 {
+        return 0.0;
+    }
+    if pid == std::process::id() {
+        return current_process_rss_mb();
+    }
+    #[cfg(windows)]
+    {
+        use std::mem::{size_of, zeroed};
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+        };
+
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid);
+            if handle.is_null() {
+                return 0.0;
+            }
+            let mut pmc: PROCESS_MEMORY_COUNTERS = zeroed();
+            pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            let ok = K32GetProcessMemoryInfo(handle, &mut pmc, pmc.cb);
+            CloseHandle(handle);
+            if ok != 0 {
+                return pmc.WorkingSetSize as f64 / (1024.0 * 1024.0);
+            }
+        }
+        0.0
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::mem::{size_of, zeroed};
+        unsafe {
+            let mut info: libc::proc_taskinfo = zeroed();
+            let ret = libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDTASKINFO,
+                0,
+                (&mut info as *mut libc::proc_taskinfo).cast::<libc::c_void>(),
+                size_of::<libc::proc_taskinfo>() as libc::c_int,
+            );
+            if ret == size_of::<libc::proc_taskinfo>() as libc::c_int {
+                return info.pti_resident_size as f64 / (1024.0 * 1024.0);
+            }
+        }
+        0.0
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = pid;
+        0.0
+    }
+}
+
 /// Rolling 1-second frame rate estimator.
 #[derive(Default)]
 pub struct FpsCounter {
