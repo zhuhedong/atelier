@@ -1,17 +1,23 @@
 //! `atelier-desktop` — Production GPUI (0.2.2 + gpui-component 0.5.1) Microkernel Host Shell.
 //!
-//! Honors ADR-001 (GPUI accepted), RFC-01 (microkernel protocol + minimal permissions),
-//! and RFC-06 (Vault lock/unlock lifecycle, Workspace Presets, Unified Project Hub,
-//! Network Proxy split-routing, Multi-Process Diagnostics, Task Center, Dev Micro-Tools,
-//! and Terminal-safe cross-platform keybindings).
+//! Honors ADR-001 (GPUI accepted), RFC-01..06, and Atelier Design System v3 (`docs/design/`).
 
 mod app;
+mod brand;
+mod icons;
+mod theme;
+mod ui;
 mod views;
 
-use app::{AtelierApp, CloseOverlay, ToggleCommandPalette};
+use app::{
+    AtelierApp, CloseOverlay, DbCompletionApply, DbCompletionNext, DbCompletionPrev, DbRunSql,
+    OpenSettings, PaletteMoveDown, PaletteMoveUp, RdpCanvasShiftTab, RdpCanvasTab, SaveDocument,
+    SshComposeSend, SshHistoryNext, SshHistoryPrev, SshSearch, ToggleCommandPalette, ToggleSidebar,
+    ToggleSplit,
+};
 use atelier_host_core::{AppPaths, HostConfig, HostEngine};
 use gpui::*;
-use gpui_component::{Root, Theme, ThemeMode};
+use gpui_component::Root;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
@@ -32,40 +38,58 @@ fn main() {
     let engine_run = engine.clone();
 
     Application::new()
-        .with_assets(gpui_component_assets::Assets)
+        .with_assets(icons::AtelierAssets)
         .run(move |cx| {
             gpui_component::init(cx);
-            Theme::change(
-                if dark_mode {
-                    ThemeMode::Dark
-                } else {
-                    ThemeMode::Light
-                },
-                None,
-                cx,
-            );
+            brand::apply_dock_icon();
+            theme::apply_atelier_theme(dark_mode, None, cx);
 
             // RFC-06 Terminal Passthrough compliant shortcuts:
-            // macOS uses `cmd-k`, Windows/Linux uses `ctrl-shift-k` so terminal `Ctrl+K` is never hijacked.
+            // macOS uses Cmd combinations; Windows/Linux uses Ctrl+Shift to avoid hijacking terminal Ctrl+K / Ctrl+B / Ctrl+F.
             #[cfg(target_os = "macos")]
-            let palette_key = "cmd-k";
+            let (palette_key, sidebar_key, split_key, settings_key, save_key, ssh_send_key, ssh_find_key) =
+                ("cmd-k", "cmd-b", "cmd-\\", "cmd-,", "cmd-s", "cmd-enter", "cmd-f");
             #[cfg(not(target_os = "macos"))]
-            let palette_key = "ctrl-shift-k";
+            let (palette_key, sidebar_key, split_key, settings_key, save_key, ssh_send_key, ssh_find_key) =
+                ("ctrl-shift-k", "ctrl-shift-b", "ctrl-shift-\\", "ctrl-,", "ctrl-s", "ctrl-enter", "ctrl-shift-f");
 
             cx.bind_keys([
                 KeyBinding::new(palette_key, ToggleCommandPalette, None),
+                KeyBinding::new(sidebar_key, ToggleSidebar, None),
+                KeyBinding::new(split_key, ToggleSplit, None),
+                KeyBinding::new(settings_key, OpenSettings, None),
+                KeyBinding::new(save_key, SaveDocument, Some("KnowledgeWorkspace")),
+                KeyBinding::new(ssh_send_key, SshComposeSend, Some("SshCompose > Input")),
+                KeyBinding::new(ssh_send_key, SshComposeSend, Some("SshCompose")),
+                KeyBinding::new(ssh_send_key, DbRunSql, Some("DbSqlEditor > Input")),
+                KeyBinding::new(ssh_send_key, DbRunSql, Some("DbSqlEditor")),
+                KeyBinding::new("alt-down", DbCompletionNext, Some("DbSqlEditor > Input")),
+                KeyBinding::new("alt-up", DbCompletionPrev, Some("DbSqlEditor > Input")),
+                KeyBinding::new("alt-enter", DbCompletionApply, Some("DbSqlEditor > Input")),
+                KeyBinding::new("alt-up", SshHistoryPrev, Some("SshCompose > Input")),
+                KeyBinding::new("alt-down", SshHistoryNext, Some("SshCompose > Input")),
+                KeyBinding::new(ssh_find_key, SshSearch, Some("SshWorkspace")),
+                KeyBinding::new("up", PaletteMoveUp, Some("CommandPalette > Input")),
+                KeyBinding::new("down", PaletteMoveDown, Some("CommandPalette > Input")),
+                KeyBinding::new("up", PaletteMoveUp, Some("CommandPalette")),
+                KeyBinding::new("down", PaletteMoveDown, Some("CommandPalette")),
+                KeyBinding::new("tab", RdpCanvasTab, Some("RdpCanvas")),
+                KeyBinding::new("shift-tab", RdpCanvasShiftTab, Some("RdpCanvas")),
                 KeyBinding::new("escape", CloseOverlay, None),
             ]);
 
+            let win_w = config.window_layout.width.clamp(960.0, 2560.0);
+            let win_h = config.window_layout.height.clamp(640.0, 1600.0);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(1340.0), px(840.0)),
+                    size(px(win_w), px(win_h)),
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Atelier — 个人微内核工作台".into()),
-                    ..Default::default()
+                    title: Some("Atelier".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(16.0), px(16.0))),
                 }),
                 ..Default::default()
             };
@@ -75,6 +99,7 @@ fn main() {
             let p = paths.clone();
             let cfg = config.clone();
             cx.open_window(options, move |window, cx| {
+                theme::apply_atelier_theme(dark_mode, Some(window), cx);
                 let view = cx.new(|cx| AtelierApp::new(e, w, p, cfg, window, cx));
                 cx.new(|cx| Root::new(view, window, cx))
             })

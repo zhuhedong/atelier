@@ -1,424 +1,1312 @@
+//! Atelier v3 — Settings (`设置`: 通用 / 保险库 / AI 服务 / 网络 / 同步与备份 / 模块 / 诊断).
+//!
+//! Mirrors `docs/design/src/sides.mjs` (`sideSettings`) and `docs/design/src/pages/settings.mjs`.
+
 use crate::app::{AtelierApp, SettingsTab};
-use crate::views::pill;
+use crate::icons::{Icon, icon_16};
+use crate::theme::{AtelierPalette, format_thousands, mono_font_family};
+use crate::ui::{
+    BtnKind, kbd, kv_row, kv_row_top, seg_container, seg_item, select_btn, settings_card,
+    sidebar_row, sub_heading, toggle_switch, v3_btn, v3_input,
+};
 use atelier_host_core::HostMetricsSnapshot;
 use atelier_vault::SecretScope;
+use gpui::prelude::FluentBuilder as _;
 use gpui::*;
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::Input;
-use gpui_component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_component::{h_flex, v_flex};
+
+/// Renders the 8 settings sections inside the unified 248px left sidebar (`sides.mjs`).
+pub fn render_settings_sidebar(
+    app: &AtelierApp,
+    pal: &AtelierPalette,
+    cx: &mut Context<AtelierApp>,
+) -> AnyElement {
+    let mut list = v_flex().w_full().px(px(8.0)).py(px(4.0)).gap(px(2.0));
+    for &(tab, ic, label) in SettingsTab::ALL {
+        let active = app.active_settings_tab == tab;
+        list = list.child(
+            sidebar_row(
+                SharedString::from(format!("stab-{tab:?}")),
+                Some(ic),
+                label,
+                None,
+                active,
+                pal,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.active_settings_tab = tab;
+                this.clear_settings_pending_confirms();
+                cx.notify();
+            })),
+        );
+    }
+    div()
+        .id("settings-sidebar-scroll")
+        .size_full()
+        .min_h_0()
+        .overflow_y_scroll()
+        .child(list)
+        .into_any_element()
+}
 
 pub fn render_settings(
     app: &AtelierApp,
     m: &HostMetricsSnapshot,
+    pal: &AtelierPalette,
     cx: &mut Context<AtelierApp>,
 ) -> AnyElement {
-    let mut tabs = h_flex().gap_2();
-    for &(tab, label) in SettingsTab::ALL {
-        let active = app.active_settings_tab == tab;
-        let mut b = Button::new(SharedString::from(format!("stab-{tab:?}")))
-            .small()
-            .label(label)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.active_settings_tab = tab;
-                cx.notify();
-            }));
-        b = if active { b.primary() } else { b.outline() };
-        tabs = tabs.child(b);
-    }
-
     let body = match app.active_settings_tab {
-        SettingsTab::Vault => render_vault_tab(app, cx),
-        SettingsTab::RemoteAi => render_ai_tab(app, cx),
-        SettingsTab::Network => render_network_tab(app, cx),
-        SettingsTab::Diagnostics => render_diagnostics_tab(app, m, cx),
+        SettingsTab::General => render_general_tab(app, pal, cx),
+        SettingsTab::Vault => render_vault_tab(app, pal, cx),
+        SettingsTab::RemoteAi => crate::views::settings_ai::render_ai_tab(app, pal, cx),
+        SettingsTab::Mcp => crate::views::settings_mcp::render_mcp_tab(app, pal, cx),
+        SettingsTab::Network => render_network_tab(app, pal, cx),
+        SettingsTab::Sync => crate::views::settings_sync::render_sync_tab(app, pal, cx),
+        SettingsTab::Modules => crate::views::store::render_module_store(app, pal, cx),
+        SettingsTab::Diagnostics => render_diagnostics_tab(app, m, pal, cx),
     };
 
-    v_flex()
+    div()
+        .id(("settings-scroll", app.active_settings_tab as usize))
         .size_full()
-        .p_5()
-        .gap_4()
-        .child(div().text_lg().font_semibold().child("安全与系统底座 (RFC-06)"))
-        .child(tabs)
-        .child(div().flex_1().w_full().overflow_hidden().child(body))
+        .min_h_0()
+        .min_w_0()
+        .overflow_y_scroll()
+        .px(px(44.0))
+        .py(px(48.0))
+        .child(v_flex().flex_none().w_full().max_w(px(760.0)).child(body))
         .into_any_element()
 }
 
-fn render_vault_tab(app: &AtelierApp, cx: &mut Context<AtelierApp>) -> AnyElement {
-    let theme = cx.theme();
-    let border = theme.border;
-    let secondary = theme.secondary;
-    let muted = theme.muted_foreground;
+pub fn section_head(title: &'static str, lead: &'static str, pal: &AtelierPalette) -> Div {
+    v_flex()
+        .flex_none()
+        .mb(px(20.0))
+        .child(
+            div()
+                .text_size(px(20.0))
+                .line_height(px(28.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.text_1)
+                .child(title),
+        )
+        .child(
+            div()
+                .mt(px(4.0))
+                .max_w(px(560.0))
+                .text_size(px(13.0))
+                .line_height(px(20.0))
+                .text_color(pal.text_2)
+                .child(lead),
+        )
+}
 
-    let mut scope_row = h_flex().gap_1().items_center();
-    for scope in [
-        SecretScope::Ssh,
-        SecretScope::Db,
-        SecretScope::Rdp,
-        SecretScope::RemoteAi,
-        SecretScope::Sync,
-    ] {
-        let active = app.secret_scope_selected == scope;
-        let mut b = Button::new(SharedString::from(format!("sc-{scope:?}")))
-            .xsmall()
-            .label(scope.label())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.secret_scope_selected = scope;
-                cx.notify();
-            }));
-        b = if active { b.primary() } else { b.outline() };
-        scope_row = scope_row.child(b);
+fn render_general_tab(
+    app: &AtelierApp,
+    pal: &AtelierPalette,
+    cx: &mut Context<AtelierApp>,
+) -> AnyElement {
+    let dark = app.config.dark_mode;
+    let theme_seg = seg_container(pal)
+        .child(
+            seg_item("set-theme-dark", "深色", dark, pal).on_click(cx.listener(
+                |this, _, window, cx| {
+                    if !this.config.dark_mode {
+                        this.toggle_theme_mode(window, cx);
+                    }
+                },
+            )),
+        )
+        .child(
+            seg_item("set-theme-light", "浅色", !dark, pal).on_click(cx.listener(
+                |this, _, window, cx| {
+                    if this.config.dark_mode {
+                        this.toggle_theme_mode(window, cx);
+                    }
+                },
+            )),
+        );
+
+    let (k_pal, k_sb, k_sp, k_set) = if cfg!(target_os = "macos") {
+        ("⌘K", "⌘B", "⌘\\", "⌘,")
+    } else {
+        ("⌃⇧K", "⌃⇧B", "⌃⇧\\", "⌃,")
+    };
+
+    let at_min_font = app.config.terminal_font_size <= 11;
+    let at_max_font = app.config.terminal_font_size >= 18;
+
+    let card = settings_card(pal)
+        .child(
+            kv_row("外观", true, pal)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_color(pal.text_1).child(if dark {
+                            "石墨深色"
+                        } else {
+                            "纸面浅色"
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .line_height(px(16.0))
+                                .text_color(pal.text_3)
+                                .child("立即切换所有工作区配色"),
+                        ),
+                )
+                .child(theme_seg),
+        )
+        .child(
+            kv_row("当前项目", false, pal)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(pal.text_1)
+                        .child(app.active_project_label()),
+                )
+                .child(
+                    v3_btn("set-proj-cycle", "切换项目", None, BtnKind::Secondary, false, pal)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let next = match &this.active_project_id {
+                                None => this.config.projects.first().map(|p| p.id.clone()),
+                                Some(cur) => {
+                                    let idx = this
+                                        .config
+                                        .projects
+                                        .iter()
+                                        .position(|p| &p.id == cur)
+                                        .unwrap_or(0);
+                                    this.config.projects.get(idx + 1).map(|p| p.id.clone())
+                                }
+                            };
+                            this.set_active_project(next);
+                            cx.notify();
+                        })),
+                ),
+        )
+        .child(
+            kv_row("终端字号", false, pal)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(mono_font_family())
+                        .text_color(pal.text_1)
+                        .child(format!("{} px", app.config.terminal_font_size)),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .gap(px(8.0))
+                        .child(
+                            v3_btn("set-tf-dec", "减小", None, BtnKind::Secondary, false, pal)
+                                .when(at_min_font, |el| el.opacity(0.45))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.config.terminal_font_size =
+                                        this.config.terminal_font_size.saturating_sub(1).max(11);
+                                    this.save_config();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            v3_btn("set-tf-inc", "增大", None, BtnKind::Secondary, false, pal)
+                                .when(at_max_font, |el| el.opacity(0.45))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.config.terminal_font_size =
+                                        (this.config.terminal_font_size + 1).min(18);
+                                    this.save_config();
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        )
+        .child(
+            kv_row("启动引导", false, pal)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(pal.text_2)
+                        .child(if app.config.onboarding_completed {
+                            "已完成首启引导"
+                        } else {
+                            "将在启动台顶部显示引导提示"
+                        }),
+                )
+                .child(
+                    v3_btn(
+                        "set-toggle-onboard",
+                        if app.config.onboarding_completed {
+                            "重新显示"
+                        } else {
+                            "标记完成"
+                        },
+                        None,
+                        BtnKind::Secondary,
+                        false,
+                        pal,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.config.onboarding_completed = !this.config.onboarding_completed;
+                        this.save_config();
+                        cx.notify();
+                    })),
+                ),
+        )
+        .child(
+            kv_row("快捷键", false, pal).child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap_x(px(16.0))
+                    .gap_y(px(8.0))
+                    .text_size(px(12.0))
+                    .line_height(px(16.0))
+                    .text_color(pal.text_2)
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .gap(px(6.0))
+                            .items_center()
+                            .child(kbd(k_pal, pal))
+                            .child("命令面板"),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .gap(px(6.0))
+                            .items_center()
+                            .child(kbd(k_sb, pal))
+                            .child("收起侧栏"),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .gap(px(6.0))
+                            .items_center()
+                            .child(kbd(k_sp, pal))
+                            .child("分屏"),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .gap(px(6.0))
+                            .items_center()
+                            .child(kbd(k_set, pal))
+                            .child("设置"),
+                    ),
+            ),
+        );
+
+    v_flex()
+        .w_full()
+        .child(section_head(
+            "通用",
+            "调整界面外观、默认项目与常用快捷键",
+            pal,
+        ))
+        .child(card)
+        .into_any_element()
+}
+
+fn scope_display(scope: SecretScope) -> (Icon, &'static str) {
+    match scope {
+        SecretScope::Ssh => (Icon::Terminal, "终端"),
+        SecretScope::Db => (Icon::Database, "数据库"),
+        SecretScope::Rdp => (Icon::Monitor, "远程桌面"),
+        SecretScope::RemoteAi => (Icon::MessageSquare, "AI"),
+        SecretScope::Sync => (Icon::Sync, "同步"),
+        SecretScope::Proxy => (Icon::Globe, "代理"),
+        SecretScope::Knowledge => (Icon::BookOpen, "知识库"),
+        SecretScope::LocalMcp => (Icon::Plug, "本地 MCP"),
+    }
+}
+
+fn render_vault_tab(
+    app: &AtelierApp,
+    pal: &AtelierPalette,
+    cx: &mut Context<AtelierApp>,
+) -> AnyElement {
+    let lock_mins = app.config.vault_idle_lock_mins;
+    let vault_msg_is_err = app.vault_status_msg.contains("失败")
+        || app.vault_status_msg.contains("请")
+        || app.vault_status_msg.contains("不可用")
+        || app.vault_status_msg.contains("错误");
+    let show_unlocked_status = !app.vault_locked
+        && !app.vault_status_msg.is_empty()
+        && app.vault_status_msg != "已解锁";
+
+    // Main Vault status card (matching `settings.html`)
+    let mut main_card = settings_card(pal).child(
+        kv_row("状态", true, pal)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_color(pal.text_1)
+                            .child(if app.vault_locked { "已锁定" } else { "已解锁" }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(if app.vault_locked && vault_msg_is_err {
+                                pal.danger
+                            } else {
+                                pal.text_3
+                            })
+                            .truncate()
+                            .child(if app.vault_locked {
+                                app.vault_status_msg.clone()
+                            } else {
+                                format!("空闲 {lock_mins} 分钟后自动锁上")
+                            }),
+                    ),
+            )
+            .when(!app.vault_locked, |el| {
+                el.child(
+                    v3_btn("lock-vault", "立即锁定", Some(Icon::Lock), BtnKind::Secondary, false, pal)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.lock_vault_now(window, cx);
+                        })),
+                )
+            }),
+    );
+
+    if app.vault_locked {
+        main_card = main_card.child(
+            kv_row("解锁方式", false, pal)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(v3_input(&app.vault_pass_input, pal.bg_1, false).mask_toggle()),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .gap(px(8.0))
+                        .items_center()
+                        .child(
+                            v3_btn(
+                                "unlock-pass",
+                                "解锁",
+                                Some(Icon::LockOpen),
+                                BtnKind::Primary,
+                                false,
+                                pal,
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.unlock_or_init_vault_passphrase(window, cx);
+                            })),
+                        )
+                        .child(
+                            v3_btn(
+                                "unlock-keyring",
+                                "钥匙串",
+                                None,
+                                BtnKind::Secondary,
+                                false,
+                                pal,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.unlock_vault_keyring(cx);
+                            })),
+                        ),
+                ),
+        );
     }
 
-    let mut secrets_list = v_flex().w_full().gap_1();
+    main_card = main_card
+        .child(
+            kv_row("自动锁定", false, pal)
+                .child(div().flex_1().min_w_0())
+                .child(
+                    select_btn("vault-idle-sel", format!("{lock_mins} 分钟"), pal).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.config.vault_idle_lock_mins =
+                                match this.config.vault_idle_lock_mins {
+                                    5 => 15,
+                                    15 => 30,
+                                    30 => 60,
+                                    _ => 5,
+                                };
+                            let mins = this.config.vault_idle_lock_mins;
+                            if let Ok(mut v) = this.vault.lock() {
+                                v.set_idle_timeout(std::time::Duration::from_secs(mins * 60));
+                            }
+                            this.save_config();
+                            cx.notify();
+                        }),
+                    ),
+                ),
+        )
+        .child(
+            kv_row("系统钥匙串", false, pal)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_color(pal.text_1).child("用登录钥匙串解锁"))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .line_height(px(16.0))
+                                .text_color(pal.text_3)
+                                .child("关掉后每次启动都要输入主口令"),
+                        ),
+                )
+                .child(
+                    toggle_switch("vault-keyring-sw", app.vault_keyring_enabled, pal).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            let enabled = !this.vault_keyring_enabled;
+                            this.vault_keyring_enabled = enabled;
+                            this.config.vault_keyring_enabled = enabled;
+                            if let Ok(mut v) = this.vault.lock() {
+                                v.set_os_keyring_enabled(enabled);
+                            }
+                            this.save_config();
+                            cx.notify();
+                        }),
+                    ),
+                ),
+        );
+
+    let mut page = v_flex()
+        .w_full()
+        .child(section_head(
+            "保险库",
+            "口令、私钥和令牌只存在这台电脑的加密文件里。每个模块只能读到自己用途内的那几条",
+            pal,
+        ))
+        .child(main_card)
+        .when(show_unlocked_status, |el| {
+            el.child(
+                div()
+                    .flex_none()
+                    .mt(px(10.0))
+                    .text_size(px(12.0))
+                    .line_height(px(18.0))
+                    .text_color(if vault_msg_is_err {
+                        pal.danger
+                    } else {
+                        pal.text_2
+                    })
+                    .child(app.vault_status_msg.clone()),
+            )
+        });
+
+    if !app.vault_locked {
+        // Add new secret card
+        let mut scope_seg = seg_container(pal);
+        for scope in [
+            SecretScope::Ssh,
+            SecretScope::Db,
+            SecretScope::Rdp,
+            SecretScope::RemoteAi,
+            SecretScope::Sync,
+            SecretScope::Proxy,
+            SecretScope::Knowledge,
+            SecretScope::LocalMcp,
+        ] {
+            let (_, lbl) = scope_display(scope);
+            scope_seg = scope_seg.child(
+                seg_item(
+                    SharedString::from(format!("sc-{scope:?}")),
+                    lbl,
+                    app.secret_scope_selected == scope,
+                    pal,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.secret_scope_selected = scope;
+                    cx.notify();
+                })),
+            );
+        }
+
+        page = page
+            .child(sub_heading("添加凭据", pal))
+            .child(
+                settings_card(pal)
+                    .child(
+                        kv_row("用途", true, pal).child(
+                            h_flex()
+                                .id("vault-scope-scroll")
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_x_scroll()
+                                .child(scope_seg),
+                        ),
+                    )
+                    .child(
+                        kv_row("名称", false, pal).child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(v3_input(&app.secret_label_input, pal.bg_1, false)),
+                        ),
+                    )
+                    .child(
+                        kv_row("内容", false, pal)
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    v3_input(&app.secret_val_input, pal.bg_1, true)
+                                        .mask_toggle(),
+                                ),
+                            )
+                            .child(
+                                v3_btn("save-sec", "存入", None, BtnKind::Primary, false, pal)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_vault_secret(window, cx);
+                                    })),
+                            ),
+                    ),
+            );
+    }
+
+    // Saved credentials table (`.cr`)
+    let mut table = settings_card(pal).child(
+        h_flex()
+            .flex_none()
+            .w_full()
+            .h(px(36.0))
+            .px(px(16.0))
+            .gap(px(12.0))
+            .items_center()
+            .text_size(px(12.0))
+            .line_height(px(16.0))
+            .text_color(pal.text_3)
+            .child(div().flex_1().min_w_0().child("名称与密钥 ID"))
+            .child(div().flex_none().w(px(92.0)).child("用途"))
+            .child(div().flex_none().w(px(196.0)).text_right().child("操作")),
+    );
+
     if app.vault_locked {
-        secrets_list = secrets_list.child(
+        table = table.child(
             div()
-                .p_3()
-                .text_xs()
-                .text_color(muted)
-                .child("Vault 当前已锁定，解锁后可管理按最小权限 Scope 隔离的加密凭据。"),
+                .flex_none()
+                .px(px(16.0))
+                .py(px(16.0))
+                .border_t_1()
+                .border_color(pal.line)
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .text_color(pal.text_3)
+                .child("解锁后查看已保存的凭据"),
         );
     } else if app.vault_secrets.is_empty() {
-        secrets_list = secrets_list.child(
+        table = table.child(
             div()
-                .p_3()
-                .text_xs()
-                .text_color(muted)
-                .child("Vault 已解锁，暂无凭据条目。可在上方添加第一条加密凭据。"),
+                .flex_none()
+                .px(px(16.0))
+                .py(px(16.0))
+                .border_t_1()
+                .border_color(pal.line)
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .text_color(pal.text_3)
+                .child("还没有保存凭据"),
         );
     } else {
+        let row_hover = pal.raise;
         for (i, sec) in app.vault_secrets.iter().enumerate() {
-            let sid = sec.id.clone();
-            secrets_list = secrets_list.child(
+            let (ic, scope_lbl) = scope_display(sec.scope);
+            let sid_copy = sec.id.clone();
+            let sid_ask = sec.id.clone();
+            let sid_del = sec.id.clone();
+            let confirming = app.confirm_delete_secret_id.as_deref() == Some(sec.id.as_str());
+            let copied = app
+                .vault_copied_secret_id
+                .as_ref()
+                .is_some_and(|(id, at)| id == &sec.id && at.elapsed() < std::time::Duration::from_secs(2));
+            table = table.child(
                 h_flex()
                     .id(("sec-row", i))
+                    .flex_none()
                     .w_full()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
+                    .min_h(px(50.0))
+                    .px(px(16.0))
+                    .py(px(6.0))
+                    .gap(px(12.0))
                     .items_center()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(pill(sec.scope.label(), rgb(0x0F766E)))
-                    .child(div().text_sm().font_semibold().child(sec.label.clone()))
-                    .child(div().text_xs().text_color(muted).child(sec.id.clone()))
-                    .child(div().flex_1())
+                    .border_t_1()
+                    .border_color(pal.line)
+                    .hover(move |s| s.bg(row_hover))
                     .child(
-                        Button::new(("del-sec", i))
-                            .xsmall()
-                            .outline()
-                            .label("删除")
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(12.0))
+                            .items_center()
+                            .child(icon_16(ic, pal.text_3))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_color(pal.text_1)
+                                            .child(sec.label.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_family(mono_font_family())
+                                            .text_size(px(11.0))
+                                            .line_height(px(16.0))
+                                            .text_color(pal.text_3)
+                                            .child(sec.id.clone()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(92.0))
+                            .text_size(px(12.0))
+                            .text_color(pal.text_2)
+                            .truncate()
+                            .child(scope_lbl),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .w(px(196.0))
+                            .gap(px(6.0))
+                            .items_center()
+                            .justify_end()
+                            .when(!confirming, |el| {
+                                el.child(
+                                    v3_btn(
+                                        ("copy-sec-id", i),
+                                        if copied { "已复制" } else { "复制 ID" },
+                                        Some(if copied { Icon::Check } else { Icon::Copy }),
+                                        BtnKind::Ghost,
+                                        false,
+                                        pal,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                sid_copy.clone(),
+                                            ));
+                                            this.vault_copied_secret_id = Some((
+                                                sid_copy.clone(),
+                                                std::time::Instant::now(),
+                                            ));
+                                            this.vault_status_msg =
+                                                format!("已复制密钥 ID：{sid_copy}");
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    v3_btn(
+                                        ("del-sec-ask", i),
+                                        "移除",
+                                        None,
+                                        BtnKind::Ghost,
+                                        false,
+                                        pal,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.confirm_delete_secret_id = Some(sid_ask.clone());
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(confirming, |el| {
+                                el.child(
+                                    v3_btn(
+                                        ("del-sec-confirm", i),
+                                        "确认移除",
+                                        None,
+                                        BtnKind::Danger,
+                                        false,
+                                        pal,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.confirm_delete_secret_id = None;
+                                            this.delete_vault_secret(&sid_del, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    v3_btn(
+                                        ("del-sec-cancel", i),
+                                        "取消",
+                                        None,
+                                        BtnKind::Ghost,
+                                        false,
+                                        pal,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.confirm_delete_secret_id = None;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            }),
+                    ),
+            );
+        }
+    }
+
+    page.child(sub_heading(
+        format!("已保存 {} 条", format_thousands(app.vault_secrets.len())),
+        pal,
+    ))
+    .child(table)
+    .into_any_element()
+}
+
+fn render_network_tab(
+    app: &AtelierApp,
+    pal: &AtelierPalette,
+    cx: &mut Context<AtelierApp>,
+) -> AnyElement {
+    let card = settings_card(pal)
+        .child(
+            kv_row("全局代理", true, pal)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(v3_input(&app.proxy_input, pal.bg_1, true)),
+                )
+                .child(
+                    v3_btn("save-proxy", "保存", None, BtnKind::Primary, false, pal).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.save_network_proxy(cx);
+                        }),
+                    ),
+                ),
+        )
+        .child(
+            kv_row_top("内网直连", false, pal).child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(6.0))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap(px(8.0))
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(v3_input(&app.no_proxy_rules_input, pal.bg_1, true)),
+                            )
+                            .child(
+                                v3_btn("save-noproxy", "保存规则", None, BtnKind::Secondary, false, pal)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_no_proxy_rules(cx);
+                                    })),
+                            )
+                            .child(
+                                v3_btn("reset-noproxy", "默认", None, BtnKind::Ghost, false, pal)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.reset_no_proxy_rules(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .line_height(px(16.0))
+                            .text_color(pal.text_3)
+                            .child("以逗号或空格分隔（如 localhost, 10., *.corp.internal）；同时作用于 AI、同步、模块下载与 HTTP 探测"),
+                    ),
+            ),
+        )
+        .child(
+            kv_row_top("规则测试", false, pal).child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(8.0))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap(px(8.0))
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(v3_input(&app.no_proxy_test_input, pal.bg_1, true)),
+                            )
+                            .child(
+                                v3_btn("test-route", "测试", None, BtnKind::Secondary, false, pal)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.test_network_route(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .line_height(px(16.0))
+                            .text_color(if app.no_proxy_test_result.contains("请输入") {
+                                pal.danger
+                            } else {
+                                pal.text_3
+                            })
+                            .child(app.no_proxy_test_result.clone()),
+                    ),
+            ),
+        );
+
+    let mut ca_card = settings_card(pal).child(
+        kv_row("添加证书", true, pal)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(v3_input(&app.custom_ca_input, pal.bg_1, true)),
+            )
+            .child(
+                v3_btn("add-ca-btn", "添加", Some(Icon::Plus), BtnKind::Secondary, false, pal)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.add_custom_ca_cert(window, cx);
+                    })),
+            ),
+    );
+    if app.config.network.custom_ca_pem_paths.is_empty() {
+        ca_card = ca_card.child(
+            div()
+                .flex_none()
+                .px(px(16.0))
+                .py(px(14.0))
+                .border_t_1()
+                .border_color(pal.line)
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .text_color(pal.text_3)
+                .child("未添加企业根证书，当前默认信任系统根证书"),
+        );
+    } else {
+        for (i, ca_path) in app.config.network.custom_ca_pem_paths.iter().enumerate() {
+            let exists = ca_path.is_file();
+            ca_card = ca_card.child(
+                h_flex()
+                    .id(("ca-row", i))
+                    .flex_none()
+                    .w_full()
+                    .h(px(44.0))
+                    .px(px(16.0))
+                    .gap(px(12.0))
+                    .items_center()
+                    .border_t_1()
+                    .border_color(pal.line)
+                    .child(icon_16(Icon::ShieldCheck, if exists { pal.text_3 } else { pal.danger }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono_font_family())
+                            .text_size(px(12.0))
+                            .text_color(pal.text_1)
+                            .child(ca_path.display().to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.0))
+                            .text_color(if exists { pal.text_3 } else { pal.danger })
+                            .child(if exists { "有效" } else { "文件缺失" }),
+                    )
+                    .child(
+                        v3_btn(("rm-ca", i), "移除", None, BtnKind::Ghost, false, pal)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.delete_vault_secret(&sid, cx);
+                                this.remove_custom_ca_cert(i, cx);
                             })),
                     ),
             );
         }
     }
 
-    let mut pane = v_flex()
-        .size_full()
-        .gap_3()
-        .child(
-            v_flex()
-                .p_4()
-                .gap_3()
-                .rounded_md()
-                .bg(secondary)
-                .border_1()
-                .border_color(border)
-                .child(
-                    h_flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_sm().font_semibold().child(format!(
-                            "加密保险箱 ({})",
-                            app.paths.vault_path.display()
-                        )))
-                        .child(pill(
-                            if app.vault_locked {
-                                "已锁定"
-                            } else {
-                                "已解锁 · AEAD"
-                            },
-                            if app.vault_locked {
-                                rgb(0xD97706)
-                            } else {
-                                rgb(0x15803D)
-                            },
-                        )),
-                )
-                .child(div().text_xs().text_color(muted).child(app.vault_status_msg.clone()))
-                .child(if app.vault_locked {
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(div().w(px(300.0)).child(Input::new(&app.vault_pass_input)))
-                        .child(
-                            Button::new("unlock-pass")
-                                .primary()
-                                .small()
-                                .label("口令解锁 / 初始化")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.unlock_or_init_vault_passphrase(window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("unlock-keyring")
-                                .outline()
-                                .small()
-                                .label("系统 Keyring 一键解锁")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.unlock_vault_keyring(cx);
-                                })),
-                        )
-                        .into_any_element()
-                } else {
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            Button::new("lock-vault")
-                                .outline()
-                                .small()
-                                .label("立即锁定并擦除内存密钥")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.lock_vault_now(cx);
-                                })),
-                        )
-                        .into_any_element()
-                }),
-        );
-
-    if !app.vault_locked {
-        pane = pane.child(
-            v_flex()
-                .p_4()
-                .gap_2()
-                .rounded_md()
-                .bg(secondary)
-                .border_1()
-                .border_color(border)
-                .child(div().text_sm().font_semibold().child("新增最小权限凭据"))
-                .child(scope_row)
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(div().flex_1().child(Input::new(&app.secret_label_input)))
-                        .child(div().flex_1().child(Input::new(&app.secret_val_input)))
-                        .child(
-                            Button::new("save-sec")
-                                .primary()
-                                .small()
-                                .label("加密存入")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.add_vault_secret(window, cx);
-                                })),
-                        ),
-                ),
-        );
-    }
-
-    pane.child(
+    let status_line = (!app.network_status_msg.is_empty()).then(|| {
         div()
-            .flex_1()
-            .w_full()
-            .border_1()
-            .border_color(border)
-            .rounded_md()
-            .overflow_hidden()
-            .child(secrets_list),
-    )
-    .into_any_element()
-}
-
-fn render_ai_tab(app: &AtelierApp, cx: &mut Context<AtelierApp>) -> AnyElement {
-    let theme = cx.theme();
-    let border = theme.border;
-    let secondary = theme.secondary;
-    let muted = theme.muted_foreground;
-
-    let mut cards = v_flex().gap_3();
-    for prov in &app.config.ai_providers {
-        cards = cards.child(
-            v_flex()
-                .p_4()
-                .gap_1()
-                .rounded_md()
-                .bg(secondary)
-                .border_1()
-                .border_color(border)
-                .child(
-                    h_flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_sm().font_semibold().child(prov.name.clone()))
-                        .child(pill(prov.kind.label(), rgb(0x2563EB))),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(format!("Endpoint: {}", prov.base_url)),
-                )
-                .child(div().text_xs().text_color(muted).child(format!(
-                    "Chat 模型: {} · Embedding: {} · Vault 引用: {}",
-                    prov.chat_model,
-                    prov.embedding_model.as_deref().unwrap_or("未启用"),
-                    prov.api_key_secret_id
-                ))),
-        );
-    }
+            .flex_none()
+            .mt(px(10.0))
+            .text_size(px(12.0))
+            .line_height(px(18.0))
+            .text_color(if app.network_status_is_err {
+                pal.danger
+            } else {
+                pal.text_2
+            })
+            .child(app.network_status_msg.clone())
+    });
 
     v_flex()
-        .size_full()
-        .gap_3()
-        .child(div().text_xs().text_color(muted).child(
-            "远程 AI 网关由主壳统一托管，供 mod-knowledge (RAG)、mod-ssh (报错诊断) 与 mod-db (AI SQL 助手) 共用，API Key 仅以 Vault Secret ID 引用。",
+        .w_full()
+        .child(section_head(
+            "网络",
+            "内网地址和堡垒机默认直连，外网服务、同步与模块下载按这里的代理规则与企业证书转发",
+            pal,
         ))
-        .child(cards)
+        .child(card)
+        .when_some(status_line, |el, s| el.child(s))
+        .child(sub_heading("自定义根证书 (PEM)", pal))
+        .child(ca_card)
         .into_any_element()
 }
 
-fn render_network_tab(app: &AtelierApp, cx: &mut Context<AtelierApp>) -> AnyElement {
-    let theme = cx.theme();
-    let border = theme.border;
-    let secondary = theme.secondary;
-    let muted = theme.muted_foreground;
+fn friendly_module_label(id: &str) -> String {
+    match id {
+        "atelier-modman" => "模块管理".into(),
+        "atelier-sync" => "同步与备份".into(),
+        "atelier-ai" => "AI 服务".into(),
+        "mod-knowledge" => "知识库".into(),
+        "mod-ssh" => "终端".into(),
+        "mod-db" => "数据库".into(),
+        "mod-rdp" => "远程桌面".into(),
+        "mod-demo" => "索引服务".into(),
+        other => other.to_string(),
+    }
+}
 
-    v_flex()
-        .size_full()
-        .gap_3()
-        .child(
-            v_flex()
-                .p_4()
-                .gap_3()
-                .rounded_md()
-                .bg(secondary)
-                .border_1()
-                .border_color(border)
-                .child(div().text_sm().font_semibold().child("统一代理与内网直连分流 (RFC-06 NetworkProfile)"))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(div().flex_1().child(Input::new(&app.proxy_input).cleanable(true)))
-                        .child(
-                            Button::new("save-proxy")
-                                .primary()
-                                .small()
-                                .label("保存代理配置")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let val = this.proxy_input.read(cx).value().trim().to_owned();
-                                    this.config.network.proxy_url =
-                                        if val.is_empty() { None } else { Some(val) };
-                                    this.save_config();
-                                    this.status_banner = "已保存 NetworkProfile（下发全部 Sidecar）".into();
-                                    cx.notify();
-                                })),
-                        ),
-                )
-                .child(div().text_xs().text_color(muted).child(format!(
-                    "默认内网直连规则 (NO_PROXY): {}",
-                    app.config.network.no_proxy_rules.join(" , ")
-                )))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(div().w(px(280.0)).child(Input::new(&app.no_proxy_test_input)))
-                        .child(
-                            Button::new("test-route")
-                                .outline()
-                                .small()
-                                .label("测试分流")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let host = this.no_proxy_test_input.read(cx).value().to_string();
-                                    let bypass = this.config.network.should_bypass_proxy(&host);
-                                    this.no_proxy_test_result = if bypass {
-                                        format!("{host} -> 命中 NO_PROXY，走内网直连")
-                                    } else {
-                                        format!("{host} -> 走全局代理（如未设代理则直连）")
-                                    };
-                                    cx.notify();
-                                })),
-                        )
-                        .child(div().text_xs().child(app.no_proxy_test_result.clone())),
-                ),
-        )
-        .into_any_element()
+fn friendly_mode_label(raw: &str) -> &'static str {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("sidecar") || lower.contains("ipc") || lower.contains("独立") {
+        "独立进程"
+    } else if lower.contains("embed") || lower.contains("inproc") || lower.contains("内嵌") {
+        "主进程内"
+    } else {
+        "本机通道"
+    }
 }
 
 fn render_diagnostics_tab(
     app: &AtelierApp,
     m: &HostMetricsSnapshot,
+    pal: &AtelierPalette,
     cx: &mut Context<AtelierApp>,
 ) -> AnyElement {
-    let theme = cx.theme();
-    let border = theme.border;
-    let secondary = theme.secondary;
-    let muted = theme.muted_foreground;
     let host_pid = std::process::id();
     let tasks = app.tasks.snapshot();
+    let managed = app.engine.managed_module_statuses();
 
-    let mut task_rows = v_flex().w_full().gap_1();
-    for (i, t) in tasks.iter().take(12).enumerate() {
-        task_rows = task_rows.child(
+    let health_card = settings_card(pal)
+        .child(
+            kv_row("主进程", true, pal).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(mono_font_family())
+                    .text_size(px(12.0))
+                    .line_height(px(16.0))
+                    .text_color(pal.text_1)
+                    .child(format!(
+                        "PID {host_pid} · 内存 {:.1} MB · 已运行 {:.0}s",
+                        m.host_rss_mb,
+                        m.uptime_ms as f64 / 1000.0
+                    )),
+            ),
+        )
+        .child(
+            kv_row("本地通道", false, pal).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(mono_font_family())
+                    .text_size(px(12.0))
+                    .line_height(px(16.0))
+                    .text_color(pal.text_2)
+                    .child(format!(
+                        "{} · 延迟 {:.2} ms · 索引 {} 条",
+                        friendly_mode_label(&m.mode.label()),
+                        m.ipc_rtt_us as f64 / 1000.0,
+                        format_thousands(m.catalog_count)
+                    )),
+            ),
+        )
+        .child(
+            kv_row("数据目录", false, pal).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(mono_font_family())
+                    .text_size(px(12.0))
+                    .line_height(px(16.0))
+                    .text_color(pal.text_3)
+                    .truncate()
+                    .child(app.paths.data_dir.display().to_string()),
+            ),
+        )
+        .child(
+            kv_row("缓存目录", false, pal).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(mono_font_family())
+                    .text_size(px(12.0))
+                    .line_height(px(16.0))
+                    .text_color(pal.text_3)
+                    .truncate()
+                    .child(app.paths.cache_dir.display().to_string()),
+            ),
+        );
+
+    let mut task_card = settings_card(pal).child(
+        h_flex()
+            .flex_none()
+            .w_full()
+            .h(px(36.0))
+            .px(px(16.0))
+            .gap(px(16.0))
+            .items_center()
+            .text_size(px(12.0))
+            .line_height(px(16.0))
+            .text_color(pal.text_3)
+            .child(div().flex_none().w(px(110.0)).child("模块"))
+            .child(div().flex_1().min_w_0().child("任务"))
+            .child(div().flex_none().w(px(110.0)).text_right().child("状态")),
+    );
+
+    if tasks.is_empty() {
+        task_card = task_card.child(
+            div()
+                .flex_none()
+                .px(px(16.0))
+                .py(px(16.0))
+                .border_t_1()
+                .border_color(pal.line)
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .text_color(pal.text_3)
+                .child("暂无后台任务"),
+        );
+    } else {
+        for (i, t) in tasks.iter().take(16).enumerate() {
+            let (status_badge, status_color, failed_err) = match &t.status {
+                atelier_host_core::TaskStatus::Queued => ("排队中".to_string(), pal.text_3, None),
+                atelier_host_core::TaskStatus::Running { percent } => {
+                    (format!("进行中 {percent}%"), pal.text_2, None)
+                }
+                atelier_host_core::TaskStatus::Completed => ("已完成".to_string(), pal.text_2, None),
+                atelier_host_core::TaskStatus::Failed(err) => {
+                    ("失败".to_string(), pal.danger, Some(err.clone()))
+                }
+            };
+            task_card = task_card.child(
+                h_flex()
+                    .id(("t-row", i))
+                    .flex_none()
+                    .w_full()
+                    .min_h(px(44.0))
+                    .px(px(16.0))
+                    .py(px(8.0))
+                    .gap(px(16.0))
+                    .items_start()
+                    .border_t_1()
+                    .border_color(pal.line)
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(110.0))
+                            .pt(px(2.0))
+                            .text_size(px(12.0))
+                            .line_height(px(16.0))
+                            .text_color(pal.text_3)
+                            .truncate()
+                            .child(friendly_module_label(&t.module_id)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.0))
+                            .child(div().text_color(pal.text_1).truncate().child(t.title.clone()))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .line_height(px(16.0))
+                                    .text_color(pal.text_3)
+                                    .truncate()
+                                    .child(t.detail.clone()),
+                            )
+                            .when_some(failed_err, |el, err_txt| {
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px(12.0))
+                                        .line_height(px(17.0))
+                                        .text_color(pal.danger)
+                                        .child(err_txt),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(96.0))
+                            .pt(px(2.0))
+                            .text_right()
+                            .whitespace_nowrap()
+                            .text_size(px(12.0))
+                            .line_height(px(16.0))
+                            .text_color(status_color)
+                            .child(status_badge),
+                    ),
+            );
+        }
+    }
+
+    let mut sidecar_card = settings_card(pal).child(
+        h_flex()
+            .flex_none()
+            .w_full()
+            .h(px(36.0))
+            .px(px(16.0))
+            .gap(px(12.0))
+            .items_center()
+            .text_size(px(12.0))
+            .line_height(px(16.0))
+            .text_color(pal.text_3)
+            .child(div().flex_none().w(px(132.0)).child("模块"))
+            .child(div().flex_1().min_w_0().child("运行状态"))
+            .child(div().flex_none().w(px(82.0)).text_right().child("内存"))
+            .child(div().flex_none().w(px(156.0)).text_right().child("操作")),
+    );
+    for (idx, st) in managed.iter().enumerate() {
+        let pid_str = st
+            .pid
+            .map(|p| format!("PID {p}"))
+            .unwrap_or_else(|| if st.alive { "主进程内".into() } else { "已停止".into() });
+        let state_detail = if st.alive {
+            format!(
+                "{} · {} · 空闲 {}s",
+                friendly_mode_label(&st.mode_label),
+                pid_str,
+                st.idle_secs
+            )
+        } else {
+            "已休眠 · 可随时重新启动".into()
+        };
+        let can_stop = st.alive && st.pid.is_some();
+        let can_restart = !st.alive;
+        sidecar_card = sidecar_card.child(
             h_flex()
-                .id(("t-row", i))
+                .id(("sc-row", idx))
+                .flex_none()
                 .w_full()
-                .px_3()
-                .py_2()
-                .gap_2()
+                .h(px(44.0))
+                .px(px(16.0))
+                .gap(px(12.0))
                 .items_center()
-                .border_b_1()
-                .border_color(border)
-                .child(pill(t.module_id.clone(), rgb(0x334155)))
-                .child(div().text_xs().font_semibold().child(t.title.clone()))
-                .child(div().text_xs().text_color(muted).flex_1().truncate().child(t.detail.clone()))
-                .child(div().text_xs().child(t.status.label())),
+                .border_t_1()
+                .border_color(pal.line)
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .w(px(132.0))
+                        .gap(px(8.0))
+                        .items_center()
+                        .child(crate::ui::status_dot(st.alive, pal))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(13.0))
+                                .text_color(pal.text_1)
+                                .truncate()
+                                .child(friendly_module_label(&st.id)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
+                        .text_color(pal.text_2)
+                        .child(state_detail),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(82.0))
+                        .text_right()
+                        .font_family(mono_font_family())
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
+                        .text_color(pal.text_3)
+                        .child(format!("{:.1} MB", st.rss_mb)),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .w(px(156.0))
+                        .gap(px(6.0))
+                        .items_center()
+                        .justify_end()
+                        .when(can_stop && !app.confirm_hibernate_sidecar, |el| {
+                            el.child(
+                                v3_btn(("sc-stop-ask", idx), "休眠", None, BtnKind::Ghost, false, pal)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_hibernate_sidecar = true;
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .when(can_stop && app.confirm_hibernate_sidecar, |el| {
+                            el.child(
+                                v3_btn(("sc-stop-go", idx), "确认休眠", None, BtnKind::Danger, false, pal)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_hibernate_sidecar = false;
+                                        this.engine.stop_sidecar_if_running();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                v3_btn(("sc-stop-no", idx), "取消", None, BtnKind::Ghost, false, pal)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_hibernate_sidecar = false;
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .when(can_restart, |el| {
+                            el.child(
+                                v3_btn(("sc-restart", idx), "重新启动", Some(Icon::Play), BtnKind::Secondary, false, pal)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.restart_host_engine(cx);
+                                    })),
+                            )
+                        }),
+                ),
         );
     }
 
     v_flex()
-        .size_full()
-        .gap_3()
-        .child(
-            v_flex()
-                .p_4()
-                .gap_2()
-                .rounded_md()
-                .bg(secondary)
-                .border_1()
-                .border_color(border)
-                .child(div().text_sm().font_semibold().child("微内核多进程健康监视表"))
-                .child(div().text_xs().child(format!(
-                    "• atelier-desktop (Host) · PID {host_pid} · RSS {:.1} MB · 运行 {:.1}s",
-                    m.host_rss_mb,
-                    m.uptime_ms as f64 / 1000.0
-                )))
-                .child(div().text_xs().child(format!(
-                    "• mod-demo (Sidecar) · {} · IPC RTT {:.2} ms · SHM {:.0} fps · 目录 {} 条",
-                    m.mode.label(),
-                    m.ipc_rtt_us as f64 / 1000.0,
-                    m.shm_fps,
-                    m.catalog_count
-                )))
-                .child(div().text_xs().text_color(muted).child(format!(
-                    "数据根目录: {} · 缓存目录: {}",
-                    app.paths.data_dir.display(),
-                    app.paths.cache_dir.display()
-                ))),
-        )
-        .child(div().text_sm().font_semibold().child("统一后台任务中心 (Task Center)"))
-        .child(
-            div()
-                .flex_1()
-                .w_full()
-                .border_1()
-                .border_color(border)
-                .rounded_md()
-                .overflow_hidden()
-                .child(task_rows),
-        )
+        .w_full()
+        .child(section_head(
+            "诊断",
+            "查看主进程与独立子进程运行状态、数据存放路径与后台任务记录",
+            pal,
+        ))
+        .child(health_card)
+        .child(sub_heading("模块进程", pal))
+        .child(sidecar_card)
+        .child(sub_heading("后台任务", pal))
+        .child(task_card)
         .into_any_element()
 }

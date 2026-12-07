@@ -11,10 +11,15 @@ atelier-ipc.workspace = true
 atelier-vault.workspace = true
 atelier-ai.workspace = true
 atelier-modman.workspace = true
+atelier-sync.workspace = true
 atelier-host-core.workspace = true
+atelier-db-proto.workspace = true
 mod-knowledge.workspace = true
 mod-ssh.workspace = true
+mod-db.workspace = true
 mod-rdp.workspace = true
+anyhow.workspace = true
+futures-util.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
 gpui-component-assets.workspace = true
@@ -30,4 +35,14 @@ toml.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 reqwest.workspace = true
+arboard = "3"
 russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc = "0.2"
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+
+[dev-dependencies]
+resvg = { version = "0.45", default-features = false }
