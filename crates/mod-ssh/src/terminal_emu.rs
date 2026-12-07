@@ -2,8 +2,9 @@ use crate::sftp_zmodem::{ZmodemTrigger, detect_zmodem_header};
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::Flags as CellFlags;
 use alacritty_terminal::term::{Config as TermConfig, Term};
-use alacritty_terminal::vte::ansi::Processor;
+use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Processor};
 use anyhow::{Context, Result};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,128 @@ impl EventListener for AtelierTermListener {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TermColor {
+    #[default]
+    Default,
+    Black,
+    Red,
+    Green,
+    Yellow,
+    Blue,
+    Magenta,
+    Cyan,
+    White,
+    BrightBlack,
+    BrightRed,
+    BrightGreen,
+    BrightYellow,
+    BrightBlue,
+    BrightMagenta,
+    BrightCyan,
+    BrightWhite,
+    Rgb(u8, u8, u8),
+}
+
+impl TermColor {
+    fn from_ansi(color: AnsiColor) -> Self {
+        match color {
+            AnsiColor::Named(named) => match named {
+                NamedColor::Black | NamedColor::DimBlack => Self::Black,
+                NamedColor::Red | NamedColor::DimRed => Self::Red,
+                NamedColor::Green | NamedColor::DimGreen => Self::Green,
+                NamedColor::Yellow | NamedColor::DimYellow => Self::Yellow,
+                NamedColor::Blue | NamedColor::DimBlue => Self::Blue,
+                NamedColor::Magenta | NamedColor::DimMagenta => Self::Magenta,
+                NamedColor::Cyan | NamedColor::DimCyan => Self::Cyan,
+                NamedColor::White | NamedColor::DimWhite => Self::White,
+                NamedColor::BrightBlack => Self::BrightBlack,
+                NamedColor::BrightRed => Self::BrightRed,
+                NamedColor::BrightGreen => Self::BrightGreen,
+                NamedColor::BrightYellow => Self::BrightYellow,
+                NamedColor::BrightBlue => Self::BrightBlue,
+                NamedColor::BrightMagenta => Self::BrightMagenta,
+                NamedColor::BrightCyan => Self::BrightCyan,
+                NamedColor::BrightWhite => Self::BrightWhite,
+                _ => Self::Default,
+            },
+            AnsiColor::Spec(rgb) => Self::Rgb(rgb.r, rgb.g, rgb.b),
+            AnsiColor::Indexed(idx) => match idx {
+                0 => Self::Black,
+                1 => Self::Red,
+                2 => Self::Green,
+                3 => Self::Yellow,
+                4 => Self::Blue,
+                5 => Self::Magenta,
+                6 => Self::Cyan,
+                7 => Self::White,
+                8 => Self::BrightBlack,
+                9 => Self::BrightRed,
+                10 => Self::BrightGreen,
+                11 => Self::BrightYellow,
+                12 => Self::BrightBlue,
+                13 => Self::BrightMagenta,
+                14 => Self::BrightCyan,
+                15 => Self::BrightWhite,
+                16..=231 => {
+                    let n = idx - 16;
+                    let r = n / 36;
+                    let g = (n % 36) / 6;
+                    let b = n % 6;
+                    let lut = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+                    Self::Rgb(lut(r), lut(g), lut(b))
+                }
+                232..=255 => {
+                    let gray = 8 + (idx - 232) * 10;
+                    Self::Rgb(gray, gray, gray)
+                }
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TermSpan {
+    pub text: String,
+    #[serde(default)]
+    pub fg: TermColor,
+    #[serde(default)]
+    pub bold: bool,
+}
+
+/// Heuristic detector for interactive password / passphrase / OTP prompts on the active terminal line,
+/// used to keep directly typed secrets out of `ssh_logs/*.log`.
+pub fn looks_like_password_prompt(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let ends_prompt = trimmed.ends_with(':')
+        || trimmed.ends_with('：')
+        || trimmed.ends_with('?')
+        || trimmed.ends_with("password")
+        || lower.contains("password for");
+    if !ends_prompt {
+        return false;
+    }
+    [
+        "password",
+        "passphrase",
+        "passcode",
+        "verification code",
+        "otp",
+        "pin",
+        "sudo",
+        "密码",
+        "口令",
+        "验证码",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TerminalSnapshot {
     pub cols: usize,
@@ -52,6 +175,11 @@ pub struct TerminalSnapshot {
     pub title: String,
     pub cwd_osc7: Option<String>,
     pub lines: Vec<String>,
+    #[serde(default)]
+    pub styled_lines: Vec<Vec<TermSpan>>,
+    /// Number of scrollback lines captured ahead of the live viewport in `lines`/`styled_lines`.
+    #[serde(default)]
+    pub history_lines: usize,
     pub last_zmodem: Option<ZmodemTrigger>,
 }
 
@@ -90,9 +218,10 @@ impl TerminalEmulator {
         if let Some(trig) = detect_zmodem_header(bytes) {
             self.last_zmodem = Some(trig);
         }
-        // Detect OSC 7 (`\x1b]7;file://host/path\x07`) for SFTP sidebar cwd-follow.
-        if let Ok(text) = std::str::from_utf8(bytes) {
-            self.raw_osc_buf.push_str(text);
+        // Detect OSC 7 (`\x1b]7;file://host/path\x07`) for SFTP sidebar cwd-follow (lossy for split chunks).
+        let text = String::from_utf8_lossy(bytes);
+        if !text.is_empty() {
+            self.raw_osc_buf.push_str(&text);
             if self.raw_osc_buf.len() > 2048 {
                 let start = self.raw_osc_buf.len() - 1024;
                 let drain_to = self
@@ -132,15 +261,75 @@ impl TerminalEmulator {
     }
 
     pub fn snapshot(&self) -> TerminalSnapshot {
+        self.snapshot_with_history(0)
+    }
+
+    /// Captures up to `max_history` scrollback lines from `alacritty_terminal`'s native ring buffer
+    /// followed by the active viewport rows, skipping CJK wide-char spacer cells and preserving ANSI colors.
+    pub fn snapshot_with_history(&self, max_history: usize) -> TerminalSnapshot {
         let grid = self.term.grid();
-        let mut lines = Vec::with_capacity(self.rows);
-        for r in 0..self.rows {
-            let mut line = String::with_capacity(self.cols);
+        let avail_history = grid.history_size().min(max_history);
+        let total_rows = avail_history + self.rows;
+        let mut lines = Vec::with_capacity(total_rows);
+        let mut styled_lines = Vec::with_capacity(total_rows);
+
+        let start_line = -(avail_history as i32);
+        let end_line = self.rows as i32;
+        for row_idx in start_line..end_line {
+            let row = &grid[Line(row_idx)];
+            let mut plain = String::with_capacity(self.cols);
+            let mut spans: Vec<TermSpan> = Vec::new();
             for c in 0..self.cols {
-                line.push(grid[Line(r as i32)][Column(c)].c);
+                let cell = &row[Column(c)];
+                // Skip CJK / emoji trailing wide-char spacer cells so "中文" renders as "中文" (not "中 文 ").
+                if cell.flags.intersects(
+                    CellFlags::WIDE_CHAR_SPACER | CellFlags::LEADING_WIDE_CHAR_SPACER,
+                ) {
+                    continue;
+                }
+                let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                plain.push(ch);
+                let fg = TermColor::from_ansi(cell.fg);
+                let bold = cell.flags.contains(CellFlags::BOLD);
+                if let Some(last) = spans.last_mut()
+                    && last.fg == fg
+                    && last.bold == bold
+                {
+                    last.text.push(ch);
+                } else {
+                    let mut s = String::with_capacity(16);
+                    s.push(ch);
+                    spans.push(TermSpan { text: s, fg, bold });
+                }
             }
-            lines.push(line.trim_end().to_string());
+            // Trim trailing spaces cleanly from both plain line and styled spans.
+            let trimmed_len = plain.trim_end().len();
+            plain.truncate(trimmed_len);
+            let mut remaining_bytes = trimmed_len;
+            let mut trimmed_spans: Vec<TermSpan> = Vec::new();
+            for mut span in spans {
+                if remaining_bytes == 0 {
+                    break;
+                }
+                if span.text.len() <= remaining_bytes {
+                    remaining_bytes -= span.text.len();
+                    trimmed_spans.push(span);
+                } else {
+                    let mut cut = remaining_bytes;
+                    while cut > 0 && !span.text.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    span.text.truncate(cut);
+                    if !span.text.is_empty() {
+                        trimmed_spans.push(span);
+                    }
+                    break;
+                }
+            }
+            lines.push(plain);
+            styled_lines.push(trimmed_spans);
         }
+
         let cursor = grid.cursor.point;
         let title = self
             .listener
@@ -151,11 +340,13 @@ impl TerminalEmulator {
         TerminalSnapshot {
             cols: self.cols,
             rows: self.rows,
-            cursor_row: cursor.line.0.max(0) as usize,
+            cursor_row: avail_history + (cursor.line.0.max(0) as usize),
             cursor_col: cursor.column.0,
             title,
             cwd_osc7: self.cwd_osc7.clone(),
             lines,
+            styled_lines,
+            history_lines: avail_history,
             last_zmodem: self.last_zmodem,
         }
     }
@@ -313,9 +504,13 @@ impl LocalTerminalSession {
     }
 
     pub fn snapshot(&self) -> TerminalSnapshot {
+        self.snapshot_with_history(0)
+    }
+
+    pub fn snapshot_with_history(&self, max_history: usize) -> TerminalSnapshot {
         self.emu
             .lock()
-            .map(|e| e.snapshot())
+            .map(|e| e.snapshot_with_history(max_history))
             .unwrap_or(TerminalSnapshot {
                 cols: 80,
                 rows: 24,
@@ -324,6 +519,8 @@ impl LocalTerminalSession {
                 title: self.title.clone(),
                 cwd_osc7: None,
                 lines: Vec::new(),
+                styled_lines: Vec::new(),
+                history_lines: 0,
                 last_zmodem: None,
             })
     }

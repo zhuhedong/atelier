@@ -1,9 +1,11 @@
 use crate::assets::ExpectStep;
 use crate::totp::generate_totp_now;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use regex::Regex;
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::OnceLock;
+use zeroize::Zeroize;
 
 /// Strip ANSI CSI, OSC, and single-byte ESC escape sequences before matching 4A bastion menus.
 pub fn strip_ansi(input: &str) -> String {
@@ -51,7 +53,8 @@ pub enum ExpectAction {
 }
 
 /// Resolution context passed into the Expect engine (secrets resolved ephemerally by Vault).
-#[derive(Debug, Default, Clone)]
+/// Automatically zeroizes resolved secret material on drop and redacts values in `Debug`.
+#[derive(Default, Clone)]
 pub struct ExpectContext {
     pub portal_user: String,
     pub target_ip: String,
@@ -59,6 +62,33 @@ pub struct ExpectContext {
     pub vault_secrets: HashMap<String, String>,
     pub totp_secrets: HashMap<String, String>,
     pub fixed_totp_override: Option<String>,
+}
+
+impl fmt::Debug for ExpectContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExpectContext")
+            .field("portal_user", &self.portal_user)
+            .field("target_ip", &self.target_ip)
+            .field("target_account", &self.target_account)
+            .field("vault_secrets_count", &self.vault_secrets.len())
+            .field("totp_secrets_count", &self.totp_secrets.len())
+            .field("has_fixed_totp_override", &self.fixed_totp_override.is_some())
+            .finish()
+    }
+}
+
+impl Drop for ExpectContext {
+    fn drop(&mut self) {
+        for v in self.vault_secrets.values_mut() {
+            v.zeroize();
+        }
+        for v in self.totp_secrets.values_mut() {
+            v.zeroize();
+        }
+        if let Some(code) = &mut self.fixed_totp_override {
+            code.zeroize();
+        }
+    }
 }
 
 /// Pure-Rust interactive 4A / UGate Expect state machine.
@@ -110,7 +140,10 @@ impl BastionExpectEngine {
         let cleaned = strip_ansi(raw_chunk);
         self.buffer.push_str(&cleaned);
         if self.buffer.len() > 8192 {
-            let drain_to = self.buffer.len() - 4096;
+            let mut drain_to = self.buffer.len() - 4096;
+            while drain_to < self.buffer.len() && !self.buffer.is_char_boundary(drain_to) {
+                drain_to += 1;
+            }
             self.buffer.drain(..drain_to);
         }
 
@@ -211,6 +244,8 @@ fn expand_send_template(
         let key = &cap[1];
         if let Some(secret) = ctx.vault_secrets.get(key) {
             vault_resolved = vault_resolved.replace(&cap[0], secret);
+        } else {
+            bail!("未在凭据保险库中找到所需密钥（请先解锁保险库并检查密钥配置）");
         }
     }
 
@@ -224,7 +259,7 @@ fn expand_send_template(
         } else if let Some(b32) = ctx.totp_secrets.get(key) {
             generate_totp_now(b32)?
         } else {
-            String::new()
+            bail!("未读取到动态口令密钥（请先解锁保险库或改为手动输入验证码）");
         };
         final_out = final_out.replace(&cap[0], &code);
     }

@@ -101,6 +101,12 @@ pub struct HostAsset {
     pub enable_monitor: bool,
     #[serde(default)]
     pub identity_file: Option<String>,
+    /// Per-host privacy guard: blocks sending terminal excerpts from this host to remote AI.
+    #[serde(default)]
+    pub ai_exclude: bool,
+    /// OpenSSH `ProxyJump` target imported from `~/.ssh/config` (kept separate from 4A `gateway_id`).
+    #[serde(default)]
+    pub proxy_jump: Option<String>,
 }
 
 fn default_group() -> String {
@@ -242,6 +248,8 @@ impl SshAssetStore {
                     auto_log: true,
                     enable_monitor: false,
                     identity_file: None,
+                    ai_exclude: false,
+                    proxy_jump: None,
                 },
                 HostAsset {
                     id: "host_prod_web_02".into(),
@@ -260,6 +268,8 @@ impl SshAssetStore {
                     auto_log: true,
                     enable_monitor: false,
                     identity_file: None,
+                    ai_exclude: false,
+                    proxy_jump: None,
                 },
                 HostAsset {
                     id: "host_dev_k8s_01".into(),
@@ -278,6 +288,8 @@ impl SshAssetStore {
                     auto_log: true,
                     enable_monitor: true,
                     identity_file: None,
+                    ai_exclude: false,
+                    proxy_jump: None,
                 },
             ],
             portal_providers: vec![],
@@ -328,13 +340,15 @@ pub fn parse_ssh_config(content: &str) -> Vec<HostAsset> {
                 port: *port,
                 username: user.clone().unwrap_or_else(|| "root".into()),
                 auth_profile_id: None,
-                gateway_id: proxy_jump.clone(),
+                gateway_id: None,
                 target_ip: None,
                 target_account: None,
                 highlight_set: Some("linux-sys".into()),
                 auto_log: true,
                 enable_monitor: true,
                 identity_file: identity_file.clone(),
+                ai_exclude: env == "prod",
+                proxy_jump: proxy_jump.clone(),
             });
         }
         *hostname = None;
@@ -409,16 +423,25 @@ pub fn parse_portal_launch_uri(raw: &str) -> Result<PortalLaunchTarget> {
         .map(str::trim)
         .unwrap_or(raw.trim())
         .trim_matches('"');
-    let parsed = Url::parse(trimmed).with_context(|| format!("invalid portal URI: {trimmed}"))?;
+    if trimmed.is_empty() {
+        bail!("请输入有效的连接地址（支持 ssh://、ugate://、xshell://、sftp://）");
+    }
+    // Never include the raw URI in error messages because it may contain plaintext passwords/tokens.
+    let parsed = Url::parse(trimmed)
+        .map_err(|_| anyhow::anyhow!("连接地址格式无效，请检查协议头、主机名与端口（凭据内容已自动隐藏）"))?;
     let scheme = parsed.scheme().to_ascii_lowercase();
     if !matches!(scheme.as_str(), "ssh" | "ugate" | "xshell" | "sftp") {
-        bail!("unsupported SSH/4A portal scheme: {scheme}");
+        bail!("不支持的连接协议：{scheme}（仅支持 ssh / ugate / xshell / sftp）");
     }
     let hostname = parsed
         .host_str()
-        .context("missing host in portal URI")?
+        .filter(|h| !h.trim().is_empty())
+        .context("连接地址缺少主机名")?
         .to_string();
     let port = parsed.port().unwrap_or(22);
+    if port == 0 {
+        bail!("连接端口无效（不能为 0）");
+    }
     let username = if parsed.username().is_empty() {
         None
     } else {

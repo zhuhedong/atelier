@@ -1,6 +1,7 @@
 pub mod assets;
 pub mod bastion;
 pub mod broadcast;
+pub mod diagnose;
 pub mod monitor;
 pub mod safety;
 pub mod sftp_zmodem;
@@ -18,6 +19,10 @@ pub use bastion::{
     strip_ansi,
 };
 pub use broadcast::{BroadcastCoordinator, BroadcastPlan, BroadcastTargetMeta};
+pub use diagnose::{
+    TerminalDiagnoseRequest, TerminalDiagnoseResult, diagnose_terminal_error,
+    format_diagnose_as_runbook, sanitize_terminal_excerpt,
+};
 pub use monitor::{
     CpuSample, ServerMetrics, SessionLogger, cpu_usage_pct, parse_df_root_pct, parse_proc_meminfo,
     parse_proc_net_dev, parse_proc_stat_line, should_enable_monitor_probe,
@@ -28,13 +33,20 @@ pub use safety::{
 };
 pub use sftp_zmodem::{
     MAX_REMOTE_EDIT_BYTES, RemoteEditHandle, SftpEntry, SftpRemoteClient, TransferDirection,
-    TransferQueue, TransferState, TransferTask, ZmodemTrigger, detect_zmodem_header,
+    TransferQueue, TransferState, TransferTask, ZfileInfo, ZmodemFrame, ZmodemFrameType,
+    ZmodemSession, ZmodemState, ZmodemStepOutput, ZmodemTrigger, crc16_xmodem, crc32_zmodem,
+    detect_zmodem_header, encode_hex_frame, encode_subpacket_crc16, encode_zcan_abort,
+    parse_hex_frame, parse_zfile_info, unique_non_clobbering_path, validate_safe_filename,
+    zdle_escape, zdle_unescape,
 };
 pub use ssh_client::{
-    ActiveTunnelInfo, LiveSshSession, SshAuthSecret, TunnelBroker, build_russh_config,
-    public_key_fingerprint_sha256,
+    ActiveTunnelInfo, HostKeyPolicy, KnownHostEntry, KnownHostsStore, LiveSshSession,
+    SshAuthSecret, TunnelBroker, build_russh_config, public_key_fingerprint_sha256,
 };
-pub use terminal_emu::{LocalTerminalSession, TerminalEmulator, TerminalSnapshot};
+pub use terminal_emu::{
+    LocalTerminalSession, TermColor, TermSpan, TerminalEmulator, TerminalSnapshot,
+    looks_like_password_prompt,
+};
 pub use totp::{decode_base32, generate_totp_base32, generate_totp_now, generate_totp_raw};
 
 use anyhow::Result;
@@ -276,7 +288,9 @@ Host prod-api-01
         assert_eq!(parsed[0].name, "prod-api-01");
         assert_eq!(parsed[0].port, 2222);
         assert_eq!(parsed[0].env, "prod");
-        assert_eq!(parsed[0].gateway_id.as_deref(), Some("bastion-hz"));
+        assert!(parsed[0].gateway_id.is_none());
+        assert_eq!(parsed[0].proxy_jump.as_deref(), Some("bastion-hz"));
+        assert!(parsed[0].ai_exclude);
 
         // 2. Web Portal URI launch parser
         let target = parse_portal_launch_uri("-url \"ugate://ops_zhang:tok123@ugate.corp.internal:2222\"").unwrap();
@@ -386,5 +400,486 @@ Host prod-api-01
             }
         }
         assert!(found, "expected real OS PTY output to appear in alacritty_terminal grid: {:?}", sess.snapshot().lines);
+    }
+
+    #[test]
+    fn zmodem_crc16_xmodem_and_zdle_roundtrip_all_bytes() {
+        // Standard CRC-16/XMODEM check vector
+        assert_eq!(crc16_xmodem(b"123456789"), 0x31C3);
+        // Standard ZMODEM ZRINIT [01, 00, 00, 00, 23] -> 0xBE50
+        assert_eq!(crc16_xmodem(&[0x01, 0x00, 0x00, 0x00, 0x23]), 0xBE50);
+
+        // Full 0x00..=0xFF round-trip through ZDLE escape/unescape
+        let all_bytes: Vec<u8> = (0u8..=255u8).collect();
+        let escaped = zdle_escape(&all_bytes);
+        assert!(escaped.len() > all_bytes.len());
+        let unescaped = zdle_unescape(&escaped).unwrap();
+        assert_eq!(unescaped, all_bytes);
+
+        // `@\r` escaping sequence round-trip
+        let at_cr = b"hello@\rworld\x18\x11\x13\x7f\xff";
+        let esc2 = zdle_escape(at_cr);
+        assert_eq!(zdle_unescape(&esc2).unwrap(), at_cr);
+
+        // 5 consecutive ZDLE (CAN) triggers abort error
+        assert!(zdle_unescape(&[0x18; 5]).is_err());
+    }
+
+    #[test]
+    fn zmodem_hex_frame_roundtrip_all_types_and_crc_corruption() {
+        let cases = [
+            (ZmodemFrameType::ZRQINIT, [0, 0, 0, 0]),
+            (ZmodemFrameType::ZRINIT, [0, 0, 0, 0x23]),
+            (ZmodemFrameType::ZSINIT, [0, 0, 0, 1]),
+            (ZmodemFrameType::ZFILE, [0, 0, 0, 0]),
+            (ZmodemFrameType::ZDATA, 4096u32.to_le_bytes()),
+            (ZmodemFrameType::ZEOF, 8192u32.to_le_bytes()),
+            (ZmodemFrameType::ZFIN, [0, 0, 0, 0]),
+            (ZmodemFrameType::ZACK, 1234u32.to_le_bytes()),
+            (ZmodemFrameType::ZRPOS, 512u32.to_le_bytes()),
+            (ZmodemFrameType::ZCAN, [0, 0, 0, 0]),
+        ];
+
+        for (ft, data) in cases {
+            let encoded = encode_hex_frame(ft, data);
+            let parsed = parse_hex_frame(&encoded).unwrap();
+            assert_eq!(parsed, ZmodemFrame::new(ft, data));
+        }
+
+        // Exact wire match with standard lrzsz ZRINIT frame
+        let zrinit = encode_hex_frame(ZmodemFrameType::ZRINIT, [0, 0, 0, 0x23]);
+        assert!(zrinit.starts_with(b"**\x18B0100000023be50\r\n\x11"));
+
+        // Corrupted CRC must fail verification
+        let mut corrupted = zrinit.clone();
+        corrupted[17] = if corrupted[17] == b'0' { b'1' } else { b'0' };
+        assert!(parse_hex_frame(&corrupted).is_err());
+
+        // Raw CAN*8 abort sequence parses as ZCAN
+        let abort_seq = encode_zcan_abort();
+        assert_eq!(
+            parse_hex_frame(&abort_seq).unwrap().frame_type,
+            ZmodemFrameType::ZCAN
+        );
+    }
+
+    #[test]
+    fn zmodem_parse_zfile_info_and_blocks_path_traversal() {
+        let valid = b"nginx-error.log\x002048 14651234567 100644\0";
+        let info = parse_zfile_info(valid).unwrap();
+        assert_eq!(info.filename, "nginx-error.log");
+        assert_eq!(info.size_bytes, Some(2048));
+        assert_eq!(info.mtime_unix, Some(0o14651234567));
+        assert_eq!(info.mode, Some(0o100644));
+
+        // All path traversal / separator / drive / empty filenames MUST be rejected
+        let malicious: &[&[u8]] = &[
+            b"../etc/passwd\x00100\0",
+            b"..\\windows\\win.ini\x00100\0",
+            b"/etc/shadow\x00100\0",
+            b"sub/dir/file.txt\x0010\0",
+            b"sub\\file.txt\x0010\0",
+            b"C:evil.exe\x0010\0",
+            b"foo..bar\x0010\0",
+            b"..\x0010\0",
+            b".\x0010\0",
+            b"\x0010\0",
+            b"bad\nname.txt\x0010\0",
+        ];
+        for payload in malicious {
+            assert!(
+                parse_zfile_info(payload).is_err(),
+                "expected malicious ZFILE payload {:?} to be rejected",
+                String::from_utf8_lossy(payload)
+            );
+        }
+    }
+
+    #[test]
+    fn zmodem_session_receive_send_and_dir_confinement() {
+        let dir = std::env::temp_dir().join(format!(
+            "atelier-zmodem-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut rx = ZmodemSession::new_receiver(&dir);
+        assert_eq!(rx.state(), ZmodemState::Idle);
+
+        // 1. ZRQINIT -> replies with ZRINIT
+        let reply1 = rx
+            .handle_frame(&ZmodemFrame::new(ZmodemFrameType::ZRQINIT, [0; 4]))
+            .unwrap();
+        assert_eq!(parse_hex_frame(&reply1).unwrap().frame_type, ZmodemFrameType::ZRINIT);
+        assert_eq!(rx.state(), ZmodemState::ReceivingInit);
+
+        // 2. Path traversal in ZFILE is strictly rejected
+        assert!(rx.accept_zfile_payload(b"../../etc/cron.d/pwn\x0042\0").is_err());
+        assert!(rx.active_target_path().is_none());
+
+        // 3. Valid ZFILE -> replies with ZRPOS(0)
+        let payload = b"bundle.bin\x0012\0";
+        let reply2 = rx.accept_zfile_payload(payload).unwrap();
+        let zrpos = parse_hex_frame(&reply2).unwrap();
+        assert_eq!(zrpos.frame_type, ZmodemFrameType::ZRPOS);
+        assert_eq!(zrpos.position(), 0);
+        assert_eq!(rx.active_target_path(), Some(dir.join("bundle.bin").as_path()));
+
+        // 4. ZDATA(0) + escaped binary chunk + ZEOF(len) + ZFIN
+        let raw_bytes = b"A\x18B\x11C\x13D\x7fE\xffF!";
+        let _ = rx
+            .handle_frame(&ZmodemFrame::with_position(ZmodemFrameType::ZDATA, 0))
+            .unwrap();
+        let escaped = zdle_escape(raw_bytes);
+        assert_eq!(rx.receive_data_chunk(&escaped).unwrap(), raw_bytes.len());
+
+        let reply_eof = rx
+            .handle_frame(&ZmodemFrame::with_position(
+                ZmodemFrameType::ZEOF,
+                raw_bytes.len() as u32,
+            ))
+            .unwrap();
+        assert_eq!(
+            parse_hex_frame(&reply_eof).unwrap().frame_type,
+            ZmodemFrameType::ZRINIT
+        );
+
+        let reply_fin = rx
+            .handle_frame(&ZmodemFrame::new(ZmodemFrameType::ZFIN, [0; 4]))
+            .unwrap();
+        assert_eq!(
+            parse_hex_frame(&reply_fin).unwrap().frame_type,
+            ZmodemFrameType::ZFIN
+        );
+        assert_eq!(rx.state(), ZmodemState::Completed);
+
+        let saved = rx.flush_received_to_disk().unwrap();
+        assert_eq!(saved, dir.join("bundle.bin"));
+        assert_eq!(std::fs::read(&saved).unwrap(), raw_bytes);
+
+        // 5. Sender state machine & abort
+        let mut tx = ZmodemSession::new_sender(&dir);
+        let zfile_hdr = tx
+            .handle_frame(&ZmodemFrame::new(ZmodemFrameType::ZRINIT, [0, 0, 0, 0x23]))
+            .unwrap();
+        assert_eq!(parse_hex_frame(&zfile_hdr).unwrap().frame_type, ZmodemFrameType::ZFILE);
+        let zdata_hdr = tx
+            .handle_frame(&ZmodemFrame::with_position(ZmodemFrameType::ZRPOS, 64))
+            .unwrap();
+        let parsed_zdata = parse_hex_frame(&zdata_hdr).unwrap();
+        assert_eq!(parsed_zdata.frame_type, ZmodemFrameType::ZDATA);
+        assert_eq!(parsed_zdata.position(), 64);
+        let zcan = tx.abort();
+        assert_eq!(tx.state(), ZmodemState::Aborted);
+        assert_eq!(parse_hex_frame(&zcan).unwrap().frame_type, ZmodemFrameType::ZCAN);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ssh_diagnose_sanitize_strips_ansi_and_redacts_secrets() {
+        let raw = concat!(
+            "\x1b[31m[ERROR]\x1b[0m upstream timed out 502 Bad Gateway disk=/dev/sda1 task=deploy\n",
+            "curl -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig_secret_value'\n",
+            "export DB_PASSWORD='SuperSecretPassword!'\n",
+            "token=tok_live_9876543210abcdef\n",
+            "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n",
+            "url=postgres://admin:PgPass2026@10.20.30.41:5432/prod\n",
+            "mysql -u root -pMySqlRootPwd -e 'SHOW STATUS'\n",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+            "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n",
+            "-----END OPENSSH PRIVATE KEY-----\n",
+        );
+
+        let clean = sanitize_terminal_excerpt(raw);
+        assert!(!clean.contains("\x1b["));
+        assert!(clean.contains("502 Bad Gateway"));
+        assert!(clean.contains("disk=/dev/sda1"));
+        assert!(clean.contains("task=deploy"));
+
+        // Every secret MUST be redacted
+        for secret in [
+            "eyJhbGciOiJIUzI1NiJ9",
+            "SuperSecretPassword!",
+            "tok_live_9876543210abcdef",
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI",
+            "PgPass2026",
+            "MySqlRootPwd",
+            "b3BlbnNzaC1rZXktdjE",
+        ] {
+            assert!(
+                !clean.contains(secret),
+                "secret '{secret}' leaked into sanitized output:\n{clean}"
+            );
+        }
+        assert!(clean.contains("[REDACTED_PRIVATE_KEY]"));
+        assert!(clean.contains("postgres://admin:[REDACTED]@10.20.30.41:5432/prod"));
+        assert!(clean.contains("Bearer [REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn ssh_diagnose_blocks_ai_exclude_and_parses_mock_response() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let saw_secret = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hits_srv = Arc::clone(&hits);
+        let secret_srv = Arc::clone(&saw_secret);
+
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                if req_str.contains("TopSecretPwd999") || req_str.contains("\x1b[31m") {
+                    secret_srv.store(true, Ordering::SeqCst);
+                }
+                let content = serde_json::json!({
+                    "summary": "Nginx 上游连接超时导致 502",
+                    "root_cause": "后端应用端口 8080 未监听或进程卡死，导致 upstream timed out。",
+                    "suggested_commands": [
+                        "tail -n 100 /var/log/nginx/error.log",
+                        "ss -lntp | grep 8080"
+                    ],
+                    "matched_runbooks": ["Nginx 502 线上排查手册 (Runbook)"]
+                })
+                .to_string();
+                let resp_body = serde_json::json!({
+                    "choices": [{ "message": { "content": content } }],
+                    "model": "gpt-4o-mini"
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client =
+            atelier_ai::RemoteAiClient::new(&atelier_ai::NetworkClientConfig::default()).unwrap();
+        let mut profile = atelier_ai::AiProviderProfile::default_openai_template();
+        profile.base_url = format!("http://{addr}/v1");
+        let api_key = atelier_vault::SecretValue::new("sk-test-ssh-diagnose");
+
+        // 1. ai_exclude == true MUST reject before touching network
+        let blocked_req = TerminalDiagnoseRequest {
+            host_label: "prod-core-db-01".into(),
+            env: "prod".into(),
+            terminal_excerpt: "FATAL: password authentication failed".into(),
+            related_runbook_titles: vec![],
+            ai_exclude: true,
+        };
+        let err = diagnose_terminal_error(&client, &profile, &api_key, &blocked_req)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("ai_exclude"));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // 2. Normal request sanitizes secrets & ANSI, parses JSON, and builds atelier:ssh Runbook
+        let ok_req = TerminalDiagnoseRequest {
+            host_label: "prod-web-01".into(),
+            env: "prod".into(),
+            terminal_excerpt: "\x1b[31mERROR 502\x1b[0m password=TopSecretPwd999 upstream timed out"
+                .into(),
+            related_runbook_titles: vec!["Nginx 502 线上排查手册 (Runbook)".into()],
+            ai_exclude: false,
+        };
+        let res = diagnose_terminal_error(&client, &profile, &api_key, &ok_req)
+            .await
+            .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(!saw_secret.load(Ordering::SeqCst));
+        assert!(res.summary.contains("502"));
+        assert_eq!(res.suggested_commands.len(), 2);
+        assert_eq!(
+            res.matched_runbooks,
+            vec!["Nginx 502 线上排查手册 (Runbook)"]
+        );
+        assert!(res.markdown_runbook.contains("```bash atelier:ssh"));
+        assert!(res.markdown_runbook.contains("kind: runbook"));
+
+        srv.abort();
+    }
+
+    #[test]
+    fn ssh_diagnose_format_runbook_marks_risky_commands_confirm_true() {
+        let md = format_diagnose_as_runbook(
+            "prod-web-01",
+            "紧急排查手册",
+            &[
+                "tail -n 100 /var/log/nginx/error.log".into(),
+                "rm -rf /var/cache/nginx/*".into(),
+            ],
+            "优先检查错误日志，再清理缓存。",
+        );
+        assert!(md.contains("kind: runbook"));
+        assert!(md.contains("target_app: ssh"));
+        assert!(md.contains("```bash atelier:ssh name=\"排查步骤 #1\" confirm=false"));
+        assert!(md.contains("```bash atelier:ssh name=\"排查步骤 #2\" confirm=true"));
+    }
+
+    #[test]
+    fn bastion_handles_over_8kb_cjk_output_without_utf8_panic_and_rejects_missing_totp() {
+        let steps = vec![
+            ExpectStep {
+                expect: "动态口令:".into(),
+                send: "{{totp:sec_missing}}\r".into(),
+                timeout_ms: 5_000,
+                mask_log: true,
+            },
+            ExpectStep {
+                expect: "Opt>".into(),
+                send: "{{target_ip}}\r".into(),
+                timeout_ms: 5_000,
+                mask_log: false,
+            },
+        ];
+        let mut engine = BastionExpectEngine::new(steps).unwrap();
+        let ctx = ExpectContext {
+            portal_user: "ops".into(),
+            target_ip: "10.0.0.1".into(),
+            target_account: "root".into(),
+            vault_secrets: HashMap::new(),
+            totp_secrets: HashMap::new(),
+            fixed_totp_override: None,
+        };
+        // Feed >10 KB of 3-byte Chinese characters so buffer truncation triggers mid-multibyte offset.
+        let cjk_banner = "堡垒机安全审计提示信息：禁止越权操作。".repeat(300);
+        assert!(cjk_banner.len() > 10_000);
+        assert_eq!(engine.feed(&cjk_banner, &ctx).unwrap(), ExpectAction::WaitMore);
+
+        // Missing TOTP secret MUST return Err instead of silently sending an empty OTP.
+        assert!(engine.feed("请输入动态口令: ", &ctx).is_err());
+    }
+
+    #[test]
+    fn portal_uri_error_redacts_embedded_credentials() {
+        let err = parse_portal_launch_uri("not a url ops:SuperSecretPass999@bastion.corp?token=tok_secret")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("SuperSecretPass999"));
+        assert!(!err.contains("tok_secret"));
+    }
+
+    #[test]
+    fn terminal_emulator_preserves_cjk_without_spacers_ansi_colors_and_scrollback() {
+        let mut emu = TerminalEmulator::new(40, 5);
+        // Push 12 lines so early lines scroll into alacritty_terminal history buffer.
+        for i in 1..=12 {
+            let line = format!("\x1b[1;31m第{i}行\x1b[0m \x1b[32m中文状态正常\x1b[0m\r\n");
+            emu.feed_bytes(line.as_bytes());
+        }
+        let snap = emu.snapshot_with_history(50);
+        assert!(snap.history_lines > 0, "expected scrollback lines to be captured");
+        assert!(
+            snap.lines.iter().any(|l| l.contains("第1行 中文状态正常")),
+            "expected first scrolled-off CJK line without inserted wide-char spaces, got: {:?}",
+            snap.lines
+        );
+        assert!(
+            !snap.lines.iter().any(|l| l.contains("中 文")),
+            "CJK wide-char spacer must not appear in rendered text: {:?}",
+            snap.lines
+        );
+        let row_idx = snap
+            .lines
+            .iter()
+            .position(|l| l.contains("第12行 中文状态正常"))
+            .unwrap();
+        let spans = &snap.styled_lines[row_idx];
+        assert!(spans.iter().any(|s| s.fg == TermColor::Red && s.bold && s.text.contains("第12行")));
+        assert!(spans.iter().any(|s| s.fg == TermColor::Green && s.text.contains("中文状态正常")));
+
+        assert!(looks_like_password_prompt("[sudo] password for ops: "));
+        assert!(looks_like_password_prompt("请输入密码："));
+        assert!(!looks_like_password_prompt("ops@host:~$ "));
+    }
+
+    #[test]
+    fn sftp_safe_filename_blocks_traversal_and_avoids_silent_clobber() {
+        let dir = std::env::temp_dir().join(format!(
+            "atelier-sftp-safe-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(unique_non_clobbering_path(&dir, "../../.zshrc").is_err());
+        assert!(unique_non_clobbering_path(&dir, "/tmp/evil").is_err());
+        assert!(unique_non_clobbering_path(&dir, "sub\\evil.sh").is_err());
+
+        let first = unique_non_clobbering_path(&dir, "nginx.conf").unwrap();
+        assert_eq!(first, dir.join("nginx.conf"));
+        std::fs::write(&first, b"orig").unwrap();
+
+        let second = unique_non_clobbering_path(&dir, "nginx.conf").unwrap();
+        assert_eq!(second, dir.join("nginx (1).conf"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"orig");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zmodem_streaming_sender_receiver_loopback_handles_fragmented_binary() {
+        let dir = std::env::temp_dir().join(format!(
+            "atelier-zmodem-loop-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let src_dir = dir.join("src");
+        let dst_dir = dir.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let src_file = src_dir.join("payload_测试.bin");
+        let mut payload = Vec::new();
+        for b in 0u8..=255u8 {
+            payload.push(b);
+        }
+        payload.extend_from_slice(b"hello@\r\x18\x11\x13\x7f\xffend");
+        std::fs::write(&src_file, &payload).unwrap();
+
+        let mut sender = ZmodemSession::new_sender(&src_dir);
+        let mut receiver = ZmodemSession::new_receiver(&dst_dir);
+
+        let mut tx_to_rx = sender.start_send_file(&src_file).unwrap();
+        let mut rx_to_tx = Vec::new();
+        let mut saved_files = Vec::new();
+
+        for _ in 0..32 {
+            if !tx_to_rx.is_empty() {
+                let to_feed = std::mem::take(&mut tx_to_rx);
+                // Fragment into awkward 7-byte slices to stress incremental parsing.
+                for chunk in to_feed.chunks(7) {
+                    let step = receiver.feed_receive_stream(chunk).unwrap();
+                    rx_to_tx.extend_from_slice(&step.reply_bytes);
+                    saved_files.extend(step.saved_files);
+                }
+            }
+            if !rx_to_tx.is_empty() {
+                let to_feed = std::mem::take(&mut rx_to_tx);
+                for chunk in to_feed.chunks(7) {
+                    let step = sender.feed_send_stream(chunk).unwrap();
+                    tx_to_rx.extend_from_slice(&step.reply_bytes);
+                }
+            }
+            if receiver.state() == ZmodemState::Completed
+                && sender.state() == ZmodemState::Completed
+            {
+                break;
+            }
+        }
+
+        assert_eq!(receiver.state(), ZmodemState::Completed);
+        assert_eq!(sender.state(), ZmodemState::Completed);
+        assert_eq!(saved_files.len(), 1);
+        assert_eq!(std::fs::read(&saved_files[0]).unwrap(), payload);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
