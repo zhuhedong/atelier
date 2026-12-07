@@ -1,4 +1,5 @@
 import { icon, kbd, env, head } from '../kit.mjs';
+import { appIcon } from '../brand.mjs';
 
 const sw = (v, name, hex) => `<div class="sw-c"><i style="background:${v}"></i><b>${name}</b><small>${hex}</small></div>`;
 const ramp = (t) => t === 'dark'
@@ -61,7 +62,10 @@ ${sec('05', '图标', `<div class="ds-icons">
 ${ic('home', '启动台')}${ic('book-open', '知识库')}${ic('terminal', '终端')}${ic('database', '数据库')}${ic('monitor', '远程桌面')}${ic('settings', '设置')}${ic('sidebar', '侧栏')}${ic('columns-2', '分屏')}${ic('search', '搜索')}${ic('plus', '新建')}${ic('folder', '文件')}
 ${ic('pencil-line', '草稿')}${ic('highlighter', '划线')}${ic('radio-tower', '广播')}${ic('lock', '只读')}${ic('key-round', '保险库')}${ic('sync', '同步')}${ic('package', '模块')}${ic('play', '运行')}${ic('download', '导出')}${ic('eye-off', '仅本机')}${ic('shield', '堡垒机')}
 </div>
-<ul class="ds-list"><li>Kubai 线性图标，24 网格，线宽 2，界面里按 16 显示</li><li>颜色跟随所在文字，不单独上色</li><li>每行图标占同样的宽度，文字起点对齐</li></ul>`)}
+<ul class="ds-list"><li>Kubai 线性图标，24 网格，线宽 2，界面里按 16 显示</li><li>颜色跟随所在文字，不单独上色</li><li>每行图标占同样的宽度，文字起点对齐</li></ul>
+<div class="ds-h3">应用图标是一把张开的两脚规：字母 A，黄铜铰链和手柄，横梁是铅笔稿的那种虚线</div>
+<div class="ds-row">${appIcon({ size: 96, idp: 'm96' })}${appIcon({ size: 64, idp: 'm64' })}${appIcon({ detail: 'small', size: 32, idp: 'm32' })}${appIcon({ detail: 'tiny', size: 16, idp: 'm16' })}${appIcon({ platform: 'windows', size: 64, idp: 'w64' })}${appIcon({ platform: 'windows', detail: 'small', size: 24, idp: 'w24' })}${appIcon({ platform: 'windows', detail: 'tiny', size: 16, idp: 'w16' })}<span class="row" style="width:auto">${icon('atelier')}Atelier 0.1.0</span></div>
+<ul class="ds-list"><li>64px 以上画虚线弧和轴心，24 到 48px 并成实弧，16 到 20px 笔画再粗一档</li><li>macOS 用连续圆角加投影，Windows 用普通圆角、不带投影</li><li>单色字形和界面图标同一规格，颜色跟随文字</li></ul>`)}
 
 ${sec('06', '组件', `<div class="ds-row"><button class="btn pri">${icon('play')}运行${kbd('⌘', '⏎')}</button><button class="btn sec">${icon('pencil-line')}填入终端</button><button class="btn">${icon('download')}导出</button><button class="btn on">${icon('lock')}只读</button><button class="ibtn">${icon('more-horizontal')}</button><div class="seg"><button class="on">阅读</button><button>编辑</button></div><i class="sw on"></i><i class="sw"></i>${kbd('⌘K')}${kbd('⏎')}${kbd('esc')}</div>
 <div class="ds-row"><span class="ds-cap">环境只给生产上色</span>${env('prod')}${env('stage')}<i class="tick"></i><span class="ds-cap">连接状态用圆点</span><span class="row" style="width:auto"><i class="dot"></i>已连接</span><span class="row" style="width:auto"><i class="dot off"></i>未连接</span><span class="chip">查看 502 日志</span></div>

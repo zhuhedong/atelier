@@ -1,6 +1,6 @@
 # Atelier 界面设计规范（v3）
 
-> 状态：**已定稿**（2026-12-06）。还没有落到 `crates/atelier-desktop` 的代码里。
+> 状态：**已定稿并落地**（2026-12-06 定稿，已落地到 `crates/atelier-desktop`）。
 > 适用范围：`atelier-desktop` 主壳，以及知识库、终端、数据库、远程桌面四个模块的界面。
 
 ## 目录
@@ -11,7 +11,9 @@
 | [`src/tokens.css`](src/tokens.css) | 设计变量：深浅两套色板、字体、强调色。落地 `theme.rs` 时以它为准 |
 | [`src/app.css`](src/app.css) | 外壳和组件的全部尺寸、间距、圆角 |
 | [`src/`](src/) | 原型的生成脚本，改设计改这里，再重新生成 |
-| [`icons/`](icons/) | Kubai 线性图标的静态 SVG（MIT，见 [`icons/LICENSE`](icons/LICENSE)） |
+| [`icons/`](icons/) | Kubai 线性图标的静态 SVG（MIT，见 [`icons/LICENSE`](icons/LICENSE)），外加自绘的单色字形 `atelier.svg` |
+| [`brand/`](brand/) | 应用图标的 SVG 源，macOS 和 Windows 各三档细节 |
+| [`src/brand.mjs`](src/brand.mjs) | 应用图标和单色字形的几何，改图标改这里 |
 
 ## 怎么看
 
@@ -110,6 +112,34 @@
 ## 图标
 
 Kubai 线性图标，24 网格，线宽 2，界面里按 16px 显示。颜色跟随所在文字，不单独上色。每行图标占同样的宽度，文字起点对齐。
+
+## 应用图标
+
+一把张开的两脚规：字母 A，顶上是黄铜铰链和手柄，横梁是一段黄铜虚线弧，和铅笔稿是同一种虚线。石墨底，墨色笔画，黄铜只用在铰链和横梁上。
+
+| 档位 | 用在 | 画法 |
+| :--- | :--- | :--- |
+| 完整 | 64px 以上 | 三段虚线弧，铰链带轴心 |
+| 简化 | 24 到 48px | 虚线并成一段实弧，去掉轴心，笔画加粗 |
+| 微型 | 16 到 20px | 笔画再粗一档 |
+
+- macOS：1024 画布里放 824 的连续圆角方，带投影。
+- Windows：贴边的普通圆角方，不带投影，字形放大一成。
+- 单色字形 `icons/atelier.svg` 按 24 网格、线宽 2 画，和界面图标同一规格，颜色跟随文字。
+
+| 路径 | 内容 |
+| :--- | :--- |
+| `brand/app-icon*.svg` | SVG 源，由 `src/brand.mjs` 生成 |
+| `crates/atelier-desktop/assets/brand/Atelier.icns` | macOS 应用包的图标 |
+| `crates/atelier-desktop/assets/brand/atelier.ico` | Windows 可执行文件的图标资源，由 `build.rs` 嵌入 |
+| `crates/atelier-desktop/assets/brand/app-icon-512.png` | macOS 上没打包直接运行时的 Dock 图标 |
+
+改图标分两步，先改几何重写 SVG，再重新生成二进制文件：
+
+```bash
+node docs/design/src/brand.mjs
+cargo run -p atelier-desktop --example gen_app_icon
+```
 
 ## 铅笔稿
 
