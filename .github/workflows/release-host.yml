@@ -1,0 +1,292 @@
+name: Release Host (atelier-desktop)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0). Leave empty to use v<workspace.package.version>."
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Build and package without uploading to GitHub Releases"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-host-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+
+jobs:
+  prepare:
+    name: Prepare Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      publish: ${{ steps.meta.outputs.publish }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag and version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, tomllib
+          from pathlib import Path
+
+          with Path("Cargo.toml").open("rb") as fh:
+              ws_ver = tomllib.load(fh)["workspace"]["package"]["version"]
+
+          event = os.environ["EVENT_NAME"]
+          if event == "push":
+              tag = os.environ["REF_NAME"]
+              publish = "true"
+          else:
+              tag = os.environ.get("INPUT_TAG", "").strip() or f"v{ws_ver}"
+              publish = "false" if os.environ.get("INPUT_DRY_RUN", "true").lower() == "true" else "true"
+
+          version = tag[1:] if tag.startswith("v") else tag
+          if not re.match(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$", version):
+              raise SystemExit(f"Tag {tag!r} does not contain a valid SemVer version (parsed: {version!r})")
+
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as out:
+              out.write(f"tag={tag}\n")
+              out.write(f"version={version}\n")
+              out.write(f"publish={publish}\n")
+
+          print(f"Resolved host release: tag={tag}, version={version}, publish={publish}")
+          PY
+
+  build:
+    name: Build Host (${{ matrix.target }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            binary: atelier-desktop.exe
+            also_zip: "true"
+          - os: macos-14
+            target: aarch64-apple-darwin
+            binary: atelier-desktop
+            also_zip: "false"
+          # Cross-compiled on macos-14 using Apple's universal Xcode SDK
+          - os: macos-14
+            target: x86_64-apple-darwin
+            binary: atelier-desktop
+            also_zip: "false"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-host-${{ matrix.target }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Ensure Zstandard backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            command -v zstd >/dev/null 2>&1 || brew install zstd
+          else
+            python -m pip install --disable-pip-version-check zstandard
+          fi
+
+      - name: Build atelier-desktop (--release --locked)
+        shell: bash
+        run: cargo build --release --locked --package atelier-desktop --target "${{ matrix.target }}"
+
+      - name: Optional macOS Apple Developer ID signing (RFC-06 §1.2)
+        if: runner.os == 'macOS'
+        env:
+          APPLE_DEVELOPER_ID_APPLICATION: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin_path="target/${{ matrix.target }}/release/${{ matrix.binary }}"
+          if [ -n "${APPLE_DEVELOPER_ID_APPLICATION}" ]; then
+            echo "Signing ${bin_path} with Apple Developer ID..."
+            codesign --force --options runtime --timestamp \
+              --sign "${APPLE_DEVELOPER_ID_APPLICATION}" "${bin_path}"
+            codesign --verify --strict --verbose=2 "${bin_path}"
+          else
+            echo "APPLE_DEVELOPER_ID_APPLICATION not configured; skipping macOS codesign (ad-hoc build)."
+          fi
+
+      - name: Package host archive & verify binary size budget
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          BINARY: ${{ matrix.binary }}
+          ALSO_ZIP: ${{ matrix.also_zip }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          extra_args=()
+          if [ "$ALSO_ZIP" = "true" ]; then
+            extra_args+=("--also-zip")
+          fi
+          python scripts/package_module.py pack-host \
+            --version "$VERSION" \
+            --target "$TARGET" \
+            --binary "target/${TARGET}/release/${BINARY}" \
+            --binary-name "$BINARY" \
+            --out-dir "dist" \
+            --warn-mb 25.0 \
+            --max-mb 100.0 \
+            --summary-md "summary-${TARGET}.md" \
+            "${extra_args[@]}"
+          cat "summary-${TARGET}.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Package macOS .app bundle & .dmg disk image
+        if: runner.os == 'macOS'
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          BINARY: ${{ matrix.binary }}
+          APPLE_DEVELOPER_ID_APPLICATION: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="dist/dmg-stage-${TARGET}"
+          app_dir="${stage}/Atelier.app"
+          mkdir -p "${app_dir}/Contents/MacOS" "${app_dir}/Contents/Resources"
+          cp "target/${TARGET}/release/${BINARY}" "${app_dir}/Contents/MacOS/Atelier"
+          chmod +x "${app_dir}/Contents/MacOS/Atelier"
+          cp crates/atelier-desktop/assets/brand/Atelier.icns "${app_dir}/Contents/Resources/Atelier.icns"
+          cat > "${app_dir}/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Atelier</string>
+            <key>CFBundleDisplayName</key><string>Atelier</string>
+            <key>CFBundleIdentifier</key><string>io.atelier.desktop</string>
+            <key>CFBundleVersion</key><string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+            <key>CFBundleExecutable</key><string>Atelier</string>
+            <key>CFBundleIconFile</key><string>Atelier</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          if [ -n "${APPLE_DEVELOPER_ID_APPLICATION}" ]; then
+            codesign --force --deep --options runtime --timestamp \
+              --sign "${APPLE_DEVELOPER_ID_APPLICATION}" "${app_dir}"
+          fi
+          ln -s /Applications "${stage}/Applications"
+          dmg_name="Atelier-${VERSION}-${TARGET}.dmg"
+          hdiutil create -volname "Atelier ${VERSION}" -srcfolder "${stage}" -ov -format UDZO "dist/${dmg_name}"
+          rm -rf "${stage}"
+          sha256_line="$(shasum -a 256 "dist/${dmg_name}" | awk '{print $1}')"
+          echo "${sha256_line}  ${dmg_name}" >> "dist/SHA256SUMS-host-${TARGET}.txt"
+
+      - name: Upload built host artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish Host Release
+    needs:
+      - prepare
+      - build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all host artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: host-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Merge SHA-256 checksums and write summary
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PUBLISH: ${{ needs.prepare.outputs.publish }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat release-assets/SHA256SUMS-host-*.txt | LC_ALL=C sort -k2 > release-assets/SHA256SUMS-host.txt
+          rm -f release-assets/SHA256SUMS-host-*.txt
+
+          {
+            echo "## Atelier Host Release (\`${TAG}\`)"
+            echo ""
+            echo "- **Publish to GitHub Releases**: \`${PUBLISH}\`"
+            echo ""
+            echo "| Artifact | Size (bytes) | SHA-256 |"
+            echo "| :--- | ---: | :--- |"
+            while read -r sha fname || [ -n "${fname:-}" ]; do
+              [ -n "$fname" ] || continue
+              size="$(stat -c%s "release-assets/${fname}")"
+              echo "| \`${fname}\` | ${size} | \`${sha}\` |"
+            done < release-assets/SHA256SUMS-host.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload host release bundle as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-release-bundle
+          path: release-assets/
+          if-no-files-found: error
+
+      - name: Ensure GitHub Release exists
+        if: needs.prepare.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" >/dev/null 2>&1 \
+            || gh release create "$TAG" --generate-notes \
+            || gh release view "$TAG" >/dev/null 2>&1
+
+      - name: Upload host assets to GitHub Release
+        if: needs.prepare.outputs.publish == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          files: release-assets/*
+          fail_on_unmatched_files: true

@@ -1,0 +1,337 @@
+name: Release Modules (Sidecars & DB Drivers)
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "modules-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0 or modules-v0.1.0). Leave empty for modules-v<workspace-version>."
+        required: false
+        default: ""
+        type: string
+      modules:
+        description: "Comma-separated module IDs to build, or 'all' for all 10 sidecars."
+        required: false
+        default: "all"
+        type: string
+      dry_run:
+        description: "Dry run (allows unsigned build when signing secret is absent; skips GitHub Release upload)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-modules-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+
+jobs:
+  prepare:
+    name: Prepare Module Release Matrix
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      publish: ${{ steps.meta.outputs.publish }}
+      modules: ${{ steps.meta.outputs.modules }}
+      is_partial: ${{ steps.meta.outputs.is_partial }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve tag, version, and module selection
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_MODULES: ${{ inputs.modules }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, tomllib
+          from pathlib import Path
+
+          ALL_MODULES = [
+              "mod-knowledge",
+              "mod-ssh",
+              "mod-db",
+              "mod-rdp",
+              "drv-sqlite",
+              "drv-postgres",
+              "drv-mysql",
+              "drv-redis",
+              "drv-clickhouse",
+              "drv-mongodb",
+          ]
+
+          with Path("Cargo.toml").open("rb") as fh:
+              ws_ver = tomllib.load(fh)["workspace"]["package"]["version"]
+
+          event = os.environ["EVENT_NAME"]
+          if event == "push":
+              tag = os.environ["REF_NAME"]
+              publish = "true"
+              raw_modules = "all"
+          else:
+              tag = os.environ.get("INPUT_TAG", "").strip() or f"modules-v{ws_ver}"
+              publish = "false" if os.environ.get("INPUT_DRY_RUN", "true").lower() == "true" else "true"
+              raw_modules = os.environ.get("INPUT_MODULES", "all").strip() or "all"
+
+          if tag.startswith("modules-v"):
+              version = tag[len("modules-v"):]
+          elif tag.startswith("v"):
+              version = tag[1:]
+          else:
+              version = tag
+
+          if not re.match(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$", version):
+              raise SystemExit(f"Tag {tag!r} does not contain a valid SemVer version (parsed: {version!r})")
+
+          if raw_modules.lower() == "all":
+              selected = list(ALL_MODULES)
+          else:
+              selected = [m.strip() for m in raw_modules.split(",") if m.strip()]
+              unknown = [m for m in selected if m not in ALL_MODULES]
+              if unknown:
+                  raise SystemExit(f"Unknown module IDs: {unknown}. Valid modules: {ALL_MODULES}")
+              if not selected:
+                  raise SystemExit("No modules selected.")
+
+          is_partial = "false" if set(selected) == set(ALL_MODULES) else "true"
+
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as out:
+              out.write(f"tag={tag}\n")
+              out.write(f"version={version}\n")
+              out.write(f"publish={publish}\n")
+              out.write(f"modules={' '.join(selected)}\n")
+              out.write(f"is_partial={is_partial}\n")
+
+          print(f"Resolved modules release: tag={tag}, version={version}, publish={publish}, modules={selected}")
+          PY
+
+      - name: Verify Ed25519 signing secret is present for published releases
+        env:
+          PUBLISH: ${{ steps.meta.outputs.publish }}
+          SIGNING_KEY: ${{ secrets.ATELIER_ED25519_PRIVATE_KEY_B64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$PUBLISH" = "true" ] && [ -z "${SIGNING_KEY}" ]; then
+            echo "::error::Secret ATELIER_ED25519_PRIVATE_KEY_B64 is required for real module releases. Generate one with: python3 scripts/package_module.py keygen"
+            exit 1
+          fi
+          if [ "$PUBLISH" != "true" ] && [ -z "${SIGNING_KEY}" ]; then
+            echo "::warning::ATELIER_ED25519_PRIVATE_KEY_B64 is unset; dry-run will produce unsigned artifacts."
+          fi
+
+  build:
+    name: Build & Sign Sidecars (${{ matrix.target }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: ".exe"
+          - os: macos-14
+            target: aarch64-apple-darwin
+            ext: ""
+          # Cross-compiled on macos-14 using Apple's universal Xcode SDK
+          - os: macos-14
+            target: x86_64-apple-darwin
+            ext: ""
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-modules-${{ matrix.target }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Ensure Zstandard backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            command -v zstd >/dev/null 2>&1 || brew install zstd
+          else
+            python -m pip install --disable-pip-version-check zstandard
+          fi
+
+      - name: Build selected Sidecar binaries (--release --locked)
+        env:
+          MODULES: ${{ needs.prepare.outputs.modules }}
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg_args=()
+          for mod_id in $MODULES; do
+            pkg_args+=("-p" "$mod_id")
+          done
+          cargo build --release --locked --target "$TARGET" "${pkg_args[@]}"
+
+      - name: Package (.tar.zst), SHA-256 hash, and Ed25519 sign modules
+        env:
+          MODULES: ${{ needs.prepare.outputs.modules }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PUBLISH: ${{ needs.prepare.outputs.publish }}
+          TARGET: ${{ matrix.target }}
+          BIN_EXT: ${{ matrix.ext }}
+          ATELIER_ED25519_PRIVATE_KEY_B64: ${{ secrets.ATELIER_ED25519_PRIVATE_KEY_B64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          extra_args=()
+          if [ "$PUBLISH" != "true" ]; then
+            extra_args+=("--allow-unsigned")
+          fi
+
+          for mod_id in $MODULES; do
+            bin_name="${mod_id}${BIN_EXT}"
+            bin_path="target/${TARGET}/release/${bin_name}"
+            python scripts/package_module.py pack \
+              --module-id "$mod_id" \
+              --version "$VERSION" \
+              --target "$TARGET" \
+              --binary "$bin_path" \
+              --binary-name "$bin_name" \
+              --repo "$GITHUB_REPOSITORY" \
+              --tag "$TAG" \
+              --out-dir "dist" \
+              --archive-dir "dist/archives" \
+              --meta-dir "dist/meta" \
+              "${extra_args[@]}"
+          done
+
+      - name: Upload packaged sidecars & metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: modules-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Assemble Registry, Verify Signatures & Publish
+    needs:
+      - prepare
+      - build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install zstandard for archive verification
+        shell: bash
+        run: python -m pip install --disable-pip-version-check zstandard
+
+      - name: Download all platform module artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: modules-*
+          path: collected
+          merge-multiple: true
+
+      - name: Generate registry.json & SHA256SUMS.txt
+        env:
+          IS_PARTIAL: ${{ needs.prepare.outputs.is_partial }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          cp collected/archives/*.tar.zst release-assets/
+
+          extra_args=()
+          if [ "$IS_PARTIAL" = "true" ]; then
+            extra_args+=("--allow-partial")
+          fi
+
+          python scripts/package_module.py build-registry \
+            --meta-dir collected/meta \
+            --output release-assets/registry.json \
+            --host-api "^1.0" \
+            --sha256sums release-assets/SHA256SUMS.txt \
+            --summary-md summary.md \
+            "${extra_args[@]}"
+
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify registry.json schema, SHA-256, Zip-Slip safety, and Ed25519 signatures
+        env:
+          PUBLISH: ${{ needs.prepare.outputs.publish }}
+          ATELIER_ED25519_PRIVATE_KEY_B64: ${{ secrets.ATELIER_ED25519_PRIVATE_KEY_B64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          verify_args=(
+            "--registry" "release-assets/registry.json"
+            "--artifacts-dir" "release-assets"
+          )
+          if [ -n "${ATELIER_ED25519_PRIVATE_KEY_B64}" ]; then
+            verify_args+=("--derive-pubkey-from-private-env" "ATELIER_ED25519_PRIVATE_KEY_B64")
+          fi
+          if [ "$PUBLISH" = "true" ]; then
+            verify_args+=("--require-signature")
+          fi
+          python scripts/package_module.py verify "${verify_args[@]}"
+
+      - name: Upload registry.json & SHA256SUMS.txt as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: registry-bundle
+          path: |
+            release-assets/registry.json
+            release-assets/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Ensure GitHub Release exists
+        if: needs.prepare.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" >/dev/null 2>&1 \
+            || gh release create "$TAG" --generate-notes \
+            || gh release view "$TAG" >/dev/null 2>&1
+
+      - name: Publish sidecar archives, SHA256SUMS.txt, and registry.json to GitHub Release
+        if: needs.prepare.outputs.publish == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          files: release-assets/*
+          fail_on_unmatched_files: true
