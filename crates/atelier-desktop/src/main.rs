@@ -10,10 +10,12 @@ mod ui;
 mod views;
 
 use app::{
-    AtelierApp, CloseOverlay, DbCompletionApply, DbCompletionNext, DbCompletionPrev, DbRunSql,
-    OpenSettings, PaletteMoveDown, PaletteMoveUp, RdpCanvasShiftTab, RdpCanvasTab, SaveDocument,
-    SshCanvasShiftTab, SshCanvasTab, SshComposeSend, SshHistoryNext, SshHistoryPrev, SshSearch,
-    ToggleCommandPalette, ToggleSidebar, ToggleSplit,
+    AtelierApp, CloseActiveTab, CloseOverlay, DbCompletionApply, DbCompletionDismiss,
+    DbCompletionNext, DbCompletionPrev, DbRunSql, DevToolRun, KnowledgeFindInDoc,
+    KnowledgeToggleBold, NextTab, OpenSettings, PaletteMoveDown, PaletteMoveUp, PrevTab,
+    RdpCanvasShiftTab, RdpCanvasTab, SaveDocument, SshCanvasShiftTab, SshCanvasTab,
+    SshComposeSend, SshHistoryNext, SshHistoryPrev, SshSearch, ToggleCommandPalette,
+    ToggleSidebar, ToggleSplit,
 };
 use atelier_host_core::{AppPaths, HostConfig, HostEngine};
 use gpui::*;
@@ -45,30 +47,85 @@ fn main() {
             theme::apply_atelier_theme(dark_mode, None, cx);
 
             // RFC-06 Terminal Passthrough compliant shortcuts:
-            // macOS uses Cmd combinations; Windows/Linux uses Ctrl+Shift to avoid hijacking terminal Ctrl+K / Ctrl+B / Ctrl+F.
+            // macOS uses Cmd combinations; Windows/Linux uses Ctrl+Shift to avoid hijacking terminal Ctrl+K / Ctrl+B / Ctrl+F / Ctrl+W.
             #[cfg(target_os = "macos")]
-            let (palette_key, sidebar_key, split_key, settings_key, save_key, ssh_send_key, ssh_find_key) =
-                ("cmd-k", "cmd-b", "cmd-\\", "cmd-,", "cmd-s", "cmd-enter", "cmd-f");
+            let (
+                palette_key,
+                sidebar_key,
+                split_key,
+                settings_key,
+                save_key,
+                close_tab_key,
+                ssh_send_key,
+                find_key,
+                bold_key,
+            ) = (
+                "cmd-k",
+                "cmd-b",
+                "cmd-\\",
+                "cmd-,",
+                "cmd-s",
+                "cmd-w",
+                "cmd-enter",
+                "cmd-f",
+                "cmd-b",
+            );
             #[cfg(not(target_os = "macos"))]
-            let (palette_key, sidebar_key, split_key, settings_key, save_key, ssh_send_key, ssh_find_key) =
-                ("ctrl-shift-k", "ctrl-shift-b", "ctrl-shift-\\", "ctrl-,", "ctrl-s", "ctrl-enter", "ctrl-shift-f");
+            let (
+                palette_key,
+                sidebar_key,
+                split_key,
+                settings_key,
+                save_key,
+                close_tab_key,
+                ssh_send_key,
+                find_key,
+                bold_key,
+            ) = (
+                "ctrl-shift-k",
+                "ctrl-shift-b",
+                "ctrl-shift-\\",
+                "ctrl-,",
+                "ctrl-s",
+                "ctrl-shift-w",
+                "ctrl-enter",
+                "ctrl-shift-f",
+                "ctrl-b",
+            );
 
             cx.bind_keys([
-                KeyBinding::new(palette_key, ToggleCommandPalette, None),
-                KeyBinding::new(sidebar_key, ToggleSidebar, None),
-                KeyBinding::new(split_key, ToggleSplit, None),
-                KeyBinding::new(settings_key, OpenSettings, None),
+                // Scoped to AtelierShell so independent RDP windows never lose shortcuts to the host shell.
+                KeyBinding::new(palette_key, ToggleCommandPalette, Some("AtelierShell")),
+                KeyBinding::new(sidebar_key, ToggleSidebar, Some("AtelierShell")),
+                KeyBinding::new(split_key, ToggleSplit, Some("AtelierShell")),
+                KeyBinding::new(settings_key, OpenSettings, Some("AtelierShell")),
+                KeyBinding::new(close_tab_key, CloseActiveTab, Some("AtelierShell")),
+                KeyBinding::new("ctrl-tab", NextTab, Some("AtelierShell")),
+                KeyBinding::new("ctrl-shift-tab", PrevTab, Some("AtelierShell")),
                 KeyBinding::new(save_key, SaveDocument, Some("KnowledgeWorkspace")),
+                KeyBinding::new(find_key, KnowledgeFindInDoc, Some("KnowledgeWorkspace")),
+                KeyBinding::new(bold_key, KnowledgeToggleBold, Some("KnowledgeEditor > Input")),
+                KeyBinding::new(bold_key, KnowledgeToggleBold, Some("KnowledgeEditor")),
                 KeyBinding::new(ssh_send_key, SshComposeSend, Some("SshCompose > Input")),
                 KeyBinding::new(ssh_send_key, SshComposeSend, Some("SshCompose")),
                 KeyBinding::new(ssh_send_key, DbRunSql, Some("DbSqlEditor > Input")),
                 KeyBinding::new(ssh_send_key, DbRunSql, Some("DbSqlEditor")),
+                KeyBinding::new(ssh_send_key, DbRunSql, Some("DbSqlEditorCompletion > Input")),
+                KeyBinding::new(ssh_send_key, DbRunSql, Some("DbSqlEditorCompletion")),
+                KeyBinding::new(ssh_send_key, DevToolRun, Some("DevToolsWorkspace > Input")),
+                KeyBinding::new(ssh_send_key, DevToolRun, Some("DevToolsWorkspace")),
+                // Standard SQL completion navigation (ONLY active when floating completion popup is open!)
+                KeyBinding::new("down", DbCompletionNext, Some("DbSqlEditorCompletion > Input")),
+                KeyBinding::new("up", DbCompletionPrev, Some("DbSqlEditorCompletion > Input")),
+                KeyBinding::new("tab", DbCompletionApply, Some("DbSqlEditorCompletion > Input")),
+                KeyBinding::new("enter", DbCompletionApply, Some("DbSqlEditorCompletion > Input")),
+                KeyBinding::new("escape", DbCompletionDismiss, Some("DbSqlEditorCompletion > Input")),
                 KeyBinding::new("alt-down", DbCompletionNext, Some("DbSqlEditor > Input")),
                 KeyBinding::new("alt-up", DbCompletionPrev, Some("DbSqlEditor > Input")),
                 KeyBinding::new("alt-enter", DbCompletionApply, Some("DbSqlEditor > Input")),
                 KeyBinding::new("alt-up", SshHistoryPrev, Some("SshCompose > Input")),
                 KeyBinding::new("alt-down", SshHistoryNext, Some("SshCompose > Input")),
-                KeyBinding::new(ssh_find_key, SshSearch, Some("SshWorkspace")),
+                KeyBinding::new(find_key, SshSearch, Some("SshWorkspace")),
                 KeyBinding::new("up", PaletteMoveUp, Some("CommandPalette > Input")),
                 KeyBinding::new("down", PaletteMoveDown, Some("CommandPalette > Input")),
                 KeyBinding::new("up", PaletteMoveUp, Some("CommandPalette")),
@@ -77,7 +134,7 @@ fn main() {
                 KeyBinding::new("shift-tab", SshCanvasShiftTab, Some("SshTerminalCanvas")),
                 KeyBinding::new("tab", RdpCanvasTab, Some("RdpCanvas")),
                 KeyBinding::new("shift-tab", RdpCanvasShiftTab, Some("RdpCanvas")),
-                KeyBinding::new("escape", CloseOverlay, None),
+                KeyBinding::new("escape", CloseOverlay, Some("AtelierShell")),
             ]);
 
             let win_w = config.window_layout.width.clamp(960.0, 2560.0);

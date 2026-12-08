@@ -15,23 +15,27 @@
 //! - SFTP Sidebar (OSC 7 follow) / Dual-Pane switcher (`SftpRemoteClient` `list_dir`, `< 5 MiB` remote
 //!   config editor with `mtime` optimistic lock, `TransferQueue`) + Zmodem (`rz`/`sz`) banner.
 
-use crate::app::{AtelierApp, SshCanvasShiftTab, SshCanvasTab};
+use crate::app::{AtelierApp, ResizeTarget, SshCanvasShiftTab, SshCanvasTab};
 use crate::icons::{Icon, icon_14, icon_16};
 use crate::theme::{AtelierPalette, dim, mono_font_family};
 use crate::ui::{
-    BtnKind, RowLeading, bare_textarea, chip_btn, cycle_project_id, env_badge, icon_btn, kbd,
-    kbd_on_pri, pencil_label, prod_tick, seg_container, seg_item, select_btn, sidebar_filter_box,
-    sidebar_group, sidebar_project_filter_row, sidebar_row, sidebar_row2, status_dot,
-    toggle_switch, toolbar, v3_btn, v3_input_sm,
+    self, BtnKind, DropdownItem, RowLeading, bare_textarea, browse_icon_btn, chip_btn, env_badge,
+    icon_btn_tip, kbd, kbd_on_pri, pencil_label, prod_tick, seg_container, seg_item,
+    sidebar_filter_box, sidebar_group, sidebar_project_filter_row, sidebar_row, sidebar_row2,
+    status_dot, toggle_switch, toolbar, v3_btn, v3_input_sm, v3_textarea,
 };
 use atelier_ai::RemoteAiClient;
 use atelier_host_core::{AppPaths, project_matches};
-use atelier_protocol::PermissionScope;
+use atelier_protocol::{EnvironmentLevel, PermissionScope};
 use atelier_vault::{SecretScope, SecretValue, VaultManager};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::input::{InputEvent, InputState};
+use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
+use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{h_flex, v_flex};
+use std::cell::Cell;
+use std::rc::Rc;
 use mod_knowledge::index::sanitize_filename;
 use mod_knowledge::model::KnowledgeKind;
 use mod_ssh::{
@@ -248,6 +252,16 @@ impl TerminalTab {
         }
     }
 
+    pub fn alt_screen_mode(&self) -> bool {
+        match &self.backend {
+            TerminalBackend::Local(sess) => sess.alt_screen_mode(),
+            TerminalBackend::Remote { emu, .. } => emu
+                .lock()
+                .map(|e| e.alt_screen_mode())
+                .unwrap_or(false),
+        }
+    }
+
     pub fn is_alive(&self) -> bool {
         match &self.backend {
             TerminalBackend::Local(sess) => sess.is_alive(),
@@ -419,6 +433,133 @@ pub enum SshAsyncEvent {
     },
 }
 
+/// Native OS IME bridge for the SSH terminal canvas so macOS/Windows CJK input methods
+/// compose right at the terminal cursor and commit directly into the active PTY.
+pub struct SshImeBridge {
+    pub app: WeakEntity<AtelierApp>,
+    pub marked_text: String,
+    pub cursor_bounds: Rc<Cell<Bounds<Pixels>>>,
+}
+
+impl SshImeBridge {
+    pub fn new(app: WeakEntity<AtelierApp>, cursor_bounds: Rc<Cell<Bounds<Pixels>>>) -> Self {
+        Self {
+            app,
+            marked_text: String::new(),
+            cursor_bounds,
+        }
+    }
+
+    pub fn has_marked_text(&self) -> bool {
+        !self.marked_text.is_empty()
+    }
+}
+
+impl EntityInputHandler for SshImeBridge {
+    fn text_for_range(
+        &mut self,
+        _range_utf16: std::ops::Range<usize>,
+        adjusted_range: &mut Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let len = self.marked_text.encode_utf16().count();
+        *adjusted_range = Some(0..len);
+        Some(self.marked_text.clone())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let len = self.marked_text.encode_utf16().count();
+        Some(UTF16Selection {
+            range: len..len,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        if self.marked_text.is_empty() {
+            None
+        } else {
+            Some(0..self.marked_text.encode_utf16().count())
+        }
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.marked_text.is_empty() {
+            self.marked_text.clear();
+            let _ = self.app.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range_utf16: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked_text.clear();
+        if !new_text.is_empty() {
+            let committed = new_text.to_string();
+            let _ = self.app.update(cx, |app, cx| {
+                app.ssh.clear_term_selection();
+                app.ssh.send_canvas_sequence(&committed);
+                cx.notify();
+            });
+        } else {
+            let _ = self.app.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range_utf16: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        _new_selected_range_utf16: Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked_text = new_text.to_string();
+        let _ = self.app.update(cx, |_, cx| cx.notify());
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: std::ops::Range<usize>,
+        bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let cb = self.cursor_bounds.get();
+        if cb.size.height > px(0.0) {
+            Some(cb)
+        } else {
+            Some(Bounds::new(
+                point(bounds.origin.x + px(24.0), bounds.origin.y + px(36.0)),
+                size(px(8.0), px(20.0)),
+            ))
+        }
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.marked_text.encode_utf16().count())
+    }
+}
+
 pub struct SshViewState {
     pub assets_path: PathBuf,
     pub known_hosts_path: PathBuf,
@@ -446,6 +587,7 @@ pub struct SshViewState {
     pub gw_legacy_algos: bool,
     pub gw_disable_probe: bool,
     pub gw_form_error: Option<String>,
+    pub confirm_delete_gw_id: Option<String>,
     pub tools_drawer_open: bool,
     pub tunnel_rhost_input: Entity<InputState>,
     pub tunnel_rport_input: Entity<InputState>,
@@ -460,16 +602,27 @@ pub struct SshViewState {
     pub new_host_auth_method: AuthMethod,
     pub new_host_secret_id_input: Entity<InputState>,
     pub new_host_secret_value_input: Entity<InputState>,
+    pub new_host_private_key_input: Entity<InputState>,
     pub new_host_ai_exclude: bool,
     pub portal_uri_input: Entity<InputState>,
 
-    // Terminal sessions, broadcast, search, TOFU & dual-pane compare
+    // Terminal sessions, mouse text selection, native IME, broadcast, search, TOFU & dual-pane compare
     pub tabs: Vec<TerminalTab>,
     pub active_tab_id: Option<String>,
     pub confirm_close_tab_id: Option<String>,
     pub pending_tofu: Option<PendingTofuHostKey>,
     pub dual_pane: bool,
     pub secondary_tab_idx: Option<usize>,
+    pub term_sel_tab_id: Option<String>,
+    pub term_sel_anchor: Option<(usize, usize)>,
+    pub term_sel_cursor: Option<(usize, usize)>,
+    pub term_sel_dragging: bool,
+    pub term_canvas_origin: Rc<Cell<Point<Pixels>>>,
+    pub term_cursor_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub term_cell_w: Rc<Cell<f32>>,
+    pub term_wheel_accum: f32,
+    pub term_ime: Entity<SshImeBridge>,
+    pub compose_collapsed: bool,
     pub search_open: bool,
     pub search_input: Entity<InputState>,
     pub search_match_idx: usize,
@@ -510,6 +663,7 @@ pub struct SshViewState {
     pub sftp_chmod_target: Option<String>,
     pub sftp_chmod_input: Entity<InputState>,
     pub remote_entries: Vec<SftpEntry>,
+    pub sftp_selected_remote_path: Option<String>,
     pub sftp_busy: bool,
     pub sftp_status: String,
     pub sftp_status_is_error: bool,
@@ -589,7 +743,12 @@ impl SshViewState {
         let new_host_secret_value_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder("或直接输入密码 / 私钥内容存入保险库")
+                .placeholder("直接输入登录密码存入保险库")
+        });
+        let new_host_private_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .multi_line(true)
+                .placeholder("粘贴 OpenSSH / PEM 私钥内容，或点击上方「从私钥文件导入」")
         });
         let gw_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("网关名称"));
@@ -844,6 +1003,12 @@ impl SshViewState {
         let zmodem_download_dir = paths.data_dir.join("downloads");
         let zmodem_session = ZmodemSession::new_receiver(&zmodem_download_dir);
         let (diagnose_tx, diagnose_rx) = std::sync::mpsc::channel();
+        let term_canvas_origin = Rc::new(Cell::new(point(px(0.0), px(0.0))));
+        let term_cursor_bounds = Rc::new(Cell::new(Bounds::default()));
+        let term_cell_w = Rc::new(Cell::new(8.0f32));
+        let app_weak_ime = cx.entity().downgrade();
+        let cursor_bounds_for_ime = term_cursor_bounds.clone();
+        let term_ime = cx.new(move |_| SshImeBridge::new(app_weak_ime, cursor_bounds_for_ime));
 
         Self {
             assets_path,
@@ -870,6 +1035,7 @@ impl SshViewState {
             gw_legacy_algos: true,
             gw_disable_probe: true,
             gw_form_error: None,
+            confirm_delete_gw_id: None,
             tools_drawer_open: false,
             tunnel_rhost_input,
             tunnel_rport_input,
@@ -884,6 +1050,7 @@ impl SshViewState {
             new_host_auth_method: AuthMethod::VaultPassword,
             new_host_secret_id_input,
             new_host_secret_value_input,
+            new_host_private_key_input,
             new_host_ai_exclude: false,
             portal_uri_input,
             tabs: Vec::new(),
@@ -892,6 +1059,16 @@ impl SshViewState {
             pending_tofu: None,
             dual_pane: false,
             secondary_tab_idx: None,
+            term_sel_tab_id: None,
+            term_sel_anchor: None,
+            term_sel_cursor: None,
+            term_sel_dragging: false,
+            term_canvas_origin,
+            term_cursor_bounds,
+            term_cell_w,
+            term_wheel_accum: 0.0,
+            term_ime,
+            compose_collapsed: false,
             search_open: false,
             search_input,
             search_match_idx: 0,
@@ -930,6 +1107,7 @@ impl SshViewState {
             sftp_chmod_target: None,
             sftp_chmod_input,
             remote_entries: Vec::new(),
+            sftp_selected_remote_path: None,
             sftp_busy: false,
             sftp_status: "连接远程主机后可浏览与编辑文件".into(),
             sftp_status_is_error: false,
@@ -1040,12 +1218,98 @@ impl SshViewState {
     pub fn clear_sensitive_inputs(&mut self, window: &mut Window, cx: &mut Context<AtelierApp>) {
         self.new_host_secret_value_input
             .update(cx, |i, cx| i.set_value(String::new(), window, cx));
+        self.new_host_private_key_input
+            .update(cx, |i, cx| i.set_value(String::new(), window, cx));
         self.portal_uri_input
             .update(cx, |i, cx| i.set_value(String::new(), window, cx));
         self.compose_secret_input
             .update(cx, |i, cx| i.set_value(String::new(), window, cx));
         self.mfa_input
             .update(cx, |i, cx| i.set_value(String::new(), window, cx));
+    }
+
+    pub fn clear_term_selection(&mut self) {
+        self.term_sel_anchor = None;
+        self.term_sel_cursor = None;
+        self.term_sel_dragging = false;
+    }
+
+    /// Returns ordered `(start_row, start_col)..=(end_row, end_col)` if a non-empty selection
+    /// belongs to `tab_id`.
+    pub fn normalized_term_selection(&self, tab_id: &str) -> Option<((usize, usize), (usize, usize))> {
+        if self.term_sel_tab_id.as_deref() != Some(tab_id) {
+            return None;
+        }
+        let a = self.term_sel_anchor?;
+        let b = self.term_sel_cursor?;
+        if a == b {
+            return None;
+        }
+        if a <= b { Some((a, b)) } else { Some((b, a)) }
+    }
+
+    /// Extracts the exact mouse-selected text across one or more terminal rows.
+    pub fn extract_selected_terminal_text(&self, tab: &TerminalTab) -> Option<String> {
+        let ((r0, c0), (r1, c1)) = self.normalized_term_selection(&tab.id)?;
+        let max_hist = tab.history_lines.len().min(2000);
+        let snap = tab.snapshot_with_history(max_hist);
+        let mut out = String::new();
+        for row in r0..=r1 {
+            let Some(line) = snap.lines.get(row) else {
+                continue;
+            };
+            if row > r0 {
+                out.push('\n');
+            }
+            let start_c = if row == r0 { c0 } else { 0 };
+            let end_c = if row == r1 { c1 } else { usize::MAX };
+            let bs = visual_col_to_byte_idx(line, start_c);
+            let be = if end_c == usize::MAX {
+                line.trim_end().len()
+            } else {
+                visual_col_to_byte_idx(line, end_c)
+            };
+            if bs < be && be <= line.len() {
+                out.push_str(&line[bs..be]);
+            }
+        }
+        if out.is_empty() { None } else { Some(out) }
+    }
+
+    pub fn copy_term_selection(&mut self, cx: &mut Context<AtelierApp>) -> bool {
+        let selected = self
+            .active_tab()
+            .and_then(|t| self.extract_selected_terminal_text(t));
+        if let Some(text) = selected {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.status_msg = "已复制选中终端文本".into();
+            return true;
+        }
+        false
+    }
+
+    pub fn delete_gateway_by_id(&mut self, gw_id: &str) {
+        let name = self
+            .store
+            .gateways
+            .iter()
+            .find(|g| g.id == gw_id)
+            .map(|g| g.name.clone())
+            .unwrap_or_else(|| gw_id.to_string());
+        self.store.gateways.retain(|g| g.id != gw_id);
+        for h in &mut self.store.hosts {
+            if h.gateway_id.as_deref() == Some(gw_id) {
+                h.gateway_id = None;
+            }
+        }
+        if self.new_host_gateway_id.as_deref() == Some(gw_id) {
+            self.new_host_gateway_id = None;
+        }
+        self.gateway_drawer_id = None;
+        self.confirm_delete_gw_id = None;
+        self.gw_form_error = None;
+        let _ = self.store.save(&self.assets_path);
+        self.status_msg = format!("已删除堡垒机网关「{name}」");
     }
 
     /// Switches active terminal tab and cleanly isolates per-tab SFTP, AI Diagnose, Search, and Confirm states.
@@ -1356,32 +1620,6 @@ impl SshViewState {
             .position(|t| Some(t.id.as_str()) != active_id)
     }
 
-    /// Cycles the secondary comparison pane to the next non-active terminal tab.
-    pub fn cycle_secondary_tab(&mut self) {
-        if self.tabs.len() < 2 {
-            self.secondary_tab_idx = None;
-            return;
-        }
-        let active_id = self.active_tab_id.as_deref();
-        let candidates: Vec<usize> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| Some(t.id.as_str()) != active_id)
-            .map(|(i, _)| i)
-            .collect();
-        if candidates.is_empty() {
-            self.secondary_tab_idx = None;
-            return;
-        }
-        let current = self.resolved_secondary_tab_index();
-        let next = match current.and_then(|c| candidates.iter().position(|&i| i == c)) {
-            Some(pos) => candidates[(pos + 1) % candidates.len()],
-            None => candidates[0],
-        };
-        self.secondary_tab_idx = Some(next);
-    }
-
     pub fn toggle_broadcast_mode(&mut self) {
         let next = !self.broadcast.is_enabled();
         self.pending_confirm = None;
@@ -1503,6 +1741,8 @@ impl SshViewState {
             .update(cx, |i, cx| i.set_value(String::new(), window, cx));
         self.new_host_secret_value_input
             .update(cx, |i, cx| i.set_value(String::new(), window, cx));
+        self.new_host_private_key_input
+            .update(cx, |i, cx| i.set_value(String::new(), window, cx));
         self.add_host_open = true;
         self.new_host_name_input
             .update(cx, |i, cx| i.focus(window, cx));
@@ -1551,6 +1791,8 @@ impl SshViewState {
         self.new_host_secret_id_input
             .update(cx, |i, cx| i.set_value(sec_id, window, cx));
         self.new_host_secret_value_input
+            .update(cx, |i, cx| i.set_value(String::new(), window, cx));
+        self.new_host_private_key_input
             .update(cx, |i, cx| i.set_value(String::new(), window, cx));
         self.add_host_open = true;
         self.new_host_name_input
@@ -1922,13 +2164,18 @@ impl SshViewState {
                     };
                     let expected_fp = load_known_host_fp(&known_hosts_path, &target_key);
 
-                    if let Ok(mut g) = emu.lock() {
+                    {
                         let via_note = if is_4a { "（经 4A 网关）" } else { "" };
                         let banner = format!(
                             "\x1b[36m[Atelier]\x1b[0m 正在连接 {target_key}{via_note}...\r\n"
                         );
-                        g.feed_bytes(banner.as_bytes());
-                        bytes_received.fetch_add(banner.len(), Ordering::Relaxed);
+                        if let Some(logger) = &log_result {
+                            let _ = logger.append_output(&banner);
+                        }
+                        if let Ok(mut g) = emu.lock() {
+                            g.feed_bytes(banner.as_bytes());
+                            bytes_received.fetch_add(banner.len(), Ordering::Relaxed);
+                        }
                     }
                     wake.notify_waiters();
 
@@ -1943,7 +2190,7 @@ impl SshViewState {
                     {
                         Ok(s) => s,
                         Err(e) => {
-                            let err_str = e.to_string();
+                            let err_str = format!("{e:#}");
                             // Parse structured TOFU host key challenge (unknown or mismatch)
                             if let Some(challenge) = parse_tofu_error(&sid, &host_clone, &err_str) {
                                 let banner = if challenge.is_mismatch {
@@ -1959,6 +2206,9 @@ impl SshViewState {
                                         challenge.host_port, challenge.observed_fingerprint
                                     )
                                 };
+                                if let Some(logger) = &log_result {
+                                    let _ = logger.append_output(&banner);
+                                }
                                 if let Ok(mut g) = emu.lock() {
                                     g.feed_bytes(banner.as_bytes());
                                 }
@@ -1974,6 +2224,9 @@ impl SshViewState {
                                 return;
                             }
                             let err_line = format!("\r\n\x1b[31m[连接失败]\x1b[0m {err_str}\r\n");
+                            if let Some(logger) = &log_result {
+                                let _ = logger.append_output(&err_line);
+                            }
                             if let Ok(mut g) = emu.lock() {
                                 g.feed_bytes(err_line.as_bytes());
                             }
@@ -1997,12 +2250,22 @@ impl SshViewState {
                     let mut channel = match handle.channel_open_session().await {
                         Ok(ch) => ch,
                         Err(e) => {
+                            let err_str = format!("{e:#}");
+                            let err_line =
+                                format!("\r\n\x1b[31m[连接失败]\x1b[0m 打开终端通道失败：{err_str}\r\n");
+                            if let Some(logger) = &log_result {
+                                let _ = logger.append_output(&err_line);
+                            }
+                            if let Ok(mut g) = emu.lock() {
+                                g.feed_bytes(err_line.as_bytes());
+                            }
+                            bytes_received.fetch_add(err_line.len(), Ordering::Relaxed);
                             alive.store(false, Ordering::Relaxed);
                             push_event(
                                 &events,
                                 SshAsyncEvent::SessionStatus {
                                     session_id: sid.clone(),
-                                    status: format!("打开终端通道失败：{e}"),
+                                    status: format!("打开终端通道失败：{err_str}"),
                                     fingerprint: session.observed_fingerprint.clone(),
                                     shell_ready: Some(false),
                                 },
@@ -2024,12 +2287,22 @@ impl SshViewState {
                         )
                         .await;
                     if let Err(e) = channel.request_shell(true).await {
+                        let err_str = format!("{e:#}");
+                        let err_line =
+                            format!("\r\n\x1b[31m[连接失败]\x1b[0m 启动交互终端失败：{err_str}\r\n");
+                        if let Some(logger) = &log_result {
+                            let _ = logger.append_output(&err_line);
+                        }
+                        if let Ok(mut g) = emu.lock() {
+                            g.feed_bytes(err_line.as_bytes());
+                        }
+                        bytes_received.fetch_add(err_line.len(), Ordering::Relaxed);
                         alive.store(false, Ordering::Relaxed);
                         push_event(
                             &events,
                             SshAsyncEvent::SessionStatus {
                                 session_id: sid.clone(),
-                                status: format!("启动交互终端失败：{e}"),
+                                status: format!("启动交互终端失败：{err_str}"),
                                 fingerprint: session.observed_fingerprint.clone(),
                                 shell_ready: Some(false),
                             },
@@ -2873,12 +3146,20 @@ impl SshViewState {
         window: &mut Window,
         cx: &mut Context<AtelierApp>,
     ) -> bool {
+        if self.term_ime.read(cx).has_marked_text() {
+            return false;
+        }
         let ks = &event.keystroke;
-        // Let macOS Cmd shortcuts and Windows/Linux Ctrl+Shift shortcuts bubble to app shortcuts.
         #[cfg(target_os = "macos")]
         {
             if ks.modifiers.platform {
-                // Handle Cmd+V paste nicely: if multiline or dangerous, place into Compose Bar as draft!
+                if ks.key.eq_ignore_ascii_case("c")
+                    && !ks.modifiers.control
+                    && !ks.modifiers.alt
+                    && self.copy_term_selection(cx)
+                {
+                    return true;
+                }
                 if ks.key.eq_ignore_ascii_case("v")
                     && !ks.modifiers.control
                     && !ks.modifiers.alt
@@ -2895,6 +3176,9 @@ impl SshViewState {
         #[cfg(not(target_os = "macos"))]
         {
             if ks.modifiers.control && ks.modifiers.shift {
+                if ks.key.eq_ignore_ascii_case("c") && self.copy_term_selection(cx) {
+                    return true;
+                }
                 if ks.key.eq_ignore_ascii_case("v")
                     && let Some(item) = cx.read_from_clipboard()
                     && let Some(text) = item.text()
@@ -2907,6 +3191,45 @@ impl SshViewState {
             }
         }
 
+        // Plain printable keys (no Ctrl/Alt/Platform) flow through GPUI's native EntityInputHandler
+        // (`SshImeBridge`) so both ASCII typing and macOS/Windows CJK IME work directly on canvas!
+        let is_control_key = matches!(
+            ks.key.as_str(),
+            "enter"
+                | "return"
+                | "backspace"
+                | "delete"
+                | "escape"
+                | "tab"
+                | "up"
+                | "down"
+                | "left"
+                | "right"
+                | "home"
+                | "end"
+                | "pageup"
+                | "pagedown"
+                | "f1"
+                | "f2"
+                | "f3"
+                | "f4"
+                | "f5"
+                | "f6"
+                | "f7"
+                | "f8"
+                | "f9"
+                | "f10"
+                | "f11"
+                | "f12"
+        );
+        if !is_control_key
+            && !ks.modifiers.control
+            && !ks.modifiers.alt
+            && !ks.modifiers.platform
+        {
+            return false;
+        }
+
         let Some(tab) = self.active_tab() else {
             return false;
         };
@@ -2917,6 +3240,7 @@ impl SshViewState {
         let prompt_line = tab.cursor_line_text();
         let mask_log = looks_like_password_prompt(&prompt_line);
         let _ = tab.send_raw(&seq, mask_log);
+        self.clear_term_selection();
         if let Some(t) = self.active_tab_mut() {
             t.scroll_to_bottom();
         }
@@ -2953,16 +3277,30 @@ impl SshViewState {
             self.status_msg = "已私密粘贴到终端（不落盘日志）".into();
             return;
         }
+        let in_alt_screen = tab.alt_screen_mode();
         let is_multiline = text.contains('\n') || text.contains('\r');
         let is_risky = !matches!(
             self.safety_guard.check_command(text, &tab.env),
             SafetyCheckResult::Safe
         );
-        if is_multiline || is_risky || self.broadcast.is_enabled() {
+        // Inside interactive TUIs (vim/nano/tmux/less), paste directly using bracketed paste
+        // instead of hijacking focus down to the Compose Bar!
+        if in_alt_screen && !self.broadcast.is_enabled() {
+            if tab.bracketed_paste_mode() {
+                let sanitized = text.replace("\x1b[201~", "");
+                let wrapped = format!("\x1b[200~{sanitized}\x1b[201~");
+                let _ = tab.send_raw(&wrapped, false);
+            } else {
+                let _ = tab.send_raw(text, false);
+            }
+            return;
+        }
+        if is_risky || self.broadcast.is_enabled() || (is_multiline && !tab.bracketed_paste_mode())
+        {
+            self.compose_collapsed = false;
             self.fill_compose_bar(text, "剪贴板粘贴", window, cx);
             self.compose_input.update(cx, |i, cx| i.focus(window, cx));
         } else if tab.bracketed_paste_mode() {
-            // Strip any embedded bracketed-paste end sequence to prevent escape injection.
             let sanitized = text.replace("\x1b[201~", "");
             let wrapped = format!("\x1b[200~{sanitized}\x1b[201~");
             let _ = tab.send_raw(&wrapped, false);
@@ -3353,20 +3691,23 @@ impl SshViewState {
     }
 
     pub fn trigger_sftp_download(&mut self, entry: &SftpEntry) {
+        let local_dest = match unique_non_clobbering_path(&self.local_sftp_dir, &entry.name) {
+            Ok(p) => p,
+            Err(err) => {
+                self.sftp_status_is_error = true;
+                self.sftp_status = format!("已拦截不安全下载：{err}");
+                return;
+            }
+        };
+        self.trigger_sftp_download_to(entry, local_dest);
+    }
+
+    pub fn trigger_sftp_download_to(&mut self, entry: &SftpEntry, local_dest: PathBuf) {
         let tx = self.active_tab().and_then(|tab| match &tab.backend {
             TerminalBackend::Remote { cmd_tx, .. } => Some(cmd_tx.clone()),
             TerminalBackend::Local(_) => None,
         });
         if let Some(cmd_tx) = tx {
-            // Security redline: validate filename against traversal & never silently clobber local files!
-            let local_dest = match unique_non_clobbering_path(&self.local_sftp_dir, &entry.name) {
-                Ok(p) => p,
-                Err(err) => {
-                    self.sftp_status_is_error = true;
-                    self.sftp_status = format!("已拦截不安全下载：{err}");
-                    return;
-                }
-            };
             let task_id = self.transfer_queue.enqueue(
                 TransferDirection::Download,
                 local_dest.clone(),
@@ -3376,10 +3717,10 @@ impl SshViewState {
             let _ = cmd_tx.send(RemoteSessionCommand::SftpDownloadText {
                 task_id,
                 remote_path: entry.path.clone(),
-                local_dest,
+                local_dest: local_dest.clone(),
             });
             self.sftp_status_is_error = false;
-            self.sftp_status = format!("已开始后台流式下载：{}", entry.name);
+            self.sftp_status = format!("正在下载 {} → {}", entry.name, local_dest.display());
         }
     }
 
@@ -4074,11 +4415,19 @@ impl AtelierApp {
             .trim()
             .to_string();
         let direct_secret_val = Zeroizing::new(
-            self.ssh
-                .new_host_secret_value_input
-                .read(cx)
-                .value()
-                .to_string(),
+            if self.ssh.new_host_auth_method == AuthMethod::VaultKey {
+                self.ssh
+                    .new_host_private_key_input
+                    .read(cx)
+                    .value()
+                    .to_string()
+            } else {
+                self.ssh
+                    .new_host_secret_value_input
+                    .read(cx)
+                    .value()
+                    .to_string()
+            },
         );
 
         if name.is_empty() || addr.is_empty() {
@@ -5666,7 +6015,17 @@ pub fn render_ssh_sidebar(
             } else {
                 "直连"
             };
-            let row = h_flex()
+            let hid_new_tab = h.id.clone();
+            let hid_split = h.id.clone();
+            let hid_ctx_edit = h.id.clone();
+            let hid_ctx_del = h.id.clone();
+            let hid_ctx_conn = h.id.clone();
+            let live_tab_ctx = live_tab_id.clone();
+            let host_row_grp: SharedString = format!("ssh-h-grp-{}", h.id).into();
+            let app_weak_sb = cx.entity().downgrade();
+
+            let row_inner = h_flex()
+                .group(host_row_grp.clone())
                 .w_full()
                 .items_center()
                 .gap(px(2.0))
@@ -5682,25 +6041,29 @@ pub fn render_ssh_sidebar(
                             active,
                             pal,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.ssh.selected_host_id = Some(hid.clone());
-                            if let Some(tid) = live_tab_id.clone() {
-                                this.ssh.select_tab(tid);
-                            } else {
-                                let vault = this.vault.clone();
-                                let wake = this.wake_notify.clone();
-                                this.ssh.connect_host_by_id(&hid, vault, wake);
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                            // Ignore rapid double/triple-click bursts so a muscle-memory double-click
+                            // never spawns multiple concurrent connections to the same host.
+                            if ev.click_count() > 1 {
+                                return;
                             }
-                            this.navigate_to(crate::app::MainSection::SshSlot, cx);
+                            this.open_ssh_host(&hid, cx);
+                            window.focus(&this.ssh.canvas_focus);
                         })),
                     ),
                 )
                 .child(
-                    icon_btn(
+                    icon_btn_tip(
                         SharedString::from(format!("ssh-h-edit-{}", h.id)),
                         Icon::Pencil,
                         ssh.editing_host_id.as_deref() == Some(h.id.as_str()),
+                        "编辑主机",
+                        None,
                         pal,
+                    )
+                    .when(
+                        ssh.editing_host_id.as_deref() != Some(h.id.as_str()),
+                        |el| el.opacity(0.0).group_hover(host_row_grp, |s| s.opacity(1.0)),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.navigate_to(crate::app::MainSection::SshSlot, cx);
@@ -5708,6 +6071,75 @@ pub fn render_ssh_sidebar(
                         cx.notify();
                     })),
                 );
+            let row = ui::with_context_menu(
+                SharedString::from(format!("ssh-h-ctx-{}", h.id)),
+                row_inner,
+                move |menu, _window, _cx| {
+                    let w1 = app_weak_sb.clone();
+                    let w2 = app_weak_sb.clone();
+                    let w3 = app_weak_sb.clone();
+                    let w4 = app_weak_sb.clone();
+                    let w5 = app_weak_sb.clone();
+                    let h1 = hid_ctx_conn.clone();
+                    let h2 = hid_new_tab.clone();
+                    let h3 = hid_ctx_edit.clone();
+                    let h4 = hid_split.clone();
+                    let h5 = hid_ctx_del.clone();
+                    let primary_lbl = if live_tab_ctx.is_some() {
+                        "切换到已连接终端"
+                    } else {
+                        "连接终端"
+                    };
+                    menu.item(PopupMenuItem::new(primary_lbl).on_click(move |_, window, cx| {
+                        let _ = w1.update(cx, |this, cx| {
+                            this.open_ssh_host(&h1, cx);
+                            window.focus(&this.ssh.canvas_focus);
+                        });
+                    }))
+                    .item(PopupMenuItem::new("新建独立会话标签").on_click(
+                        move |_, window, cx| {
+                            let _ = w2.update(cx, |this, cx| {
+                                let vault = this.vault.clone();
+                                let wake = this.wake_notify.clone();
+                                this.ssh.selected_host_id = Some(h2.clone());
+                                this.ssh.connect_host_by_id(&h2, vault, wake);
+                                this.navigate_to(crate::app::MainSection::SshSlot, cx);
+                                window.focus(&this.ssh.canvas_focus);
+                            });
+                        },
+                    ))
+                    .item(PopupMenuItem::new("在分屏中并排打开").on_click(
+                        move |_, window, cx| {
+                            let _ = w4.update(cx, |this, cx| {
+                                this.open_ssh_host(&h4, cx);
+                                this.config.window_layout.split_right = "ssh".into();
+                                if this.config.window_layout.split_left.eq_ignore_ascii_case("ssh")
+                                {
+                                    this.config.window_layout.split_left = "runbook".into();
+                                }
+                                this.navigate_to(crate::app::MainSection::Split, cx);
+                                window.focus(&this.ssh.canvas_focus);
+                            });
+                        },
+                    ))
+                    .separator()
+                    .item(PopupMenuItem::new("编辑主机配置").on_click(move |_, window, cx| {
+                        let _ = w3.update(cx, |this, cx| {
+                            this.navigate_to(crate::app::MainSection::SshSlot, cx);
+                            this.ssh.open_edit_host_drawer(&h3, window, cx);
+                            cx.notify();
+                        });
+                    }))
+                    .item(PopupMenuItem::new("删除主机...").on_click(move |_, window, cx| {
+                        let _ = w5.update(cx, |this, cx| {
+                            this.navigate_to(crate::app::MainSection::SshSlot, cx);
+                            this.ssh.open_edit_host_drawer(&h5, window, cx);
+                            this.ssh.confirm_delete_host_id = Some(h5.clone());
+                            cx.notify();
+                        });
+                    }))
+                },
+            );
             list = list.child(row);
         }
     }
@@ -5732,9 +6164,10 @@ pub fn render_ssh_sidebar(
                 false,
                 pal,
             )
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(cx.listener(|this, _, window, cx| {
                 this.ssh.spawn_local_terminal();
                 this.navigate_to(crate::app::MainSection::SshSlot, cx);
+                window.focus(&this.ssh.canvas_focus);
             })),
         );
     } else {
@@ -5752,9 +6185,10 @@ pub fn render_ssh_sidebar(
                     active,
                     pal,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     this.ssh.select_tab(tid_cl.clone());
                     this.navigate_to(crate::app::MainSection::SshSlot, cx);
+                    window.focus(&this.ssh.canvas_focus);
                 })),
             );
         }
@@ -5770,7 +6204,7 @@ pub fn render_ssh_sidebar(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
                 .child(list),
         )
         .into_any_element()
@@ -5780,6 +6214,7 @@ pub fn render_ssh_sidebar(
 pub fn render_ssh(
     app: &AtelierApp,
     pal: &AtelierPalette,
+    window: &Window,
     cx: &mut Context<AtelierApp>,
 ) -> AnyElement {
     let ssh = &app.ssh;
@@ -5849,7 +6284,7 @@ pub fn render_ssh(
                             })),
                     )
                     .child(
-                        icon_btn("ssh-single-close-no", Icon::X, false, pal).on_click(cx.listener(
+                        icon_btn_tip("ssh-single-close-no", Icon::X, false, "取消关闭", None, pal).on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.ssh.confirm_close_tab_id = None;
                                 cx.notify();
@@ -5858,7 +6293,7 @@ pub fn render_ssh(
                     )
                 } else {
                     el.child(
-                        icon_btn("ssh-single-close", Icon::X, false, pal).on_click(cx.listener(
+                        icon_btn_tip("ssh-single-close", Icon::X, false, "关闭当前终端会话", None, pal).on_click(cx.listener(
                             move |this, _, _, cx| {
                                 this.ssh.request_close_tab(&tid);
                                 cx.notify();
@@ -5912,8 +6347,9 @@ pub fn render_ssh(
                 .text_color(if active { pal.text_1 } else { pal.text_2 })
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     this.ssh.select_tab(tid.clone());
+                    window.focus(&this.ssh.canvas_focus);
                     cx.notify();
                 }))
                 .when(is_prod, |el| el.child(prod_tick(pal)))
@@ -5960,9 +6396,37 @@ pub fn render_ssh(
         top_bar = top_bar.child(sess_row);
     }
 
+    let find_kbd = if cfg!(target_os = "macos") {
+        "⌘F"
+    } else {
+        "⌃⇧F"
+    };
     top_bar = top_bar
         .child(
-            icon_btn("ssh-tb-search", Icon::Search, ssh.search_open, pal).on_click(cx.listener(
+            icon_btn_tip(
+                "ssh-tb-new-local",
+                Icon::Plus,
+                false,
+                "新建本机终端会话",
+                None,
+                pal,
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.ssh.spawn_local_terminal();
+                window.focus(&this.ssh.canvas_focus);
+                cx.notify();
+            })),
+        )
+        .child(
+            icon_btn_tip(
+                "ssh-tb-search",
+                Icon::Search,
+                ssh.search_open,
+                "搜索终端输出",
+                Some(find_kbd),
+                pal,
+            )
+            .on_click(cx.listener(
                 |this, _, window, cx| {
                     this.ssh.search_open = !this.ssh.search_open;
                     if this.ssh.search_open {
@@ -6048,7 +6512,15 @@ pub fn render_ssh(
             })),
         )
         .child(
-            icon_btn("ssh-tb-more", Icon::MoreHorizontal, ssh.more_menu_open, pal).on_click(
+            icon_btn_tip(
+                "ssh-tb-more",
+                Icon::MoreHorizontal,
+                ssh.more_menu_open,
+                "更多终端操作（双终端、字号、高亮、导入）",
+                None,
+                pal,
+            )
+            .on_click(
                 cx.listener(|this, _, _, cx| {
                     this.ssh.more_menu_open = !this.ssh.more_menu_open;
                     cx.notify();
@@ -6129,7 +6601,7 @@ pub fn render_ssh(
                         .child(counter_text),
                 )
                 .child(
-                    icon_btn("ssh-search-prev", Icon::ChevronUp, false, pal).on_click(
+                    icon_btn_tip("ssh-search-prev", Icon::ChevronUp, false, "上一处匹配", None, pal).on_click(
                         cx.listener(move |this, _, _, cx| {
                             this.ssh.step_search_match(&q_prev, false);
                             cx.notify();
@@ -6137,7 +6609,7 @@ pub fn render_ssh(
                     ),
                 )
                 .child(
-                    icon_btn("ssh-search-next", Icon::ChevronDown, false, pal).on_click(
+                    icon_btn_tip("ssh-search-next", Icon::ChevronDown, false, "下一处匹配", None, pal).on_click(
                         cx.listener(move |this, _, _, cx| {
                             this.ssh.step_search_match(&q_next, true);
                             cx.notify();
@@ -6146,7 +6618,7 @@ pub fn render_ssh(
                 )
                 .child(div().flex_1())
                 .child(
-                    icon_btn("ssh-search-close", Icon::X, false, pal).on_click(cx.listener(
+                    icon_btn_tip("ssh-search-close", Icon::X, false, "关闭搜索", Some("Esc"), pal).on_click(cx.listener(
                         |this, _, window, cx| {
                             this.ssh.search_open = false;
                             window.focus(&this.ssh.canvas_focus);
@@ -6473,6 +6945,24 @@ pub fn render_ssh(
                                     .child(v3_input_sm(&ssh.zmodem_upload_input, pal.bg_1, true)),
                             )
                             .child(
+                                browse_icon_btn("zmodem-browse-rz", "选择本地文件通过 Zmodem 发送", pal)
+                                    .on_click(cx.listener(|_this, _, window, cx| {
+                                        ui::pick_file_for(
+                                            "选择待发送文件 (Zmodem rz)",
+                                            window,
+                                            cx,
+                                            |this, path, window, cx| {
+                                                let p = path.display().to_string();
+                                                this.ssh
+                                                    .zmodem_upload_input
+                                                    .update(cx, |i, cx| i.set_value(p, window, cx));
+                                                this.ssh.zmodem_start_send(window, cx);
+                                                cx.notify();
+                                            },
+                                        );
+                                    })),
+                            )
+                            .child(
                                 v3_btn(
                                     "zmodem-send-rz",
                                     "发送文件 (rz)",
@@ -6580,7 +7070,7 @@ pub fn render_ssh(
             .border_1()
             .border_color(pal.line_2)
             .shadow_lg()
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
@@ -6842,6 +7332,13 @@ pub fn render_ssh(
         None
     };
 
+    let has_modal_drawer = diagnose_drawer.is_some()
+        || add_host_drawer.is_some()
+        || portal_drawer.is_some()
+        || gateway_drawer.is_some()
+        || import_drawer.is_some()
+        || tools_drawer.is_some();
+
     // Anchor right-side overlay drawers strictly inside the terminal workspace below all top strips
     // so Broadcast `停止广播`, Search, TOFU, MFA, and Zmodem controls are NEVER obstructed!
     let body_stage = v_flex()
@@ -6855,8 +7352,23 @@ pub fn render_ssh(
             true,
             &active_search_matches,
             pal,
+            window,
             cx,
         ))
+        .when(has_modal_drawer, |el| {
+            el.child(
+                div()
+                    .id("ssh-drawer-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .bg(pal.scrim.opacity(0.35))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.ssh.close_all_drawers(window, cx);
+                        window.focus(&this.ssh.canvas_focus);
+                        cx.notify();
+                    })),
+            )
+        })
         .when_some(sftp_drawer, |el, d| el.child(d))
         .when_some(diagnose_drawer, |el, d| el.child(d))
         .when_some(add_host_drawer, |el, d| el.child(d))
@@ -7011,12 +7523,15 @@ struct TerminalPaneRenderOpts<'a> {
 }
 
 fn render_single_terminal_pane(
+    app: &AtelierApp,
     tab: &TerminalTab,
-    highlight_sets: &[HighlightSet],
     opts: &TerminalPaneRenderOpts<'_>,
     pal: &AtelierPalette,
+    window: &Window,
     cx: &mut Context<AtelierApp>,
 ) -> Div {
+    let ssh = &app.ssh;
+    let highlight_sets = &ssh.highlight_sets;
     let active_set = tab
         .highlight_set_id
         .as_deref()
@@ -7048,6 +7563,17 @@ fn render_single_terminal_pane(
     let line_h = (opts.font_px * 1.68).round().max(18.0);
     let empty_h = (line_h - 2.0).max(16.0);
     let cursor_h = (opts.font_px + 3.0).max(12.0);
+    let cell_w = ssh.term_cell_w.get().clamp(5.0, 20.0);
+    let canvas_focused = opts
+        .canvas_focus
+        .as_ref()
+        .is_some_and(|fh| fh.is_focused(window));
+    let ime_marked = if opts.is_primary {
+        ssh.term_ime.read(cx).marked_text.clone()
+    } else {
+        String::new()
+    };
+    let sel_range = ssh.normalized_term_selection(&tab.id);
     // `snap.cursor_row` already includes `snap.history_lines` from `snapshot_with_history`!
     let cursor_global_row = snap.cursor_row;
 
@@ -7056,8 +7582,17 @@ fn render_single_terminal_pane(
     let tab_id_down = tab.id.clone();
     let tab_id_bottom = tab.id.clone();
     let tab_id_promote = tab.id.clone();
+    let tab_id_promote_canvas = tab.id.clone();
+    let tab_id_sel = tab.id.clone();
 
     let pane_header = if opts.show_header {
+        let sec_tab_opts: Vec<DropdownItem<usize>> = ssh
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| ssh.active_tab_id.as_deref() != Some(t.id.as_str()))
+            .map(|(i, t)| DropdownItem::new(i, t.title.clone(), t.id == tab.id))
+            .collect();
         Some(
             h_flex()
                 .flex_none()
@@ -7095,18 +7630,22 @@ fn render_single_terminal_pane(
                         .child(if opts.is_primary { "主终端" } else { "对比" }),
                 )
                 .when(!opts.is_primary && opts.can_cycle_secondary, |el| {
-                    el.child(
-                        v3_btn("ssh-dual-next", "切换", None, BtnKind::Ghost, false, pal)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.ssh.cycle_secondary_tab();
-                                cx.notify();
-                            })),
-                    )
+                    el.child(ui::v3_select_ghost(
+                        "ssh-dual-pick-dd",
+                        "切换会话",
+                        sec_tab_opts,
+                        pal,
+                        cx,
+                        |this, idx, _window, cx| {
+                            this.ssh.secondary_tab_idx = Some(idx);
+                            cx.notify();
+                        },
+                    ))
                 })
                 .when(!opts.is_primary, |el| {
                     el.child(
                         v3_btn("ssh-dual-promote", "设为主控", None, BtnKind::Ghost, false, pal)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 let prev_active = this
                                     .ssh
                                     .active_tab_id
@@ -7114,6 +7653,7 @@ fn render_single_terminal_pane(
                                     .and_then(|aid| this.ssh.tabs.iter().position(|t| t.id == aid));
                                 this.ssh.select_tab(tab_id_promote.clone());
                                 this.ssh.secondary_tab_idx = prev_active;
+                                window.focus(&this.ssh.canvas_focus);
                                 cx.notify();
                             })),
                     )
@@ -7214,13 +7754,24 @@ fn render_single_terminal_pane(
         let is_cursor_row = global_idx == cursor_global_row && scroll_offset == 0;
         let is_match = match_set.contains(&global_idx);
         let is_focused_match = focused_line == Some(global_idx);
+        let row_sel_cols: Option<(usize, usize)> = sel_range.and_then(|((r0, c0), (r1, c1))| {
+            if global_idx < r0 || global_idx > r1 {
+                None
+            } else {
+                let sc = if global_idx == r0 { c0 } else { 0 };
+                let ec = if global_idx == r1 { c1 } else { usize::MAX };
+                Some((sc, ec))
+            }
+        });
 
-        if line.is_empty() && !is_cursor_row && !is_match {
+        if line.is_empty() && !is_cursor_row && !is_match && row_sel_cols.is_none() {
             rows_col = rows_col.child(div().flex_none().h(px(empty_h)));
             continue;
         }
         let ansi_spans = snap.styled_lines.get(global_idx).map(Vec::as_slice);
-        let line_for_copy = line.clone();
+        let line_for_sel = line.clone();
+        let tab_for_row = tab_id_sel.clone();
+        let is_primary_row = opts.is_primary;
 
         let mut row = h_flex()
             .id((SharedString::from(format!("{}-r", opts.pane_id)), global_idx))
@@ -7232,14 +7783,49 @@ fn render_single_terminal_pane(
             .text_size(px(opts.font_px))
             .line_height(px(line_h))
             .text_color(pal.text_1)
-            .on_click(cx.listener(move |this, evt: &ClickEvent, window, cx| {
-                window.focus(&this.ssh.canvas_focus);
-                if evt.click_count() >= 2 && !line_for_copy.trim().is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(line_for_copy.clone()));
-                    this.ssh.status_msg = "已复制该行终端输出".into();
-                }
-                cx.notify();
-            }));
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, evt: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if !is_primary_row {
+                        let prev_active = this
+                            .ssh
+                            .active_tab_id
+                            .as_deref()
+                            .and_then(|aid| this.ssh.tabs.iter().position(|t| t.id == aid));
+                        this.ssh.select_tab(tab_for_row.clone());
+                        this.ssh.secondary_tab_idx = prev_active;
+                    }
+                    window.focus(&this.ssh.canvas_focus);
+                    let origin = this.ssh.term_canvas_origin.get();
+                    let cw = this.ssh.term_cell_w.get().clamp(5.0, 20.0);
+                    let rel_x = (f32::from(evt.position.x) - f32::from(origin.x) - 20.0).max(0.0);
+                    let col = (rel_x / cw).floor() as usize;
+                    this.ssh.term_sel_tab_id = Some(tab_for_row.clone());
+                    if evt.click_count >= 3 {
+                        // Triple-click selects whole line & copies
+                        this.ssh.term_sel_anchor = Some((global_idx, 0));
+                        this.ssh.term_sel_cursor = Some((global_idx, usize::MAX));
+                        this.ssh.term_sel_dragging = false;
+                        if !line_for_sel.trim().is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(line_for_sel.clone()));
+                            this.ssh.status_msg = "已选中并复制整行".into();
+                        }
+                    } else if evt.click_count == 2 {
+                        // Double-click selects word (IP / path / token) under cursor!
+                        let (ws, we) = word_col_range_at(&line_for_sel, col);
+                        this.ssh.term_sel_anchor = Some((global_idx, ws));
+                        this.ssh.term_sel_cursor = Some((global_idx, we));
+                        this.ssh.term_sel_dragging = false;
+                        let _ = this.ssh.copy_term_selection(cx);
+                    } else {
+                        this.ssh.term_sel_anchor = Some((global_idx, col));
+                        this.ssh.term_sel_cursor = Some((global_idx, col));
+                        this.ssh.term_sel_dragging = true;
+                    }
+                    cx.notify();
+                }),
+            );
 
         if is_focused_match {
             row = row
@@ -7253,8 +7839,6 @@ fn render_single_terminal_pane(
         }
 
         if is_cursor_row {
-            // Render cursor accurately using alacritty_terminal's exact byte offsets while preserving
-            // full ANSI colors (Powerline prompts, syntax highlighting, dim gray autosuggestions).
             let (prefix, under_cursor, suffix, pad_spaces, cur_start, cur_end) =
                 if let (Some(bs), Some(be)) = (snap.cursor_byte_start, snap.cursor_byte_end)
                     && bs < be
@@ -7287,14 +7871,27 @@ fn render_single_terminal_pane(
                     (p, u, s, pad, ps, pe)
                 };
 
+            let row_sel_bytes = row_sel_cols.map(|(sc, ec)| {
+                let s = visual_col_to_byte_idx(line, sc);
+                let e = if ec == usize::MAX {
+                    line.len()
+                } else {
+                    visual_col_to_byte_idx(line, ec)
+                };
+                (s, e)
+            });
+
             if !prefix.is_empty() {
                 let prefix_spans = ansi_spans.map(|s| slice_term_spans(s, 0..cur_start));
-                let runs = build_combined_terminal_runs(
+                let mut runs = build_combined_terminal_runs(
                     &prefix,
                     prefix_spans.as_deref(),
                     active_set,
                     pal,
                 );
+                if let Some((sb, eb)) = row_sel_bytes {
+                    overlay_selection_highlight(&mut runs, &prefix, 0, sb, eb, pal.accent_selection);
+                }
                 if runs.is_empty() {
                     row = row.child(div().flex_none().whitespace_nowrap().child(prefix));
                 } else {
@@ -7314,16 +7911,42 @@ fn render_single_terminal_pane(
                         .child(" ".repeat(pad_spaces)),
                 );
             }
+            // Live IME preedit text inline right before cursor!
+            if !ime_marked.is_empty() {
+                row = row.child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .px(px(2.0))
+                        .bg(pal.accent_selection)
+                        .border_b_2()
+                        .border_color(pal.accent)
+                        .text_color(pal.text_1)
+                        .child(ime_marked.clone()),
+                );
+            }
             if let Some(ch_str) = under_cursor {
                 if snap.show_cursor {
-                    row = row.child(
-                        div()
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .bg(pal.accent)
-                            .text_color(pal.on_accent)
-                            .child(ch_str),
-                    );
+                    if canvas_focused {
+                        row = row.child(
+                            div()
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .bg(pal.accent)
+                                .text_color(pal.on_accent)
+                                .child(ch_str),
+                        );
+                    } else {
+                        row = row.child(
+                            div()
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .border_1()
+                                .border_color(pal.accent_border)
+                                .text_color(pal.text_1)
+                                .child(ch_str),
+                        );
+                    }
                 } else {
                     let under_spans = ansi_spans.map(|s| slice_term_spans(s, cur_start..cur_end));
                     let runs = build_combined_terminal_runs(
@@ -7344,22 +7967,43 @@ fn render_single_terminal_pane(
                     }
                 }
             } else if snap.show_cursor {
-                row = row.child(
-                    div()
-                        .flex_none()
-                        .w(px(8.0))
-                        .h(px(cursor_h))
-                        .bg(pal.accent),
-                );
+                if canvas_focused {
+                    row = row.child(
+                        div()
+                            .flex_none()
+                            .w(px(cell_w.round().max(7.0)))
+                            .h(px(cursor_h))
+                            .bg(pal.accent),
+                    );
+                } else {
+                    row = row.child(
+                        div()
+                            .flex_none()
+                            .w(px(cell_w.round().max(7.0)))
+                            .h(px(cursor_h))
+                            .border_1()
+                            .border_color(pal.accent_border),
+                    );
+                }
             }
             if !suffix.is_empty() {
                 let suffix_spans = ansi_spans.map(|s| slice_term_spans(s, cur_end..line.len()));
-                let runs = build_combined_terminal_runs(
+                let mut runs = build_combined_terminal_runs(
                     &suffix,
                     suffix_spans.as_deref(),
                     active_set,
                     pal,
                 );
+                if let Some((sb, eb)) = row_sel_bytes {
+                    overlay_selection_highlight(
+                        &mut runs,
+                        &suffix,
+                        cur_end,
+                        sb,
+                        eb,
+                        pal.accent_selection,
+                    );
+                }
                 if runs.is_empty() {
                     row = row.child(div().flex_none().whitespace_nowrap().child(suffix));
                 } else {
@@ -7372,7 +8016,16 @@ fn render_single_terminal_pane(
                 }
             }
         } else if !line.is_empty() {
-            let runs = build_combined_terminal_runs(line, ansi_spans, active_set, pal);
+            let mut runs = build_combined_terminal_runs(line, ansi_spans, active_set, pal);
+            if let Some((sc, ec)) = row_sel_cols {
+                let sb = visual_col_to_byte_idx(line, sc);
+                let eb = if ec == usize::MAX {
+                    line.len()
+                } else {
+                    visual_col_to_byte_idx(line, ec)
+                };
+                overlay_selection_highlight(&mut runs, line, 0, sb, eb, pal.accent_selection);
+            }
             if runs.is_empty() {
                 row = row.child(div().flex_none().whitespace_nowrap().child(line.clone()));
             } else {
@@ -7387,8 +8040,62 @@ fn render_single_terminal_pane(
         rows_col = rows_col.child(row);
     }
 
+    // Measure exact canvas origin, exact monospace cell advance, and bind native OS IME handler!
+    let origin_cell = ssh.term_canvas_origin.clone();
+    let cursor_bounds_cell = ssh.term_cursor_bounds.clone();
+    let cell_w_cell = ssh.term_cell_w.clone();
+    let ime_entity = ssh.term_ime.clone();
+    let fh_for_ime = opts.canvas_focus.clone();
+    let font_px_meas = opts.font_px;
+    let cur_vis_row = cursor_global_row.saturating_sub(start_idx) as f32;
+    let cur_vis_col = snap.cursor_col as f32;
+    let is_primary_meas = opts.is_primary;
+
+    let ime_and_metrics_layer = gpui::canvas(
+        move |bounds, window, _cx| {
+            if is_primary_meas {
+                origin_cell.set(bounds.origin);
+                let run = TextRun {
+                    len: 1,
+                    font: font(mono_font_family()),
+                    color: Hsla::white(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window.text_system().shape_line(
+                    "M".into(),
+                    px(font_px_meas),
+                    &[run],
+                    None,
+                );
+                let cw = f32::from(shaped.width).clamp(5.0, 20.0);
+                cell_w_cell.set(cw);
+                let cx_px = bounds.origin.x + px(20.0 + cur_vis_col * cw);
+                let cy_px = bounds.origin.y + px(16.0 + cur_vis_row * (line_h + 2.0));
+                cursor_bounds_cell.set(Bounds::new(
+                    point(cx_px, cy_px),
+                    size(px(cw), px(line_h)),
+                ));
+            }
+            bounds
+        },
+        move |bounds, _pre, window, cx| {
+            if let Some(fh) = &fh_for_ime {
+                window.handle_input(fh, ElementInputHandler::new(bounds, ime_entity.clone()), cx);
+            }
+        },
+    )
+    .absolute()
+    .inset_0();
+
+    let tab_id_drag = tab.id.clone();
+    let line_stride = line_h + 2.0;
+    let is_primary_pane = opts.is_primary;
+
     let mut canvas = div()
         .id(SharedString::from(opts.pane_id))
+        .relative()
         .flex_1()
         .min_h_0()
         .w_full()
@@ -7396,21 +8103,74 @@ fn render_single_terminal_pane(
         .overflow_x_scroll()
         .cursor_text()
         .on_scroll_wheel(cx.listener(move |this, evt: &ScrollWheelEvent, _, cx| {
-            let delta = evt.delta.pixel_delta(px(16.0));
+            let delta = evt.delta.pixel_delta(px(line_stride));
             let dy: f32 = delta.y.into();
-            if dy.abs() > 0.1
-                && let Some(t) = this.ssh.tabs.iter_mut().find(|t| t.id == tab_id_wheel)
-                && !t.history_lines.is_empty()
-            {
-                let step = ((dy.abs() / 16.0).ceil() as usize).clamp(1, 6);
-                if dy > 0.0 {
-                    t.scroll_up(step);
-                } else {
-                    t.scroll_down(step);
+            if dy.abs() <= 0.05 {
+                return;
+            }
+            this.ssh.term_wheel_accum += dy;
+            let lines_delta = (this.ssh.term_wheel_accum / line_stride).trunc() as isize;
+            if lines_delta == 0 {
+                return;
+            }
+            this.ssh.term_wheel_accum -= (lines_delta as f32) * line_stride;
+            if let Some(t) = this.ssh.tabs.iter_mut().find(|t| t.id == tab_id_wheel) {
+                let steps = lines_delta.unsigned_abs().clamp(1, 6);
+                if t.alt_screen_mode() {
+                    // Forward mouse wheel smoothly to vim / less / htop / tmux in alternate screen!
+                    let seq_one = if lines_delta > 0 {
+                        if t.app_cursor_mode() { "\x1bOA" } else { "\x1b[A" }
+                    } else if t.app_cursor_mode() {
+                        "\x1bOB"
+                    } else {
+                        "\x1b[B"
+                    };
+                    let seq = seq_one.repeat(steps.min(3));
+                    let _ = t.send_raw(&seq, false);
+                } else if !t.history_lines.is_empty() {
+                    if lines_delta > 0 {
+                        t.scroll_up(steps);
+                    } else {
+                        t.scroll_down(steps);
+                    }
                 }
                 cx.notify();
             }
         }))
+        .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+            if !this.ssh.term_sel_dragging {
+                return;
+            }
+            if ev.pressed_button != Some(MouseButton::Left) {
+                this.ssh.term_sel_dragging = false;
+                cx.notify();
+                return;
+            }
+            if this.ssh.term_sel_tab_id.as_deref() != Some(tab_id_drag.as_str()) {
+                return;
+            }
+            let origin = this.ssh.term_canvas_origin.get();
+            let cw = this.ssh.term_cell_w.get().clamp(5.0, 20.0);
+            let rel_x = (f32::from(ev.position.x) - f32::from(origin.x) - 20.0).max(0.0);
+            let rel_y = (f32::from(ev.position.y) - f32::from(origin.y) - 16.0).max(0.0);
+            let row_off = (rel_y / line_stride).floor() as usize;
+            let row = (start_idx + row_off).min(end_idx.saturating_sub(1));
+            let col = (rel_x / cw).round() as usize;
+            if this.ssh.term_sel_cursor != Some((row, col)) {
+                this.ssh.term_sel_cursor = Some((row, col));
+                cx.notify();
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                if this.ssh.term_sel_dragging {
+                    this.ssh.term_sel_dragging = false;
+                    cx.notify();
+                }
+            }),
+        )
+        .child(ime_and_metrics_layer)
         .child(rows_col);
 
     if let Some(fh) = opts.canvas_focus.clone() {
@@ -7433,7 +8193,8 @@ fn render_single_terminal_pane(
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |_this, _, window, cx| {
+                cx.listener(move |this, _, window, cx| {
+                    this.ssh.clear_term_selection();
                     window.focus(&fh_click);
                     cx.notify();
                 }),
@@ -7444,7 +8205,90 @@ fn render_single_terminal_pane(
                     cx.notify();
                 }
             }));
+    } else if !is_primary_pane {
+        // Clicking anywhere on the secondary compare pane immediately promotes & focuses it!
+        canvas = canvas.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, window, cx| {
+                let prev_active = this
+                    .ssh
+                    .active_tab_id
+                    .as_deref()
+                    .and_then(|aid| this.ssh.tabs.iter().position(|t| t.id == aid));
+                this.ssh.select_tab(tab_id_promote_canvas.clone());
+                this.ssh.secondary_tab_idx = prev_active;
+                window.focus(&this.ssh.canvas_focus);
+                cx.notify();
+            }),
+        );
     }
+
+    let has_sel = sel_range.is_some();
+    let app_weak_term = cx.entity().downgrade();
+    let canvas_with_ctx = div()
+        .id(SharedString::from(format!("{}-ctx", opts.pane_id)))
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(canvas.context_menu(move |menu, _window, _cx| {
+            let w1 = app_weak_term.clone();
+            let w2 = app_weak_term.clone();
+            let w3 = app_weak_term.clone();
+            let w4 = app_weak_term.clone();
+            let w5 = app_weak_term.clone();
+            menu.item(
+                PopupMenuItem::new("复制选中内容")
+                    .disabled(!has_sel)
+                    .on_click(move |_, _window, cx| {
+                        let _ = w1.update(cx, |this, cx| {
+                            this.ssh.copy_term_selection(cx);
+                            cx.notify();
+                        });
+                    }),
+            )
+            .item(PopupMenuItem::new("粘贴到终端").on_click(move |_, window, cx| {
+                if let Some(item) = cx.read_from_clipboard()
+                    && let Some(txt) = item.text()
+                    && !txt.is_empty()
+                {
+                    let _ = w2.update(cx, |this, cx| {
+                        this.ssh.handle_canvas_paste(&txt, window, cx);
+                        cx.notify();
+                    });
+                }
+            }))
+            .separator()
+            .item(PopupMenuItem::new("搜索终端输出").on_click(move |_, window, cx| {
+                let _ = w3.update(cx, |this, cx| {
+                    this.ssh.search_open = true;
+                    this.ssh.search_has_stepped = false;
+                    this.ssh
+                        .search_input
+                        .update(cx, |i, cx| i.focus(window, cx));
+                    cx.notify();
+                });
+            }))
+            .item(PopupMenuItem::new("清屏 (Ctrl+L)").on_click(move |_, window, cx| {
+                let _ = w4.update(cx, |this, cx| {
+                    this.ssh.send_canvas_sequence("\x0c");
+                    window.focus(&this.ssh.canvas_focus);
+                    cx.notify();
+                });
+            }))
+            .item(PopupMenuItem::new("复制全部终端输出").on_click(move |_, _window, cx| {
+                let _ = w5.update(cx, |this, cx| {
+                    if let Some(t) = this.ssh.active_tab() {
+                        let (_, lines) = t.all_lines_with_snapshot();
+                        let text = lines.join("\n");
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        this.ssh.status_msg = "已复制全部终端输出".into();
+                        cx.notify();
+                    }
+                });
+            }))
+        }));
 
     v_flex()
         .flex_1()
@@ -7453,7 +8297,7 @@ fn render_single_terminal_pane(
         .overflow_hidden()
         .when_some(pane_header, |el, h| el.child(h))
         .when_some(scroll_strip, |el, s| el.child(s))
-        .child(canvas)
+        .child(canvas_with_ctx)
 }
 
 /// Shared terminal grid canvas + safety confirmation + brass pencil-draft composer.
@@ -7462,9 +8306,10 @@ pub fn render_terminal_canvas_and_composer(
     app: &AtelierApp,
     show_quick_chips: bool,
     pal: &AtelierPalette,
+    window: &Window,
     cx: &mut Context<AtelierApp>,
 ) -> Div {
-    render_terminal_canvas_and_composer_with_matches(app, show_quick_chips, &[], pal, cx)
+    render_terminal_canvas_and_composer_with_matches(app, show_quick_chips, &[], pal, window, cx)
 }
 
 fn render_terminal_canvas_and_composer_with_matches(
@@ -7472,6 +8317,7 @@ fn render_terminal_canvas_and_composer_with_matches(
     show_quick_chips: bool,
     precomputed_matches: &[usize],
     pal: &AtelierPalette,
+    window: &Window,
     cx: &mut Context<AtelierApp>,
 ) -> Div {
     let ssh = &app.ssh;
@@ -7486,7 +8332,7 @@ fn render_terminal_canvas_and_composer_with_matches(
         .map(|t| looks_like_password_prompt(&t.cursor_line_text()))
         .unwrap_or(false);
 
-    // 1. Terminal output viewport (single pane or side-by-side dual-pane compare)
+    // 1. Terminal output viewport (single pane or draggable side-by-side dual-pane compare)
     let term_area: AnyElement = if let Some(primary) = active_tab {
         let secondary_idx = if show_quick_chips {
             ssh.resolved_secondary_tab_index()
@@ -7518,26 +8364,65 @@ fn render_terminal_canvas_and_composer_with_matches(
                 focused_match_idx: 0,
                 canvas_focus: None,
             };
+            let dual_ratio = app.ssh_dual_ratio.clamp(0.25, 0.75);
+            let dual_resizing = app
+                .active_resize
+                .is_some_and(|d| d.target == ResizeTarget::SshDualPane);
+            let avail_w = (f32::from(window.viewport_size().width)
+                - if app.sidebar_collapsed {
+                    0.0
+                } else {
+                    app.sidebar_width
+                })
+            .max(400.0);
             h_flex()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .overflow_hidden()
-                .child(render_single_terminal_pane(
-                    primary,
-                    &ssh.highlight_sets,
-                    &left_opts,
-                    pal,
-                    cx,
-                ))
-                .child(div().flex_none().w(px(1.0)).h_full().bg(pal.line))
-                .child(render_single_terminal_pane(
-                    secondary,
-                    &ssh.highlight_sets,
-                    &right_opts,
-                    pal,
-                    cx,
-                ))
+                .child(
+                    v_flex()
+                        .flex_basis(relative(dual_ratio))
+                        .flex_shrink()
+                        .h_full()
+                        .min_w(px(200.0))
+                        .overflow_hidden()
+                        .child(render_single_terminal_pane(
+                            app, primary, &left_opts, pal, window, cx,
+                        )),
+                )
+                .child(
+                    ui::resize_divider_v("ssh-dual-resize", dual_resizing, pal)
+                        .tooltip(ui::tip("拖动调整双终端比例 · 双击还原 5:5"))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if ev.click_count >= 2 {
+                                    this.ssh_dual_ratio = 0.50;
+                                    cx.notify();
+                                } else {
+                                    this.begin_resize(
+                                        ResizeTarget::SshDualPane,
+                                        ev.position,
+                                        this.ssh_dual_ratio,
+                                        avail_w,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(200.0))
+                        .h_full()
+                        .overflow_hidden()
+                        .child(render_single_terminal_pane(
+                            app, secondary, &right_opts, pal, window, cx,
+                        )),
+                )
                 .into_any_element()
         } else {
             let opts = TerminalPaneRenderOpts {
@@ -7599,11 +8484,7 @@ fn render_terminal_canvas_and_composer_with_matches(
                     )
                 })
                 .child(render_single_terminal_pane(
-                    primary,
-                    &ssh.highlight_sets,
-                    &opts,
-                    pal,
-                    cx,
+                    app, primary, &opts, pal, window, cx,
                 ))
                 .into_any_element()
         }
@@ -7839,7 +8720,7 @@ fn render_terminal_canvas_and_composer_with_matches(
                     .into_any_element()
             } else {
                 div()
-                    .child("支持多行草稿，点击上方画布也可直接键盘交互，双击输出行可复制")
+                    .child("支持拖选复制与中文直输 · 双击选中单词 · 三击选整行 · 右键菜单")
                     .into_any_element()
             })
             .child(div().flex_1())
@@ -7850,20 +8731,32 @@ fn render_terminal_canvas_and_composer_with_matches(
                         .gap(px(2.0))
                         .items_center()
                         .child(
-                            icon_btn("ssh-hist-prev", Icon::ChevronUp, false, pal).on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.ssh.step_compose_history(true, window, cx);
-                                    cx.notify();
-                                }),
-                            ),
+                            icon_btn_tip(
+                                "ssh-hist-prev",
+                                Icon::ChevronUp,
+                                false,
+                                "上一条命令历史",
+                                Some("Alt+↑"),
+                                pal,
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.ssh.step_compose_history(true, window, cx);
+                                cx.notify();
+                            })),
                         )
                         .child(
-                            icon_btn("ssh-hist-next", Icon::ChevronDown, false, pal).on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.ssh.step_compose_history(false, window, cx);
-                                    cx.notify();
-                                }),
-                            ),
+                            icon_btn_tip(
+                                "ssh-hist-next",
+                                Icon::ChevronDown,
+                                false,
+                                "下一条命令历史",
+                                Some("Alt+↓"),
+                                pal,
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.ssh.step_compose_history(false, window, cx);
+                                cx.notify();
+                            })),
                         ),
                 )
             })
@@ -7893,10 +8786,12 @@ fn render_terminal_canvas_and_composer_with_matches(
         cx.notify();
     }));
 
-    let secret_toggle_btn = icon_btn(
+    let secret_toggle_btn = icon_btn_tip(
         "compose-secret-toggle",
         Icon::KeyRound,
         ssh.compose_secret_mode || password_prompt_detected,
+        "私密输入模式（掩码发送，不落盘日志）",
+        None,
         pal,
     )
     .on_click(cx.listener(|this, _, window, cx| {
@@ -7916,80 +8811,129 @@ fn render_terminal_canvas_and_composer_with_matches(
         cx.notify();
     }));
 
-    let mut compose_box = h_flex()
-        .w_full()
-        .key_context("SshCompose")
-        .p(px(12.0))
-        .gap(px(12.0))
-        .items_end()
-        .rounded(dim::RAD_CARD)
-        .bg(pal.bg_2)
-        .border_1();
+    let collapse_btn = icon_btn_tip(
+        "compose-collapse-toggle",
+        if ssh.compose_collapsed {
+            Icon::ChevronUp
+        } else {
+            Icon::ChevronDown
+        },
+        false,
+        if ssh.compose_collapsed {
+            "展开底部命令输入栏"
+        } else {
+            "收起底部命令输入栏（增大终端视野）"
+        },
+        None,
+        pal,
+    )
+    .on_click(cx.listener(|this, _, window, cx| {
+        this.ssh.compose_collapsed = !this.ssh.compose_collapsed;
+        if this.ssh.compose_collapsed {
+            window.focus(&this.ssh.canvas_focus);
+        }
+        cx.notify();
+    }));
 
-    if ssh.compose_secret_mode || is_draft {
+    let composer = if ssh.compose_collapsed && !is_draft && !ssh.compose_secret_mode {
+        h_flex()
+            .flex_none()
+            .w_full()
+            .h(px(36.0))
+            .px(px(16.0))
+            .gap(px(8.0))
+            .items_center()
+            .border_t_1()
+            .border_color(pal.line)
+            .bg(pal.bg_1)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.0))
+                    .text_color(pal.text_3)
+                    .child("底部命令栏已收起 · 可直接在上方终端交互、拖选复制与中文直输"),
+            )
+            .child(secret_toggle_btn)
+            .child(collapse_btn)
+    } else {
+        let mut compose_box = h_flex()
+            .w_full()
+            .key_context("SshCompose")
+            .p(px(12.0))
+            .gap(px(12.0))
+            .items_end()
+            .rounded(dim::RAD_CARD)
+            .bg(pal.bg_2)
+            .border_1();
+
+        if ssh.compose_secret_mode || is_draft {
+            compose_box = compose_box
+                .border_dashed()
+                .border_color(pal.accent_border);
+        } else {
+            compose_box = compose_box.border_color(pal.line);
+        }
+
+        let editor_widget: AnyElement = if ssh.compose_secret_mode {
+            div()
+                .w_full()
+                .child(v3_input_sm(&ssh.compose_secret_input, pal.bg_1, true))
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .h(px(48.0))
+                .child(bare_textarea(&ssh.compose_input, true))
+                .into_any_element()
+        };
+
         compose_box = compose_box
-            .border_dashed()
-            .border_color(pal.accent_border);
-    } else {
-        compose_box = compose_box.border_color(pal.line);
-    }
-
-    let editor_widget: AnyElement = if ssh.compose_secret_mode {
-        div()
-            .w_full()
-            .child(v3_input_sm(&ssh.compose_secret_input, pal.bg_1, true))
-            .into_any_element()
-    } else {
-        div()
-            .w_full()
-            .h(px(48.0))
-            .child(bare_textarea(&ssh.compose_input, true))
-            .into_any_element()
-    };
-
-    compose_box = compose_box
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .child(editor_widget)
-                .child(sub_line),
-        )
-        .child(
-            h_flex()
-                .flex_none()
-                .gap(px(8.0))
-                .items_center()
-                .child(secret_toggle_btn)
-                .when(bc_enabled && !ssh.compose_secret_mode, |el| {
-                    el.child(
-                        v3_btn(
-                            "compose-broadcast",
-                            format!("广播到 {bc_count} 台"),
-                            None,
-                            BtnKind::Ghost,
-                            true,
-                            pal,
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(editor_widget)
+                    .child(sub_line),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap(px(8.0))
+                    .items_center()
+                    .child(collapse_btn)
+                    .child(secret_toggle_btn)
+                    .when(bc_enabled && !ssh.compose_secret_mode, |el| {
+                        el.child(
+                            v3_btn(
+                                "compose-broadcast",
+                                format!("广播到 {bc_count} 台"),
+                                None,
+                                BtnKind::Ghost,
+                                true,
+                                pal,
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.ssh.request_dispatch_compose(true, window, cx);
+                                cx.notify();
+                            })),
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.ssh.request_dispatch_compose(true, window, cx);
-                            cx.notify();
-                        })),
-                    )
-                })
-                .child(send_btn),
-        );
+                    })
+                    .child(send_btn),
+            );
 
-    let composer = v_flex()
-        .flex_none()
-        .w_full()
-        .px(px(16.0))
-        .pt(px(12.0))
-        .pb(px(16.0))
-        .border_t_1()
-        .border_color(pal.line)
-        .when_some(quick_bar, |el, q| el.child(q))
-        .child(compose_box);
+        v_flex()
+            .flex_none()
+            .w_full()
+            .px(px(16.0))
+            .pt(px(12.0))
+            .pb(px(16.0))
+            .border_t_1()
+            .border_color(pal.line)
+            .when_some(quick_bar, |el, q| el.child(q))
+            .child(compose_box)
+    };
 
     v_flex()
         .flex_1()
@@ -8061,9 +9005,16 @@ fn render_sftp_drawer(
             };
             let confirming_del =
                 ssh.sftp_pending_delete_path.as_deref() == Some(entry.path.as_str());
+            let is_sel = ssh.sftp_selected_remote_path.as_deref() == Some(entry.path.as_str());
+            let row_grp: SharedString = format!("sftp-rgrp-{i}").into();
+            let path_sel = path.clone();
+            let path_open = path.clone();
+            let entry_ctx = (*entry).clone();
+            let app_weak_sftp = cx.entity().downgrade();
 
             let mut row = h_flex()
                 .id(("sftp-rem", i))
+                .group(row_grp.clone())
                 .flex_none()
                 .w_full()
                 .min_h(dim::ROW_H)
@@ -8071,11 +9022,27 @@ fn render_sftp_drawer(
                 .gap(px(4.0))
                 .items_center()
                 .rounded(dim::RAD_ROW)
+                .bg(if is_sel {
+                    pal.raise_2
+                } else {
+                    Hsla::transparent_black()
+                })
                 .cursor_pointer()
                 .hover({
-                    let hbg = pal.raise;
+                    let hbg = if is_sel { pal.raise_2 } else { pal.raise };
                     move |s| s.bg(hbg)
                 })
+                .on_click(cx.listener(move |this, evt: &ClickEvent, _, cx| {
+                    this.ssh.sftp_selected_remote_path = Some(path_sel.clone());
+                    if evt.click_count() >= 2 {
+                        if is_dir {
+                            this.ssh.trigger_sftp_list(path_open.clone());
+                        } else {
+                            this.ssh.trigger_sftp_open_edit(path_open.clone());
+                        }
+                    }
+                    cx.notify();
+                }))
                 .child(icon_16(ic, pal.text_3))
                 .child(
                     div()
@@ -8085,7 +9052,7 @@ fn render_sftp_drawer(
                         .font_family(mono_font_family())
                         .text_size(px(12.0))
                         .line_height(px(18.0))
-                        .text_color(pal.text_2)
+                        .text_color(if is_sel { pal.text_1 } else { pal.text_2 })
                         .child(entry.name.clone()),
                 )
                 .when(!confirming_del && !dual, |el| {
@@ -8112,110 +9079,184 @@ fn render_sftp_drawer(
                             })),
                     )
                     .child(
-                        icon_btn(("sftp-del-no", i), Icon::X, false, pal).on_click(cx.listener(
-                            |this, _, _, cx| {
+                        icon_btn_tip(("sftp-del-no", i), Icon::X, false, "取消删除", None, pal)
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.ssh.sftp_pending_delete_path = None;
                                 this.ssh.sftp_pending_delete_is_dir = false;
                                 cx.notify();
-                            },
-                        )),
+                            })),
                     );
             } else {
-                let p_ren = path.clone();
-                let n_ren = entry.name.clone();
-                let p_chmod = path.clone();
-                let perms = entry.permissions;
-                let p_ask_del = path.clone();
+                let p_edit = path.clone();
+                let p_open_btn = path.clone();
+                let mut quick_actions = h_flex()
+                    .flex_none()
+                    .gap(px(2.0))
+                    .items_center()
+                    .when(!is_sel, |el| {
+                        el.opacity(0.0)
+                            .group_hover(row_grp, |s| s.opacity(1.0))
+                    });
                 if is_dir {
-                    let p_open = path.clone();
-                    row = row
+                    quick_actions = quick_actions.child(
+                        icon_btn_tip(
+                            ("sftp-open", i),
+                            Icon::FolderOpen,
+                            false,
+                            "打开目录（也可双击）",
+                            None,
+                            pal,
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.ssh.trigger_sftp_list(p_open.clone());
+                            cx.stop_propagation();
+                            this.ssh.trigger_sftp_list(p_open_btn.clone());
                             cx.notify();
-                        }))
-                        .child(
-                            icon_btn(("sftp-ren", i), Icon::PencilLine, false, pal).on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.ssh
-                                        .begin_sftp_rename(p_ren.clone(), n_ren.clone(), window, cx);
-                                    cx.notify();
-                                }),
-                            ),
-                        )
-                        .child(
-                            icon_btn(("sftp-chmod", i), Icon::Shield, false, pal).on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.ssh.begin_sftp_chmod(p_chmod.clone(), perms, window, cx);
-                                    cx.notify();
-                                }),
-                            ),
-                        )
-                        .child(
-                            icon_btn(("sftp-del", i), Icon::Trash, false, pal).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.ssh.sftp_pending_delete_path = Some(p_ask_del.clone());
-                                    this.ssh.sftp_pending_delete_is_dir = true;
-                                    cx.notify();
-                                }),
-                            ),
-                        );
+                        })),
+                    );
                 } else {
-                    let p_edit = path.clone();
-                    row = row
+                    quick_actions = quick_actions
                         .child(
-                            icon_btn(("sftp-edit", i), Icon::Pencil, false, pal).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.ssh.trigger_sftp_open_edit(p_edit.clone());
-                                    cx.notify();
-                                }),
-                            ),
+                            icon_btn_tip(
+                                ("sftp-edit", i),
+                                Icon::Pencil,
+                                false,
+                                "在线编辑（< 5 MiB）",
+                                None,
+                                pal,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.ssh.trigger_sftp_open_edit(p_edit.clone());
+                                cx.notify();
+                            })),
                         )
                         .child(
-                            icon_btn(("sftp-dl", i), Icon::Download, false, pal).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.ssh.trigger_sftp_download(&entry_dl);
-                                    cx.notify();
-                                }),
-                            ),
-                        )
-                        .child(
-                            icon_btn(("sftp-ren", i), Icon::PencilLine, false, pal).on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.ssh
-                                        .begin_sftp_rename(p_ren.clone(), n_ren.clone(), window, cx);
-                                    cx.notify();
-                                }),
-                            ),
-                        )
-                        .child(
-                            icon_btn(("sftp-chmod", i), Icon::Shield, false, pal).on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.ssh.begin_sftp_chmod(p_chmod.clone(), perms, window, cx);
-                                    cx.notify();
-                                }),
-                            ),
-                        )
-                        .child(
-                            icon_btn(("sftp-del", i), Icon::Trash, false, pal).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.ssh.sftp_pending_delete_path = Some(p_ask_del.clone());
-                                    this.ssh.sftp_pending_delete_is_dir = false;
-                                    cx.notify();
-                                }),
-                            ),
+                            icon_btn_tip(
+                                ("sftp-dl", i),
+                                Icon::Download,
+                                false,
+                                "另存为到本地...",
+                                None,
+                                pal,
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                let ent = entry_dl.clone();
+                                let dir = this.ssh.local_sftp_dir.clone();
+                                let fname = ent.name.clone();
+                                ui::pick_save_file_for(
+                                    dir,
+                                    Some(fname),
+                                    window,
+                                    cx,
+                                    move |this, dest, _window, cx| {
+                                        this.ssh.trigger_sftp_download_to(&ent, dest);
+                                        cx.notify();
+                                    },
+                                );
+                            })),
                         );
                 }
+                row = row.child(quick_actions);
             }
-            remote_list = remote_list.child(row);
+
+            let wrapped_row = ui::with_context_menu(
+                ("sftp-rem-ctx", i),
+                row,
+                move |mut menu, _window, _cx| {
+                    let e = entry_ctx.clone();
+                    if e.is_dir {
+                        let w = app_weak_sftp.clone();
+                        let p = e.path.clone();
+                        menu = menu.item(PopupMenuItem::new("打开目录").on_click(
+                            move |_, _window, cx| {
+                                let _ = w.update(cx, |this, cx| {
+                                    this.ssh.trigger_sftp_list(p.clone());
+                                    cx.notify();
+                                });
+                            },
+                        ));
+                    } else {
+                        let w1 = app_weak_sftp.clone();
+                        let p1 = e.path.clone();
+                        let w2 = app_weak_sftp.clone();
+                        let e2 = e.clone();
+                        let w3 = app_weak_sftp.clone();
+                        let e3 = e.clone();
+                        menu = menu
+                            .item(PopupMenuItem::new("在线编辑").on_click(
+                                move |_, _window, cx| {
+                                    let _ = w1.update(cx, |this, cx| {
+                                        this.ssh.trigger_sftp_open_edit(p1.clone());
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                            .item(PopupMenuItem::new("快速下载到本地目录").on_click(
+                                move |_, _window, cx| {
+                                    let _ = w2.update(cx, |this, cx| {
+                                        this.ssh.trigger_sftp_download(&e2);
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                            .item(PopupMenuItem::new("另存为...").on_click(
+                                move |_, window, cx| {
+                                    let _ = w3.update(cx, |this, cx| {
+                                        let dir = this.ssh.local_sftp_dir.clone();
+                                        let fname = e3.name.clone();
+                                        let ent = e3.clone();
+                                        ui::pick_save_file_for(
+                                            dir,
+                                            Some(fname),
+                                            window,
+                                            cx,
+                                            move |this, dest, _window, cx| {
+                                                this.ssh.trigger_sftp_download_to(&ent, dest);
+                                                cx.notify();
+                                            },
+                                        );
+                                    });
+                                },
+                            ));
+                    }
+                    let w_ren = app_weak_sftp.clone();
+                    let p_ren = e.path.clone();
+                    let n_ren = e.name.clone();
+                    let w_chm = app_weak_sftp.clone();
+                    let p_chm = e.path.clone();
+                    let perms = e.permissions;
+                    let w_del = app_weak_sftp.clone();
+                    let p_del = e.path.clone();
+                    let d_del = e.is_dir;
+                    menu.separator()
+                        .item(PopupMenuItem::new("重命名").on_click(move |_, window, cx| {
+                            let _ = w_ren.update(cx, |this, cx| {
+                                this.ssh
+                                    .begin_sftp_rename(p_ren.clone(), n_ren.clone(), window, cx);
+                                cx.notify();
+                            });
+                        }))
+                        .item(PopupMenuItem::new("修改权限 (chmod)").on_click(
+                            move |_, window, cx| {
+                                let _ = w_chm.update(cx, |this, cx| {
+                                    this.ssh.begin_sftp_chmod(p_chm.clone(), perms, window, cx);
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                        .separator()
+                        .item(PopupMenuItem::new("删除").on_click(move |_, _window, cx| {
+                            let _ = w_del.update(cx, |this, cx| {
+                                this.ssh.sftp_pending_delete_path = Some(p_del.clone());
+                                this.ssh.sftp_pending_delete_is_dir = d_del;
+                                cx.notify();
+                            });
+                        }))
+                },
+            );
+            remote_list = remote_list.child(wrapped_row);
         }
     }
 
@@ -8258,7 +9299,7 @@ fn render_sftp_drawer(
                 ),
             )
             .child(
-                icon_btn("sftp-ren-cancel", Icon::X, false, pal).on_click(cx.listener(
+                icon_btn_tip("sftp-ren-cancel", Icon::X, false, "取消重命名", None, pal).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.ssh.sftp_rename_target = None;
                         cx.notify();
@@ -8306,7 +9347,7 @@ fn render_sftp_drawer(
                 ),
             )
             .child(
-                icon_btn("sftp-chmod-cancel", Icon::X, false, pal).on_click(cx.listener(
+                icon_btn_tip("sftp-chmod-cancel", Icon::X, false, "取消修改权限", None, pal).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.ssh.sftp_chmod_target = None;
                         cx.notify();
@@ -8368,7 +9409,7 @@ fn render_sftp_drawer(
                             .child(sz),
                     )
                     .child(
-                        icon_btn(("sftp-loc-up-file", i), Icon::Upload, false, pal).on_click(
+                        icon_btn_tip(("sftp-loc-up-file", i), Icon::Upload, false, "上传到远端当前目录", None, pal).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.ssh
@@ -8418,7 +9459,7 @@ fn render_sftp_drawer(
                         .flex_1()
                         .min_h_0()
                         .w_full()
-                        .overflow_y_scroll()
+                        .overflow_y_scrollbar()
                         .child(local_list),
                 ),
         )
@@ -8462,7 +9503,7 @@ fn render_sftp_drawer(
                                     })),
                             )
                             .child(
-                                icon_btn("sftp-close-edit", Icon::X, false, pal).on_click(
+                                icon_btn_tip("sftp-close-edit", Icon::X, false, "关闭文件编辑", None, pal).on_click(
                                     cx.listener(|this, _, _, cx| {
                                         this.ssh.remote_edit_handle = None;
                                         cx.notify();
@@ -8636,7 +9677,7 @@ fn render_sftp_drawer(
                     })),
                 )
                 .child(
-                    icon_btn("sftp-toggle-dual", Icon::Columns2, dual, pal).on_click(cx.listener(
+                    icon_btn_tip("sftp-toggle-dual", Icon::Columns2, dual, if dual { "切换为单栏 SFTP" } else { "切换为本地/远端双栏" }, None, pal).on_click(cx.listener(
                         |this, _, _, cx| {
                             this.ssh.sftp_mode = if this.ssh.sftp_mode == SftpViewMode::DualPane {
                                 SftpViewMode::Sidebar
@@ -8648,7 +9689,7 @@ fn render_sftp_drawer(
                     )),
                 )
                 .child(
-                    icon_btn("close-sftp-panel", Icon::X, false, pal).on_click(cx.listener(
+                    icon_btn_tip("close-sftp-panel", Icon::X, false, "关闭 SFTP 面板", None, pal).on_click(cx.listener(
                         |this, _, window, cx| {
                             this.ssh.sftp_mode = SftpViewMode::Hidden;
                             window.focus(&this.ssh.canvas_focus);
@@ -8719,6 +9760,21 @@ fn render_sftp_drawer(
                                 .flex_1()
                                 .min_w_0()
                                 .child(v3_input_sm(&ssh.sftp_upload_path_input, pal.bg_1, true)),
+                        )
+                        .child(
+                            browse_icon_btn("sftp-browse-up", "从本机选择文件立即上传", pal)
+                                .on_click(cx.listener(|_this, _, window, cx| {
+                                    ui::pick_file_for(
+                                        "选择要上传到远端的文件",
+                                        window,
+                                        cx,
+                                        |this, path, _window, cx| {
+                                            this.ssh
+                                                .trigger_sftp_upload_local(path.display().to_string());
+                                            cx.notify();
+                                        },
+                                    );
+                                })),
                         )
                         .child(
                             v3_btn(
@@ -8792,7 +9848,7 @@ fn render_sftp_drawer(
                         .min_w_0()
                         .min_h_0()
                         .h_full()
-                        .overflow_y_scroll()
+                        .overflow_y_scrollbar()
                         .child(remote_list),
                 ),
         )
@@ -9280,7 +10336,7 @@ fn render_diagnose_drawer(
                         .child(provider_hint),
                 )
                 .child(
-                    icon_btn("close-diagnose-drawer", Icon::X, false, pal).on_click(cx.listener(
+                    icon_btn_tip("close-diagnose-drawer", Icon::X, false, "关闭诊断侧栏", None, pal).on_click(cx.listener(
                         |this, _, window, cx| {
                             this.ssh.diagnose_drawer_open = false;
                             window.focus(&this.ssh.canvas_focus);
@@ -9296,7 +10352,7 @@ fn render_diagnose_drawer(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
                 .child(body),
         )
         .into_any_element()
@@ -9425,7 +10481,7 @@ fn render_add_host_drawer(
                         .child(if is_editing { "编辑主机" } else { "添加主机" }),
                 )
                 .child(
-                    icon_btn("ssh-add-close", Icon::X, false, pal).on_click(cx.listener(
+                    icon_btn_tip("ssh-add-close", Icon::X, false, "关闭", None, pal).on_click(cx.listener(
                         |this, _, window, cx| {
                             this.ssh.close_host_drawer(window, cx);
                             cx.notify();
@@ -9439,7 +10495,7 @@ fn render_add_host_drawer(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
                 .child(
                     v_flex()
                         .w_full()
@@ -9479,24 +10535,46 @@ fn render_add_host_drawer(
                                 .child(field_lbl("环境"))
                                 .child(env_seg),
                         )
-                        .child(
+                        .child({
+                            let mut proj_opts = vec![DropdownItem::new(
+                                None,
+                                "未归属",
+                                ssh.new_host_project_id.is_none(),
+                            )];
+                            for p in &app.config.projects {
+                                let sel = ssh
+                                    .new_host_project_id
+                                    .as_deref()
+                                    .is_some_and(|a| a.eq_ignore_ascii_case(&p.id));
+                                let mut item = DropdownItem::new(
+                                    Some(p.id.clone()),
+                                    p.display_name().to_owned(),
+                                    sel,
+                                )
+                                .icon(Icon::Folder);
+                                if p.env == EnvironmentLevel::Prod {
+                                    item = item.meta("生产");
+                                }
+                                proj_opts.push(item);
+                            }
                             h_flex()
                                 .w_full()
                                 .items_center()
                                 .justify_between()
                                 .gap(px(8.0))
                                 .child(field_lbl("所属项目"))
-                                .child(
-                                    select_btn("ssh-host-proj-cycle", current_proj_label, pal)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.ssh.new_host_project_id = cycle_project_id(
-                                                this.ssh.new_host_project_id.as_deref(),
-                                                &this.config.projects,
-                                            );
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
+                                .child(ui::v3_select(
+                                    "ssh-host-proj-dd",
+                                    current_proj_label,
+                                    proj_opts,
+                                    pal,
+                                    cx,
+                                    |this, chosen, _window, cx| {
+                                        this.ssh.new_host_project_id = chosen;
+                                        cx.notify();
+                                    },
+                                ))
+                        })
                         .child(
                             v_flex()
                                 .gap(px(4.0))
@@ -9554,6 +10632,7 @@ fn render_add_host_drawer(
                                         })),
                                 );
                             }
+                            let is_key_auth = ssh.new_host_auth_method == AuthMethod::VaultKey;
                             el.child(
                                 v_flex()
                                     .gap(px(6.0))
@@ -9564,16 +10643,85 @@ fn render_add_host_drawer(
                                         true,
                                     ))
                                     .when(!ssh_vault_secrets.is_empty(), |b| b.child(picks))
-                                    .child(field_lbl("直接录入新凭据（加密存入保险库，不落明文）"))
-                                    .child(v3_input_sm(
-                                        &ssh.new_host_secret_value_input,
-                                        pal.bg_1,
-                                        true,
-                                    )),
+                                    .when(is_key_auth, |b| {
+                                        b.child(
+                                            h_flex()
+                                                .w_full()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(field_lbl("私钥内容（加密存入保险库，不落明文）"))
+                                                .child(
+                                                    v3_btn(
+                                                        "ssh-import-key-file",
+                                                        "从私钥文件导入",
+                                                        Some(Icon::FolderOpen),
+                                                        BtnKind::Ghost,
+                                                        false,
+                                                        pal,
+                                                    )
+                                                    .on_click(cx.listener(|_this, _, window, cx| {
+                                                        ui::pick_file_for(
+                                                            "选择 SSH 私钥文件 (id_ed25519 / id_rsa / .pem)",
+                                                            window,
+                                                            cx,
+                                                            |this, path, window, cx| {
+                                                                match std::fs::read_to_string(&path) {
+                                                                    Ok(content) => {
+                                                                        this.ssh
+                                                                            .new_host_private_key_input
+                                                                            .update(cx, |i, cx| {
+                                                                                i.set_value(content, window, cx)
+                                                                            });
+                                                                        this.ssh.host_form_error = None;
+                                                                    }
+                                                                    Err(e) => {
+                                                                        this.ssh.host_form_error = Some(
+                                                                            format!("无法读取私钥文件：{e}"),
+                                                                        );
+                                                                    }
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        );
+                                                    })),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .h(px(92.0))
+                                                .overflow_hidden()
+                                                .child(v3_textarea(
+                                                    &ssh.new_host_private_key_input,
+                                                    pal.bg_1,
+                                                    true,
+                                                )),
+                                        )
+                                    })
+                                    .when(!is_key_auth, |b| {
+                                        b.child(field_lbl("直接录入登录密码（加密存入保险库，不落明文）"))
+                                            .child(v3_input_sm(
+                                                &ssh.new_host_secret_value_input,
+                                                pal.bg_1,
+                                                true,
+                                            ))
+                                    }),
                             )
                         })
                         .when(!gw_ids.is_empty(), |el| {
-                            let gw_ids_cl = gw_ids.clone();
+                            let mut gw_opts = vec![DropdownItem::new(
+                                None,
+                                "直连（不经过网关）",
+                                ssh.new_host_gateway_id.is_none(),
+                            )];
+                            for g in &ssh.store.gateways {
+                                let sel = ssh.new_host_gateway_id.as_deref() == Some(g.id.as_str());
+                                gw_opts.push(
+                                    DropdownItem::new(Some(g.id.clone()), g.name.clone(), sel)
+                                        .icon(Icon::Shield)
+                                        .meta(format!("{}:{}", g.hostname, g.port)),
+                                );
+                            }
                             el.child(
                                 h_flex()
                                     .w_full()
@@ -9581,39 +10729,22 @@ fn render_add_host_drawer(
                                     .justify_between()
                                     .gap(px(8.0))
                                     .pt(px(4.0))
-                                    .child(field_lbl("连接路径（点击切换网关）"))
-                                    .child(
-                                        v3_btn(
-                                            "ssh-add-gw-tog",
-                                            current_gw_name,
-                                            Some(Icon::Shield),
-                                            if gw_on {
-                                                BtnKind::Active
-                                            } else {
-                                                BtnKind::Secondary
-                                            },
-                                            false,
-                                            pal,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.ssh.new_host_gateway_id =
-                                                match &this.ssh.new_host_gateway_id {
-                                                    None => gw_ids_cl.first().cloned(),
-                                                    Some(cur) => {
-                                                        let pos = gw_ids_cl
-                                                            .iter()
-                                                            .position(|id| id == cur);
-                                                        match pos {
-                                                            Some(i) if i + 1 < gw_ids_cl.len() => {
-                                                                Some(gw_ids_cl[i + 1].clone())
-                                                            }
-                                                            _ => None,
-                                                        }
-                                                    }
-                                                };
+                                    .child(field_lbl("连接路径 / 堡垒机网关"))
+                                    .child(ui::v3_select(
+                                        "ssh-add-gw-dd",
+                                        if gw_on {
+                                            current_gw_name
+                                        } else {
+                                            "直连".into()
+                                        },
+                                        gw_opts,
+                                        pal,
+                                        cx,
+                                        |this, chosen, _window, cx| {
+                                            this.ssh.new_host_gateway_id = chosen;
                                             cx.notify();
-                                        })),
-                                    ),
+                                        },
+                                    )),
                             )
                         })
                         .child(
@@ -9749,7 +10880,7 @@ fn render_portal_drawer(
                         .child("从链接连接 4A"),
                 )
                 .child(
-                    icon_btn("ssh-portal-close", Icon::X, false, pal).on_click(cx.listener(
+                    icon_btn_tip("ssh-portal-close", Icon::X, false, "关闭", None, pal).on_click(cx.listener(
                         |this, _, window, cx| {
                             this.ssh.close_portal_drawer(window, cx);
                             cx.notify();
@@ -9869,7 +11000,7 @@ fn render_gateway_drawer(
                         .child(if is_new { "新建堡垒机网关" } else { "编辑堡垒机网关" }),
                 )
                 .child(
-                    icon_btn("ssh-gw-close", Icon::X, false, pal).on_click(cx.listener(
+                    icon_btn_tip("ssh-gw-close", Icon::X, false, "关闭", None, pal).on_click(cx.listener(
                         |this, _, window, cx| {
                             this.ssh.gateway_drawer_id = None;
                             this.ssh.gw_form_error = None;
@@ -9885,7 +11016,7 @@ fn render_gateway_drawer(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
                 .child(
                     v_flex()
                         .w_full()
@@ -9967,19 +11098,43 @@ fn render_gateway_drawer(
                         ),
                 ),
         )
-        .child(
+        .child({
+            let edit_gw_id = ssh.gateway_drawer_id.clone().filter(|id| id != "__new__");
+            let confirming_del = edit_gw_id.is_some() && ssh.confirm_delete_gw_id == edit_gw_id;
             h_flex()
                 .flex_none()
                 .px(px(16.0))
                 .py(px(12.0))
                 .gap(px(8.0))
-                .justify_end()
+                .items_center()
                 .border_t_1()
                 .border_color(pal.line)
+                .when_some(edit_gw_id, |el, gid| {
+                    if confirming_del {
+                        el.child(
+                            v3_btn("ssh-gw-del-ok", "确认删除", Some(Icon::Trash), BtnKind::Danger, false, pal)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.ssh.delete_gateway_by_id(&gid);
+                                    window.focus(&this.ssh.canvas_focus);
+                                    cx.notify();
+                                })),
+                        )
+                    } else {
+                        el.child(
+                            v3_btn("ssh-gw-del", "删除网关", Some(Icon::Trash), BtnKind::Ghost, false, pal)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.ssh.confirm_delete_gw_id = Some(gid.clone());
+                                    cx.notify();
+                                })),
+                        )
+                    }
+                })
+                .child(div().flex_1())
                 .child(
                     v3_btn("ssh-gw-cancel", "取消", None, BtnKind::Ghost, false, pal).on_click(
                         cx.listener(|this, _, window, cx| {
                             this.ssh.gateway_drawer_id = None;
+                            this.ssh.confirm_delete_gw_id = None;
                             this.ssh.gw_form_error = None;
                             window.focus(&this.ssh.canvas_focus);
                             cx.notify();
@@ -9993,8 +11148,8 @@ fn render_gateway_drawer(
                             cx.notify();
                         }),
                     ),
-                ),
-        )
+                )
+        })
         .into_any_element()
 }
 
@@ -10102,7 +11257,7 @@ fn render_import_preview_drawer(
                         .child(format!("确认导入 {} 台主机", hosts.len())),
                 )
                 .child(
-                    icon_btn("ssh-imp-close", Icon::X, false, pal).on_click(cx.listener(
+                    icon_btn_tip("ssh-imp-close", Icon::X, false, "关闭", None, pal).on_click(cx.listener(
                         |this, _, window, cx| {
                             this.ssh.pending_import_hosts = None;
                             window.focus(&this.ssh.canvas_focus);
@@ -10117,7 +11272,7 @@ fn render_import_preview_drawer(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
                 .child(list),
         )
         .child(
@@ -10321,7 +11476,7 @@ fn render_tools_drawer(
                                 )),
                         )
                         .child(
-                            icon_btn(("ssh-tun-cp", i), Icon::Copy, false, pal).on_click(
+                            icon_btn_tip(("ssh-tun-cp", i), Icon::Copy, false, "复制本地转发地址", None, pal).on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(bind.clone()));
                                     this.ssh.status_msg = format!("已复制本地端口 {bind}");
@@ -10330,7 +11485,7 @@ fn render_tools_drawer(
                             ),
                         )
                         .child(
-                            icon_btn(("ssh-tun-x", i), Icon::X, false, pal).on_click(
+                            icon_btn_tip(("ssh-tun-x", i), Icon::X, false, "停止此端口转发", None, pal).on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     this.ssh.close_tunnel(tid.clone());
                                     cx.notify();
@@ -10467,7 +11622,7 @@ fn render_tools_drawer(
                         .child("主机状态、隧道与日志"),
                 )
                 .child(
-                    icon_btn("ssh-tools-close", Icon::X, false, pal).on_click(cx.listener(
+                    icon_btn_tip("ssh-tools-close", Icon::X, false, "关闭", None, pal).on_click(cx.listener(
                         |this, _, window, cx| {
                             this.ssh.tools_drawer_open = false;
                             window.focus(&this.ssh.canvas_focus);
@@ -10482,10 +11637,131 @@ fn render_tools_drawer(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
                 .child(body),
         )
         .into_any_element()
+}
+
+/// Converts a monospace visual column (CJK double-width aware) into a UTF-8 byte index on `line`.
+fn visual_col_to_byte_idx(line: &str, target_col: usize) -> usize {
+    let mut col = 0usize;
+    for (idx, ch) in line.char_indices() {
+        if col >= target_col {
+            return idx;
+        }
+        col += char_display_width(ch);
+    }
+    line.len()
+}
+
+/// Finds the visual-column `(start, end)` of the word/token (IP, path, identifier, or CJK run) at `col`.
+fn word_col_range_at(line: &str, col: usize) -> (usize, usize) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum WordClass {
+        Whitespace,
+        NonAsciiWord,
+        AsciiToken,
+        Punctuation,
+    }
+    let classify = |c: char| -> WordClass {
+        if c.is_whitespace() {
+            WordClass::Whitespace
+        } else if !c.is_ascii() && c.is_alphanumeric() {
+            WordClass::NonAsciiWord
+        } else if c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '_' | '-' | '.' | '/' | ':' | '@' | '~' | '+' | '='
+            )
+        {
+            WordClass::AsciiToken
+        } else {
+            WordClass::Punctuation
+        }
+    };
+    let mut chars_with_col: Vec<(usize, usize, char)> = Vec::new();
+    let mut cur = 0usize;
+    for ch in line.chars() {
+        let w = char_display_width(ch);
+        chars_with_col.push((cur, cur + w, ch));
+        cur += w;
+    }
+    if chars_with_col.is_empty() {
+        return (0, 0);
+    }
+    let hit = chars_with_col
+        .iter()
+        .position(|&(s, e, _)| col >= s && col < e)
+        .unwrap_or(chars_with_col.len() - 1);
+    let target_class = classify(chars_with_col[hit].2);
+    let mut lo = hit;
+    while lo > 0 && classify(chars_with_col[lo - 1].2) == target_class {
+        lo -= 1;
+    }
+    let mut hi = hit;
+    while hi + 1 < chars_with_col.len()
+        && classify(chars_with_col[hi + 1].2) == target_class
+    {
+        hi += 1;
+    }
+    (chars_with_col[lo].0, chars_with_col[hi].1)
+}
+
+/// Overlays a selection background wash onto existing `StyledText` highlight runs without
+/// dropping syntax/ANSI foreground colors, preserving GPUI's sorted non-overlapping run contract.
+fn overlay_selection_highlight(
+    runs: &mut Vec<(std::ops::Range<usize>, HighlightStyle)>,
+    segment: &str,
+    segment_base_byte: usize,
+    sel_start_byte: usize,
+    sel_end_byte: usize,
+    sel_bg: Hsla,
+) {
+    let seg_end = segment_base_byte + segment.len();
+    let ov_s = sel_start_byte.max(segment_base_byte);
+    let ov_e = sel_end_byte.min(seg_end);
+    if ov_s >= ov_e {
+        return;
+    }
+    let local_s = ov_s - segment_base_byte;
+    let local_e = ov_e - segment_base_byte;
+    if !segment.is_char_boundary(local_s) || !segment.is_char_boundary(local_e) {
+        return;
+    }
+
+    // Collect split points and rebuild clean non-overlapping runs.
+    let mut pts: Vec<usize> = vec![0, segment.len(), local_s, local_e];
+    for (r, _) in runs.iter() {
+        if r.start <= segment.len() {
+            pts.push(r.start);
+        }
+        if r.end <= segment.len() {
+            pts.push(r.end);
+        }
+    }
+    pts.sort_unstable();
+    pts.dedup();
+
+    let old = std::mem::take(runs);
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if a >= b {
+            continue;
+        }
+        let mut style = old
+            .iter()
+            .find(|(r, _)| r.start <= a && r.end >= b)
+            .map(|(_, s)| *s)
+            .unwrap_or_default();
+        let in_sel = a >= local_s && b <= local_e;
+        if in_sel {
+            style.background_color = Some(sel_bg);
+        }
+        if in_sel || style != HighlightStyle::default() {
+            runs.push((a..b, style));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -10725,6 +12001,14 @@ Host app-staging-01
         assert!(mis.is_mismatch);
         assert_eq!(mis.expected_fingerprint.as_deref(), Some("SHA256:oldfp"));
         assert_eq!(mis.observed_fingerprint, "SHA256:newfp");
+
+        // Ensure anyhow wrapped error chains formatted with `{:#}` still parse TOFU challenges
+        let wrapped = anyhow::anyhow!("HOST_KEY_UNKNOWN|192.168.1.58:22|SHA256:xyz789")
+            .context("SSH TCP/handshake connect to 192.168.1.58:22");
+        let parsed_chain = parse_tofu_error("s2", &host, &format!("{wrapped:#}")).unwrap();
+        assert!(!parsed_chain.is_mismatch);
+        assert_eq!(parsed_chain.host_port, "192.168.1.58:22");
+        assert_eq!(parsed_chain.observed_fingerprint, "SHA256:xyz789");
     }
 
     #[::core::prelude::v1::test]
@@ -10828,5 +12112,25 @@ Host app-staging-01
         assert_eq!(suffix[0].text, " -la");
         assert_eq!(suffix[0].fg, TermColor::BrightBlack);
         assert!(suffix[0].dim);
+    }
+
+    #[::core::prelude::v1::test]
+    fn terminal_selection_word_and_visual_col_helpers_handle_ascii_and_cjk() {
+        let line = "root@prod:中文 /var/log/nginx.log";
+        // "root@prod:" is cols 0..10, "中文" is cols 10..14 (2 cols each), " " is col 14, "/var/log/nginx.log" is cols 15..33
+        assert_eq!(visual_col_to_byte_idx(line, 0), 0);
+        assert_eq!(visual_col_to_byte_idx(line, 10), "root@prod:".len());
+        assert_eq!(visual_col_to_byte_idx(line, 12), "root@prod:中".len());
+        assert_eq!(visual_col_to_byte_idx(line, 14), "root@prod:中文".len());
+
+        let (ws, we) = word_col_range_at(line, 18);
+        let b_start = visual_col_to_byte_idx(line, ws);
+        let b_end = visual_col_to_byte_idx(line, we);
+        assert_eq!(&line[b_start..b_end], "/var/log/nginx.log");
+
+        let (cs, ce) = word_col_range_at(line, 11);
+        let cb_start = visual_col_to_byte_idx(line, cs);
+        let cb_end = visual_col_to_byte_idx(line, ce);
+        assert_eq!(&line[cb_start..cb_end], "中文");
     }
 }

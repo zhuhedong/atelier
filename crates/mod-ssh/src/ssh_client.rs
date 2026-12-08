@@ -243,7 +243,14 @@ impl LiveSshSession {
         let cfg = build_russh_config(legacy);
         let mut handle = client::connect(cfg, (target_host.as_str(), target_port), handler)
             .await
-            .with_context(|| format!("SSH TCP/handshake connect to {host_port}"))?;
+            .map_err(|e| {
+                let chain = format!("{e:#}");
+                if chain.contains("HOST_KEY_UNKNOWN|") || chain.contains("HOST_KEY_MISMATCH|") {
+                    e
+                } else {
+                    e.context(format!("SSH TCP/handshake connect to {host_port}"))
+                }
+            })?;
 
         let authed = authenticate_handle(&mut handle, &username, auth).await?;
         if !authed {

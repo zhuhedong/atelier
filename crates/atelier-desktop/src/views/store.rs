@@ -893,17 +893,33 @@ pub fn render_module_store(
                             ),
                     )
                     .when_some(dl_url, |el, url| {
+                        let url_copy = url.clone();
                         el.child(
                             v3_btn(
-                                "copy-host-dl-banner",
-                                "复制链接",
-                                Some(Icon::Copy),
+                                "open-host-dl-banner",
+                                "前往下载",
+                                Some(Icon::ExternalLink),
                                 BtnKind::Primary,
                                 false,
                                 pal,
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                                cx.open_url(&url);
+                                this.store_status_msg = "已在浏览器中打开主程序下载页".into();
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            crate::ui::icon_btn_tip(
+                                "copy-host-dl-banner",
+                                Icon::Copy,
+                                false,
+                                "复制下载链接",
+                                None,
+                                pal,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(url_copy.clone()));
                                 this.store_status_msg = "已复制主程序新版本下载链接".into();
                                 cx.notify();
                             })),
@@ -940,7 +956,22 @@ pub fn render_module_store(
                                     .child(v3_input(&app.mirror_input, pal.bg_1, true)),
                             )
                             .child(
-                                v3_btn(
+                                v3_btn("save-mirror-btn", "保存", None, BtnKind::Secondary, false, pal)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let m = this.mirror_input.read(cx).value().trim().to_owned();
+                                        this.config.modman.mirror_prefix =
+                                            (!m.is_empty()).then_some(m);
+                                        this.save_config();
+                                        this.store_status_msg = if this.config.modman.mirror_prefix.is_some() {
+                                            "已保存下载镜像前缀".into()
+                                        } else {
+                                            "已清除镜像前缀，恢复直连".into()
+                                        };
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                crate::ui::v3_btn_state(
                                     "refresh-registry",
                                     if app.store_state.refreshing_registry {
                                         "同步中"
@@ -950,12 +981,14 @@ pub fn render_module_store(
                                     Some(Icon::Sync),
                                     BtnKind::Secondary,
                                     false,
+                                    app.store_state.refreshing_registry,
                                     pal,
                                 )
-                                .when(app.store_state.refreshing_registry, |el| el.opacity(0.55))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.trigger_remote_registry_refresh(cx);
-                                })),
+                                .when(!app.store_state.refreshing_registry, |el| {
+                                    el.on_click(cx.listener(|this, _, _, cx| {
+                                        this.trigger_remote_registry_refresh(cx);
+                                    }))
+                                }),
                             ),
                     )
                     .child(
@@ -990,17 +1023,33 @@ pub fn render_module_store(
                         .filter(|p| p.has_update)
                         .and_then(|p| p.download_url.clone()),
                     |el, url| {
+                        let url_copy = url.clone();
                         el.child(
                             v3_btn(
-                                "copy-host-dl",
-                                "复制链接",
-                                Some(Icon::Copy),
+                                "open-host-dl",
+                                "前往下载",
+                                Some(Icon::ExternalLink),
                                 BtnKind::Secondary,
                                 false,
                                 pal,
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                                cx.open_url(&url);
+                                this.store_status_msg = "已在浏览器中打开主程序下载页".into();
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            crate::ui::icon_btn_tip(
+                                "copy-host-dl",
+                                Icon::Copy,
+                                false,
+                                "复制下载链接",
+                                None,
+                                pal,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(url_copy.clone()));
                                 this.store_status_msg = "已复制主程序新版本下载链接".into();
                                 cx.notify();
                             })),

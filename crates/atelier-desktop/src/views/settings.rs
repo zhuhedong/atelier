@@ -6,13 +6,16 @@ use crate::app::{AtelierApp, SettingsTab};
 use crate::icons::{Icon, icon_16};
 use crate::theme::{AtelierPalette, format_thousands, mono_font_family};
 use crate::ui::{
-    BtnKind, kbd, kv_row, kv_row_top, seg_container, seg_item, select_btn, settings_card,
-    sidebar_row, sub_heading, toggle_switch, v3_btn, v3_input,
+    self, BtnKind, DropdownItem, browse_icon_btn, icon_btn_tip, kbd, kv_row, kv_row_top,
+    seg_container, seg_item, settings_card, sidebar_row, sub_heading, toggle_switch, v3_btn,
+    v3_btn_state, v3_input, v3_input_sm,
 };
 use atelier_host_core::HostMetricsSnapshot;
+use atelier_protocol::EnvironmentLevel;
 use atelier_vault::SecretScope;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
+use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{h_flex, v_flex};
 
 /// Renders the 8 settings sections inside the unified 248px left sidebar (`sides.mjs`).
@@ -44,7 +47,7 @@ pub fn render_settings_sidebar(
         .id("settings-sidebar-scroll")
         .size_full()
         .min_h_0()
-        .overflow_y_scroll()
+        .overflow_y_scrollbar()
         .child(list)
         .into_any_element()
 }
@@ -72,7 +75,7 @@ pub fn render_settings(
         .size_full()
         .min_h_0()
         .min_w_0()
-        .overflow_y_scroll()
+        .overflow_y_scrollbar()
         .px(px(44.0))
         .py(px(48.0))
         .child(v_flex().flex_none().w_full().max_w(px(760.0)).child(body))
@@ -159,31 +162,41 @@ fn render_general_tab(
                 )
                 .child(theme_seg),
         )
-        .child(
+        .child({
+            let mut proj_opts = vec![
+                DropdownItem::new(None, "全部项目", app.active_project_id.is_none())
+                    .icon(Icon::Layers),
+            ];
+            for p in &app.config.projects {
+                let sel = app
+                    .active_project_id
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(&p.id));
+                let mut item = DropdownItem::new(Some(p.id.clone()), p.display_name().to_owned(), sel)
+                    .icon(Icon::Folder);
+                if p.env == EnvironmentLevel::Prod {
+                    item = item.meta("生产");
+                }
+                proj_opts.push(item);
+            }
             kv_row("当前项目", false, pal)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(pal.text_1)
-                        .child(app.active_project_label()),
-                )
+                .child(div().flex_1().min_w_0())
                 .child(
                     h_flex()
                         .flex_none()
                         .gap(px(8.0))
-                        .child(
-                            v3_btn("set-proj-cycle", "切换项目", None, BtnKind::Secondary, false, pal)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let next = crate::ui::cycle_project_id(
-                                        this.active_project_id.as_deref(),
-                                        &this.config.projects,
-                                    );
-                                    this.set_active_project(next);
-                                    cx.notify();
-                                })),
-                        )
+                        .items_center()
+                        .child(ui::v3_select(
+                            "set-proj-dd",
+                            app.active_project_label(),
+                            proj_opts,
+                            pal,
+                            cx,
+                            |this, chosen, _window, cx| {
+                                this.set_active_project(chosen);
+                                cx.notify();
+                            },
+                        ))
                         .child(
                             v3_btn(
                                 "set-proj-manage",
@@ -197,8 +210,8 @@ fn render_general_tab(
                                 this.open_project_management(cx);
                             })),
                         ),
-                ),
-        )
+                )
+        })
         .child(
             kv_row("终端字号", false, pal)
                 .child(
@@ -214,24 +227,42 @@ fn render_general_tab(
                         .flex_none()
                         .gap(px(8.0))
                         .child(
-                            v3_btn("set-tf-dec", "减小", None, BtnKind::Secondary, false, pal)
-                                .when(at_min_font, |el| el.opacity(0.45))
-                                .on_click(cx.listener(|this, _, _, cx| {
+                            v3_btn_state(
+                                "set-tf-dec",
+                                "减小",
+                                None,
+                                BtnKind::Secondary,
+                                false,
+                                at_min_font,
+                                pal,
+                            )
+                            .when(!at_min_font, |el| {
+                                el.on_click(cx.listener(|this, _, _, cx| {
                                     this.config.terminal_font_size =
                                         this.config.terminal_font_size.saturating_sub(1).max(11);
                                     this.save_config();
                                     cx.notify();
-                                })),
+                                }))
+                            }),
                         )
                         .child(
-                            v3_btn("set-tf-inc", "增大", None, BtnKind::Secondary, false, pal)
-                                .when(at_max_font, |el| el.opacity(0.45))
-                                .on_click(cx.listener(|this, _, _, cx| {
+                            v3_btn_state(
+                                "set-tf-inc",
+                                "增大",
+                                None,
+                                BtnKind::Secondary,
+                                false,
+                                at_max_font,
+                                pal,
+                            )
+                            .when(!at_max_font, |el| {
+                                el.on_click(cx.listener(|this, _, _, cx| {
                                     this.config.terminal_font_size =
                                         (this.config.terminal_font_size + 1).min(18);
                                     this.save_config();
                                     cx.notify();
-                                })),
+                                }))
+                            }),
                         ),
                 ),
         )
@@ -435,29 +466,29 @@ fn render_vault_tab(
     }
 
     main_card = main_card
-        .child(
+        .child({
+            let lock_opts = [5u64, 15, 30, 60]
+                .into_iter()
+                .map(|m| DropdownItem::new(m, format!("{m} 分钟"), m == lock_mins))
+                .collect();
             kv_row("自动锁定", false, pal)
                 .child(div().flex_1().min_w_0())
-                .child(
-                    select_btn("vault-idle-sel", format!("{lock_mins} 分钟"), pal).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.config.vault_idle_lock_mins =
-                                match this.config.vault_idle_lock_mins {
-                                    5 => 15,
-                                    15 => 30,
-                                    30 => 60,
-                                    _ => 5,
-                                };
-                            let mins = this.config.vault_idle_lock_mins;
-                            if let Ok(mut v) = this.vault.lock() {
-                                v.set_idle_timeout(std::time::Duration::from_secs(mins * 60));
-                            }
-                            this.save_config();
-                            cx.notify();
-                        }),
-                    ),
-                ),
-        )
+                .child(ui::v3_select(
+                    "vault-idle-dd",
+                    format!("{lock_mins} 分钟"),
+                    lock_opts,
+                    pal,
+                    cx,
+                    |this, mins, _window, cx| {
+                        this.config.vault_idle_lock_mins = mins;
+                        if let Ok(mut v) = this.vault.lock() {
+                            v.set_idle_timeout(std::time::Duration::from_secs(mins * 60));
+                        }
+                        this.save_config();
+                        cx.notify();
+                    },
+                ))
+        })
         .child(
             kv_row("系统钥匙串", false, pal)
                 .child(
@@ -581,6 +612,67 @@ fn render_vault_tab(
             );
     }
 
+    // Search & scope filter bar for saved credentials (only when unlocked & non-empty)
+    let vault_query = app.vault_search_input.read(cx).value().trim().to_lowercase();
+    let scope_filter = app.vault_scope_filter;
+    let filtered_secrets: Vec<&atelier_vault::SecretMetadata> = app
+        .vault_secrets
+        .iter()
+        .filter(|sec| {
+            let scope_ok = scope_filter.is_none_or(|sf| sf == sec.scope);
+            let q_ok = vault_query.is_empty()
+                || sec.label.to_lowercase().contains(&vault_query)
+                || sec.id.to_lowercase().contains(&vault_query)
+                || scope_display(sec.scope).1.to_lowercase().contains(&vault_query);
+            scope_ok && q_ok
+        })
+        .collect();
+
+    let vault_filter_bar = (!app.vault_locked && !app.vault_secrets.is_empty()).then(|| {
+        let mut scope_seg = seg_container(pal).child(
+            seg_item("vf-all", "全部", scope_filter.is_none(), pal).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.vault_scope_filter = None;
+                    cx.notify();
+                },
+            )),
+        );
+        for (sc, lbl) in [
+            (SecretScope::Ssh, "SSH"),
+            (SecretScope::Db, "数据库"),
+            (SecretScope::Rdp, "远程桌面"),
+            (SecretScope::RemoteAi, "AI"),
+            (SecretScope::Sync, "同步"),
+        ] {
+            scope_seg = scope_seg.child(
+                seg_item(
+                    SharedString::from(format!("vf-{sc:?}")),
+                    lbl,
+                    scope_filter == Some(sc),
+                    pal,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.vault_scope_filter = Some(sc);
+                    cx.notify();
+                })),
+            );
+        }
+        h_flex()
+            .flex_none()
+            .w_full()
+            .mb(px(8.0))
+            .gap(px(8.0))
+            .items_center()
+            .flex_wrap()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(180.0))
+                    .child(v3_input_sm(&app.vault_search_input, pal.bg_2, false)),
+            )
+            .child(scope_seg)
+    });
+
     // Saved credentials table (`.cr`)
     let mut table = settings_card(pal).child(
         h_flex()
@@ -594,8 +686,8 @@ fn render_vault_tab(
             .line_height(px(16.0))
             .text_color(pal.text_3)
             .child(div().flex_1().min_w_0().child("名称与密钥 ID"))
-            .child(div().flex_none().w(px(92.0)).child("用途"))
-            .child(div().flex_none().w(px(196.0)).text_right().child("操作")),
+            .child(div().flex_none().w(px(84.0)).child("用途"))
+            .child(div().flex_none().w(px(236.0)).text_right().child("操作")),
     );
 
     if app.vault_locked {
@@ -624,162 +716,285 @@ fn render_vault_tab(
                 .text_color(pal.text_3)
                 .child("还没有保存凭据"),
         );
+    } else if filtered_secrets.is_empty() {
+        table = table.child(
+            div()
+                .flex_none()
+                .px(px(16.0))
+                .py(px(16.0))
+                .border_t_1()
+                .border_color(pal.line)
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .text_color(pal.text_3)
+                .child("没有匹配的凭据"),
+        );
     } else {
         let row_hover = pal.raise;
-        for (i, sec) in app.vault_secrets.iter().enumerate() {
+        for (i, sec) in filtered_secrets.iter().enumerate() {
             let (ic, scope_lbl) = scope_display(sec.scope);
             let sid_copy = sec.id.clone();
+            let sid_rot = sec.id.clone();
             let sid_ask = sec.id.clone();
             let sid_del = sec.id.clone();
             let confirming = app.confirm_delete_secret_id.as_deref() == Some(sec.id.as_str());
+            let rotating = app.rotating_secret_id.as_deref() == Some(sec.id.as_str());
             let copied = app
                 .vault_copied_secret_id
                 .as_ref()
                 .is_some_and(|(id, at)| id == &sec.id && at.elapsed() < std::time::Duration::from_secs(2));
             table = table.child(
-                h_flex()
+                v_flex()
                     .id(("sec-row", i))
                     .flex_none()
                     .w_full()
-                    .min_h(px(50.0))
-                    .px(px(16.0))
-                    .py(px(6.0))
-                    .gap(px(12.0))
-                    .items_center()
                     .border_t_1()
                     .border_color(pal.line)
-                    .hover(move |s| s.bg(row_hover))
                     .child(
                         h_flex()
-                            .flex_1()
-                            .min_w_0()
+                            .w_full()
+                            .min_h(px(50.0))
+                            .px(px(16.0))
+                            .py(px(6.0))
                             .gap(px(12.0))
                             .items_center()
-                            .child(icon_16(ic, pal.text_3))
+                            .hover(move |s| s.bg(row_hover))
                             .child(
-                                v_flex()
+                                h_flex()
                                     .flex_1()
                                     .min_w_0()
+                                    .gap(px(12.0))
+                                    .items_center()
+                                    .child(icon_16(ic, pal.text_3))
                                     .child(
-                                        div()
-                                            .truncate()
-                                            .text_color(pal.text_1)
-                                            .child(sec.label.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_family(mono_font_family())
-                                            .text_size(px(11.0))
-                                            .line_height(px(16.0))
-                                            .text_color(pal.text_3)
-                                            .child(sec.id.clone()),
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_color(pal.text_1)
+                                                    .child(sec.label.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .font_family(mono_font_family())
+                                                    .text_size(px(11.0))
+                                                    .line_height(px(16.0))
+                                                    .text_color(pal.text_3)
+                                                    .child(sec.id.clone()),
+                                            ),
                                     ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(84.0))
+                                    .text_size(px(12.0))
+                                    .text_color(pal.text_2)
+                                    .truncate()
+                                    .child(scope_lbl),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .w(px(236.0))
+                                    .gap(px(4.0))
+                                    .items_center()
+                                    .justify_end()
+                                    .when(!confirming, |el| {
+                                        el.child(
+                                            v3_btn(
+                                                ("rot-sec-ask", i),
+                                                "更新",
+                                                Some(Icon::Pencil),
+                                                if rotating {
+                                                    BtnKind::Active
+                                                } else {
+                                                    BtnKind::Ghost
+                                                },
+                                                false,
+                                                pal,
+                                            )
+                                            .on_click(cx.listener(
+                                                move |this, _, window, cx| {
+                                                    if this.rotating_secret_id.as_deref()
+                                                        == Some(sid_rot.as_str())
+                                                    {
+                                                        this.rotating_secret_id = None;
+                                                        this.rotating_secret_val_input.update(
+                                                            cx,
+                                                            |inp, cx| {
+                                                                inp.set_value(
+                                                                    String::new(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        );
+                                                    } else {
+                                                        this.rotating_secret_id =
+                                                            Some(sid_rot.clone());
+                                                        this.confirm_delete_secret_id = None;
+                                                        this.rotating_secret_val_input.update(
+                                                            cx,
+                                                            |inp, cx| {
+                                                                inp.set_value(
+                                                                    String::new(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                                inp.focus(window, cx);
+                                                            },
+                                                        );
+                                                    }
+                                                    cx.notify();
+                                                },
+                                            )),
+                                        )
+                                        .child(
+                                            v3_btn(
+                                                ("copy-sec-id", i),
+                                                if copied { "已复制" } else { "复制 ID" },
+                                                Some(if copied { Icon::Check } else { Icon::Copy }),
+                                                BtnKind::Ghost,
+                                                false,
+                                                pal,
+                                            )
+                                            .on_click(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                                        sid_copy.clone(),
+                                                    ));
+                                                    this.vault_copied_secret_id = Some((
+                                                        sid_copy.clone(),
+                                                        std::time::Instant::now(),
+                                                    ));
+                                                    this.vault_status_msg =
+                                                        format!("已复制密钥 ID：{sid_copy}");
+                                                    cx.notify();
+                                                },
+                                            )),
+                                        )
+                                        .child(
+                                            v3_btn(
+                                                ("del-sec-ask", i),
+                                                "移除",
+                                                None,
+                                                BtnKind::Ghost,
+                                                false,
+                                                pal,
+                                            )
+                                            .on_click(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    this.confirm_delete_secret_id =
+                                                        Some(sid_ask.clone());
+                                                    this.rotating_secret_id = None;
+                                                    cx.notify();
+                                                },
+                                            )),
+                                        )
+                                    })
+                                    .when(confirming, |el| {
+                                        el.child(
+                                            v3_btn(
+                                                ("del-sec-confirm", i),
+                                                "确认移除",
+                                                None,
+                                                BtnKind::Danger,
+                                                false,
+                                                pal,
+                                            )
+                                            .on_click(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    this.confirm_delete_secret_id = None;
+                                                    this.delete_vault_secret(&sid_del, cx);
+                                                },
+                                            )),
+                                        )
+                                        .child(
+                                            v3_btn(
+                                                ("del-sec-cancel", i),
+                                                "取消",
+                                                None,
+                                                BtnKind::Ghost,
+                                                false,
+                                                pal,
+                                            )
+                                            .on_click(cx.listener(
+                                                |this, _, _, cx| {
+                                                    this.confirm_delete_secret_id = None;
+                                                    cx.notify();
+                                                },
+                                            )),
+                                        )
+                                    }),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(92.0))
-                            .text_size(px(12.0))
-                            .text_color(pal.text_2)
-                            .truncate()
-                            .child(scope_lbl),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_none()
-                            .w(px(196.0))
-                            .gap(px(6.0))
-                            .items_center()
-                            .justify_end()
-                            .when(!confirming, |el| {
-                                el.child(
-                                    v3_btn(
-                                        ("copy-sec-id", i),
-                                        if copied { "已复制" } else { "复制 ID" },
-                                        Some(if copied { Icon::Check } else { Icon::Copy }),
-                                        BtnKind::Ghost,
-                                        false,
-                                        pal,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                sid_copy.clone(),
-                                            ));
-                                            this.vault_copied_secret_id = Some((
-                                                sid_copy.clone(),
-                                                std::time::Instant::now(),
-                                            ));
-                                            this.vault_status_msg =
-                                                format!("已复制密钥 ID：{sid_copy}");
-                                            cx.notify();
-                                        },
-                                    )),
+                    .when(rotating, |el| {
+                        el.child(
+                            h_flex()
+                                .w_full()
+                                .px(px(16.0))
+                                .pb(px(10.0))
+                                .gap(px(8.0))
+                                .items_center()
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        v3_input_sm(&app.rotating_secret_val_input, pal.bg_1, true)
+                                            .mask_toggle(),
+                                    ),
                                 )
                                 .child(
                                     v3_btn(
-                                        ("del-sec-ask", i),
-                                        "移除",
-                                        None,
-                                        BtnKind::Ghost,
+                                        ("rot-sec-save", i),
+                                        "保存新凭据",
+                                        Some(Icon::Check),
+                                        BtnKind::Primary,
                                         false,
                                         pal,
                                     )
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.confirm_delete_secret_id = Some(sid_ask.clone());
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                            })
-                            .when(confirming, |el| {
-                                el.child(
-                                    v3_btn(
-                                        ("del-sec-confirm", i),
-                                        "确认移除",
-                                        None,
-                                        BtnKind::Danger,
-                                        false,
-                                        pal,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.confirm_delete_secret_id = None;
-                                            this.delete_vault_secret(&sid_del, cx);
-                                        },
-                                    )),
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.rotate_vault_secret(window, cx);
+                                    })),
                                 )
                                 .child(
                                     v3_btn(
-                                        ("del-sec-cancel", i),
+                                        ("rot-sec-cancel", i),
                                         "取消",
                                         None,
                                         BtnKind::Ghost,
                                         false,
                                         pal,
                                     )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.confirm_delete_secret_id = None;
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                            }),
-                    ),
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.rotating_secret_id = None;
+                                        this.rotating_secret_val_input
+                                            .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
+                                        cx.notify();
+                                    })),
+                                ),
+                        )
+                    }),
             );
         }
     }
 
-    page.child(sub_heading(
-        format!("已保存 {} 条", format_thousands(app.vault_secrets.len())),
-        pal,
-    ))
-    .child(table)
-    .into_any_element()
+    let heading_text = if filtered_secrets.len() != app.vault_secrets.len() && !app.vault_locked {
+        format!(
+            "已保存 {} 条（显示 {} 条）",
+            format_thousands(app.vault_secrets.len()),
+            format_thousands(filtered_secrets.len())
+        )
+    } else {
+        format!("已保存 {} 条", format_thousands(app.vault_secrets.len()))
+    };
+
+    page.child(sub_heading(heading_text, pal))
+        .when_some(vault_filter_bar, |el, bar| el.child(bar))
+        .child(table)
+        .into_any_element()
 }
 
 fn render_network_tab(
@@ -888,6 +1103,23 @@ fn render_network_tab(
                     .flex_1()
                     .min_w_0()
                     .child(v3_input(&app.custom_ca_input, pal.bg_1, true)),
+            )
+            .child(
+                browse_icon_btn("browse-ca-btn", "选择 PEM 根证书文件", pal).on_click(
+                    cx.listener(|_this, _, window, cx| {
+                        ui::pick_file_for(
+                            "选择企业根证书 (.pem / .crt)",
+                            window,
+                            cx,
+                            |this, path, window, cx| {
+                                let p = path.display().to_string();
+                                this.custom_ca_input
+                                    .update(cx, |i, cx| i.set_value(p, window, cx));
+                                this.add_custom_ca_cert(window, cx);
+                            },
+                        );
+                    }),
+                ),
             )
             .child(
                 v3_btn("add-ca-btn", "添加", Some(Icon::Plus), BtnKind::Secondary, false, pal)
@@ -1048,32 +1280,78 @@ fn render_diagnostics_tab(
                     )),
             ),
         )
-        .child(
-            kv_row("数据目录", false, pal).child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .font_family(mono_font_family())
-                    .text_size(px(12.0))
-                    .line_height(px(16.0))
-                    .text_color(pal.text_3)
-                    .truncate()
-                    .child(app.paths.data_dir.display().to_string()),
-            ),
-        )
-        .child(
-            kv_row("缓存目录", false, pal).child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .font_family(mono_font_family())
-                    .text_size(px(12.0))
-                    .line_height(px(16.0))
-                    .text_color(pal.text_3)
-                    .truncate()
-                    .child(app.paths.cache_dir.display().to_string()),
-            ),
-        );
+        .child({
+            let data_dir = app.paths.data_dir.clone();
+            let data_dir_str = data_dir.display().to_string();
+            let data_copy = data_dir_str.clone();
+            kv_row("数据目录", false, pal)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(mono_font_family())
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
+                        .text_color(pal.text_3)
+                        .truncate()
+                        .child(data_dir_str),
+                )
+                .child(
+                    icon_btn_tip("diag-copy-data", Icon::Copy, false, "复制数据目录路径", None, pal)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(data_copy.clone()));
+                            this.push_toast(
+                                gpui_component::notification::NotificationType::Info,
+                                "已复制数据目录路径",
+                                window,
+                                cx,
+                            );
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    icon_btn_tip("diag-open-data", Icon::FolderOpen, false, "在系统文件管理器中打开", None, pal)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.reveal_path(&data_dir);
+                        })),
+                )
+        })
+        .child({
+            let cache_dir = app.paths.cache_dir.clone();
+            let cache_dir_str = cache_dir.display().to_string();
+            let cache_copy = cache_dir_str.clone();
+            kv_row("缓存目录", false, pal)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(mono_font_family())
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
+                        .text_color(pal.text_3)
+                        .truncate()
+                        .child(cache_dir_str),
+                )
+                .child(
+                    icon_btn_tip("diag-copy-cache", Icon::Copy, false, "复制缓存目录路径", None, pal)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(cache_copy.clone()));
+                            this.push_toast(
+                                gpui_component::notification::NotificationType::Info,
+                                "已复制缓存目录路径",
+                                window,
+                                cx,
+                            );
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    icon_btn_tip("diag-open-cache", Icon::FolderOpen, false, "在系统文件管理器中打开", None, pal)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.reveal_path(&cache_dir);
+                        })),
+                )
+        });
 
     let mut task_card = settings_card(pal).child(
         h_flex()

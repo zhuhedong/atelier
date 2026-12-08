@@ -9,8 +9,8 @@
 //! - Graph (bidirectional wikilink graph with "linked only" filter)
 
 use super::markdown_view::{
-    MdBlock, highlight_wash_and_ink, parse_markdown_blocks_with_lines, render_inline_text,
-    render_md_table,
+    MdBlock, ReaderTextCtx, highlight_wash_and_ink, parse_markdown_blocks_with_lines,
+    render_inline_text, render_md_table,
 };
 use super::{
     KnowledgeDrawer, KnowledgePaneMode, KnowledgeViewState, RagScope, clear_github_pat_from_vault,
@@ -22,12 +22,14 @@ use crate::app::{AtelierApp, MainSection, SettingsTab};
 use crate::icons::{Icon, icon_12, icon_14};
 use crate::theme::{AtelierPalette, dim, format_thousands, mono_font_family};
 use crate::ui::{
-    BtnKind, icon_btn, seg_container, seg_item, status_dot, toggle_switch, v3_btn, v3_input,
-    v3_textarea,
+    BtnKind, icon_btn_tip, seg_container, seg_item, status_dot, toggle_switch, v3_btn,
+    v3_btn_state, v3_input, v3_textarea,
 };
 use chrono::Local;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
+use gpui_component::notification::NotificationType;
+use gpui_component::scroll::ScrollableElement;
 use gpui_component::{h_flex, v_flex};
 use mod_knowledge::markdown::{extract_toc, split_frontmatter};
 use mod_knowledge::model::{HighlightColor, KnowledgeKind};
@@ -69,7 +71,7 @@ pub fn render_drawer(
         KnowledgeDrawer::None => div().into_any_element(),
     };
 
-    v_flex()
+    let panel = v_flex()
         .id("kn-drawer")
         .absolute()
         .top(dim::TOOL_H)
@@ -83,6 +85,7 @@ pub fn render_drawer(
         .shadow_lg()
         .overflow_hidden()
         .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             h_flex()
                 .flex_none()
@@ -102,12 +105,12 @@ pub fn render_drawer(
                 )
                 .child(div().flex_1())
                 .child(
-                    icon_btn("kn-drawer-close", Icon::X, false, pal).on_click(cx.listener(
-                        |this, _, window, cx| {
+                    icon_btn_tip("kn-drawer-close", Icon::X, false, "关闭侧栏", Some("Esc"), pal).on_click(
+                        cx.listener(|this, _, window, cx| {
                             this.knowledge.close_active_drawer(window, cx);
                             cx.notify();
-                        },
-                    )),
+                        }),
+                    ),
                 ),
         )
         .child(
@@ -116,9 +119,25 @@ pub fn render_drawer(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
                 .child(div().w_full().p(px(16.0)).child(body)),
+        );
+
+    div()
+        .id("kn-drawer-backdrop")
+        .absolute()
+        .top(dim::TOOL_H)
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                this.knowledge.close_active_drawer(window, cx);
+                cx.notify();
+            }),
         )
+        .child(panel)
         .into_any_element()
 }
 
@@ -602,7 +621,7 @@ fn render_versions_drawer(
                         .id("kn-ver-preview-box")
                         .w_full()
                         .max_h(px(320.0))
-                        .overflow_y_scroll()
+                        .overflow_y_scrollbar()
                         .p(px(10.0))
                         .rounded(dim::RAD_ROW)
                         .bg(pal.bg_1)
@@ -1190,6 +1209,7 @@ fn format_rag_cite_markers(raw: &str) -> String {
 
 fn render_formatted_rag_markdown(
     markdown: &str,
+    rctx: &ReaderTextCtx,
     pal: &AtelierPalette,
     cx: &mut Context<AtelierApp>,
 ) -> Div {
@@ -1216,6 +1236,7 @@ fn render_formatted_rag_markdown(
                     px(13.0),
                     px(22.0),
                     pal.text_1,
+                    rctx,
                     pal,
                     cx,
                 ));
@@ -1242,6 +1263,7 @@ fn render_formatted_rag_markdown(
                             px(13.0),
                             px(22.0),
                             pal.text_1,
+                            rctx,
                             pal,
                             cx,
                         ))),
@@ -1270,6 +1292,7 @@ fn render_formatted_rag_markdown(
                             px(13.0),
                             px(22.0),
                             pal.text_1,
+                            rctx,
                             pal,
                             cx,
                         ))),
@@ -1303,6 +1326,7 @@ fn render_formatted_rag_markdown(
                             px(13.0),
                             px(22.0),
                             if checked { pal.text_3 } else { pal.text_1 },
+                            rctx,
                             pal,
                             cx,
                         ))),
@@ -1340,13 +1364,14 @@ fn render_formatted_rag_markdown(
                             px(12.0),
                             px(20.0),
                             pal.text_2,
+                            rctx,
                             pal,
                             cx,
                         )),
                 );
             }
             MdBlock::Table { headers, rows } => {
-                out = out.child(render_md_table(10_000 + i, &headers, &rows, pal, cx));
+                out = out.child(render_md_table(10_000 + i, &headers, &rows, rctx, pal, cx));
             }
             MdBlock::HorizontalRule => {
                 out = out.child(div().my(px(4.0)).h(px(1.0)).w_full().bg(pal.line));
@@ -1505,15 +1530,15 @@ fn render_rag_drawer(
                             ),
                     )
                     .child(
-                        v3_btn(
+                        v3_btn_state(
                             "kn-rag-build-embed",
                             if ks.embedding_busy { "索引中" } else { "更新索引" },
                             Some(Icon::Zap),
                             BtnKind::Secondary,
                             false,
+                            ks.embedding_busy,
                             pal,
                         )
-                        .when(ks.embedding_busy, |b| b.opacity(0.55))
                         .on_click(cx.listener(|this, _, _, cx| {
                             if !this.knowledge.embedding_busy {
                                 start_embedding_index_task(this, cx);
@@ -1533,6 +1558,7 @@ fn render_rag_drawer(
 
     let mut ans_area = v_flex().w_full().gap(px(12.0));
     if let Some(ans) = &ks.rag_answer {
+        let ans_copy = ans.answer_markdown.clone();
         ans_area = ans_area.child(
             v_flex()
                 .w_full()
@@ -1543,14 +1569,41 @@ fn render_rag_drawer(
                 .border_1()
                 .border_color(pal.line)
                 .child(
-                    div()
-                        .text_size(px(12.0))
-                        .line_height(px(16.0))
-                        .text_color(pal.text_3)
-                        .truncate()
-                        .child(ans.model.clone()),
+                    h_flex()
+                        .w_full()
+                        .gap(px(8.0))
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.0))
+                                .line_height(px(16.0))
+                                .text_color(pal.text_3)
+                                .truncate()
+                                .child(ans.model.clone()),
+                        )
+                        .child(
+                            icon_btn_tip("kn-rag-copy-ans", Icon::Copy, false, "复制回答", None, pal)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        ans_copy.clone(),
+                                    ));
+                                    this.push_toast(
+                                        NotificationType::Info,
+                                        "已复制 AI 回答",
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
                 )
-                .child(render_formatted_rag_markdown(&ans.answer_markdown, pal, cx)),
+                .child(render_formatted_rag_markdown(
+                    &ans.answer_markdown,
+                    &ReaderTextCtx::for_rag(ks),
+                    pal,
+                    cx,
+                )),
         );
         if !ans.citations.is_empty() {
             ans_area = ans_area.child(
@@ -1956,12 +2009,11 @@ fn render_graph_drawer(
                     })),
                 )
                 .child(
-                    icon_btn("kn-gr-refresh", Icon::Sync, false, pal).on_click(cx.listener(
-                        |this, _, _, cx| {
+                    icon_btn_tip("kn-gr-refresh", Icon::Sync, false, "刷新双链关系图", None, pal)
+                        .on_click(cx.listener(|this, _, _, cx| {
                             this.knowledge.refresh_graph();
                             cx.notify();
-                        },
-                    )),
+                        })),
                 ),
         )
         .child(div().h(px(1.0)).w_full().bg(pal.line))

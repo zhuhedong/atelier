@@ -5,11 +5,11 @@
 //! combination as a reusable workspace preset. Preserves the v3 pencil-draft rule (Runbook steps
 //! populate SSH Compose Bar or DB SQL editor as drafts and NEVER auto-execute).
 
-use crate::app::{AtelierApp, MainSection};
+use crate::app::{AtelierApp, MainSection, ResizeTarget};
 use crate::icons::{Icon, icon_14, icon_16};
 use crate::theme::{AtelierPalette, dim, mono_font_family};
 use crate::ui::{
-    BtnKind, env_badge, icon_btn, seg_container, seg_item, status_dot, v3_btn,
+    self, BtnKind, env_badge, icon_btn_tip, seg_container, seg_item, status_dot, v3_btn,
 };
 use crate::views::knowledge::{
     MdBlock, parse_markdown_blocks, render_code_with_brass_overrides,
@@ -18,6 +18,7 @@ use crate::views::ssh::render_terminal_canvas_and_composer;
 use atelier_host_core::WorkspacePreset;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
+use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{h_flex, v_flex};
 use mod_knowledge::model::ExecutableSnippet;
 
@@ -68,6 +69,7 @@ impl SplitPaneKind {
 pub fn render_split(
     app: &AtelierApp,
     pal: &AtelierPalette,
+    window: &Window,
     cx: &mut Context<AtelierApp>,
 ) -> AnyElement {
     let left_kind = SplitPaneKind::from_key(&app.config.window_layout.split_left);
@@ -80,7 +82,7 @@ pub fn render_split(
     } else {
         right_raw
     };
-    let ratio = app.config.window_layout.split_ratio_pct.clamp(30, 70);
+    let ratio = app.config.window_layout.split_ratio_pct.clamp(20, 80);
 
     let mut left_seg = seg_container(pal);
     for &(kind, key, lbl) in SplitPaneKind::ALL {
@@ -162,16 +164,15 @@ pub fn render_split(
         )
         .child(left_seg)
         .child(
-            icon_btn("sp-swap", Icon::ArrowLeftRight, false, pal).on_click(cx.listener(
-                |this, _, _, cx| {
+            icon_btn_tip("sp-swap", Icon::ArrowLeftRight, false, "对调左右窗格", None, pal)
+                .on_click(cx.listener(|this, _, _, cx| {
                     std::mem::swap(
                         &mut this.config.window_layout.split_left,
                         &mut this.config.window_layout.split_right,
                     );
                     this.save_config();
                     cx.notify();
-                },
-            )),
+                })),
         )
         .child(
             div()
@@ -239,9 +240,19 @@ pub fn render_split(
             })),
         );
 
-    let left_el = render_split_pane(left_kind, true, app, pal, cx);
-    let right_el = render_split_pane(effective_right, false, app, pal, cx);
+    let left_el = render_split_pane(left_kind, true, app, pal, window, cx);
+    let right_el = render_split_pane(effective_right, false, app, pal, window, cx);
     let left_pct = (ratio as f32) / 100.0;
+    let is_resizing = app
+        .active_resize
+        .is_some_and(|d| d.target == ResizeTarget::SplitWorkspace);
+    let container_w = (app.config.window_layout.width
+        - if app.sidebar_collapsed {
+            0.0
+        } else {
+            app.sidebar_width
+        })
+    .max(480.0);
 
     v_flex()
         .size_full()
@@ -262,7 +273,29 @@ pub fn render_split(
                         .overflow_hidden()
                         .child(left_el),
                 )
-                .child(div().flex_none().w(px(1.0)).h_full().bg(pal.line))
+                .child(
+                    ui::resize_divider_v("sp-resize", is_resizing, pal)
+                        .tooltip(ui::tip("拖动调整分屏比例 · 双击恢复 5:5"))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if ev.click_count >= 2 {
+                                    this.config.window_layout.split_ratio_pct = 50;
+                                    this.save_config();
+                                    cx.notify();
+                                } else {
+                                    this.begin_resize(
+                                        ResizeTarget::SplitWorkspace,
+                                        ev.position,
+                                        f32::from(this.config.window_layout.split_ratio_pct),
+                                        container_w,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        ),
+                )
                 .child(
                     v_flex()
                         .flex_1()
@@ -280,11 +313,12 @@ fn render_split_pane(
     _is_left: bool,
     app: &AtelierApp,
     pal: &AtelierPalette,
+    window: &Window,
     cx: &mut Context<AtelierApp>,
 ) -> AnyElement {
     match kind {
         SplitPaneKind::Runbook => render_runbook_pane(app, pal, cx).into_any_element(),
-        SplitPaneKind::Ssh => render_terminal_pane(app, pal, cx).into_any_element(),
+        SplitPaneKind::Ssh => render_terminal_pane(app, pal, window, cx).into_any_element(),
         // Knowledge and Database run in compact mode when embedded inside Split view so toolbars stay uncluttered.
         SplitPaneKind::Knowledge => {
             crate::views::knowledge::render_knowledge_pane(app, pal, true, cx)
@@ -353,14 +387,20 @@ fn render_runbook_pane(
                 .child("Runbook"),
         )
         .child(
-            icon_btn("split-open-kn", Icon::Maximize, false, pal).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    if let Some(did) = &displayed_doc_id {
-                        this.knowledge.select_document(did, window, cx);
-                    }
-                    this.navigate_to(MainSection::KnowledgeSlot, cx);
-                },
-            )),
+            icon_btn_tip(
+                "split-open-kn",
+                Icon::Maximize,
+                false,
+                "在知识库中全屏打开",
+                None,
+                pal,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if let Some(did) = &displayed_doc_id {
+                    this.knowledge.select_document(did, window, cx);
+                }
+                this.navigate_to(MainSection::KnowledgeSlot, cx);
+            })),
         );
 
     let mut body = v_flex()
@@ -658,7 +698,7 @@ fn render_runbook_pane(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
                 .child(body),
         )
 }
@@ -666,6 +706,7 @@ fn render_runbook_pane(
 fn render_terminal_pane(
     app: &AtelierApp,
     pal: &AtelierPalette,
+    window: &Window,
     cx: &mut Context<AtelierApp>,
 ) -> Div {
     let active = app.ssh.active_tab();
@@ -719,11 +760,17 @@ fn render_terminal_pane(
                 .child(sub_addr),
         )
         .child(
-            icon_btn("split-open-ssh", Icon::Maximize, false, pal).on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.navigate_to(MainSection::SshSlot, cx);
-                },
-            )),
+            icon_btn_tip(
+                "split-open-ssh",
+                Icon::Maximize,
+                false,
+                "在终端中全屏打开",
+                None,
+                pal,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.navigate_to(MainSection::SshSlot, cx);
+            })),
         );
 
     v_flex()
@@ -735,5 +782,5 @@ fn render_terminal_pane(
                 &app.ssh, &bc_plan, pal, cx,
             ))
         })
-        .child(render_terminal_canvas_and_composer(app, false, pal, cx))
+        .child(render_terminal_canvas_and_composer(app, false, pal, window, cx))
 }

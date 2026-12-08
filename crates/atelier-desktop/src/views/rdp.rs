@@ -1,10 +1,14 @@
-use crate::app::{AtelierApp, CloseOverlay, MainSection, RdpCanvasShiftTab, RdpCanvasTab};
+use crate::app::{
+    AtelierApp, CloseOverlay, MainSection, RdpCanvasShiftTab, RdpCanvasTab, RecentActivityItem,
+    RecentActivityTarget,
+};
 use crate::icons::{Icon, icon_14, icon_16};
 use crate::theme::{AtelierPalette, dim, mono_font_family, palette};
 use crate::ui::{
-    BtnKind, RowLeading, cycle_project_id, env_badge, icon_btn, seg_container, seg_item,
-    select_btn, sidebar_filter_box, sidebar_group, sidebar_project_filter_row, sidebar_row2,
-    status_bar, status_dot, toolbar, v3_btn, v3_input, v3_textarea,
+    BtnKind, DropdownItem, RowLeading, browse_icon_btn, env_badge, icon_btn_tip,
+    pick_directory_for, pick_file_for, seg_container, seg_item, sidebar_filter_box, sidebar_group,
+    sidebar_project_filter_row, sidebar_row2, status_bar, status_dot, tip, toolbar, v3_btn,
+    v3_input, v3_select, v3_textarea, with_context_menu,
 };
 use atelier_host_core::project_matches;
 use atelier_ipc::ShmFrameBuffer;
@@ -13,6 +17,8 @@ use atelier_vault::{SecretScope, SecretValue, VaultManager};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::input::{InputEvent, InputState};
+use gpui_component::menu::PopupMenuItem;
+use gpui_component::scroll::ScrollableElement;
 use gpui_component::{Root, h_flex, v_flex};
 use image::{Frame, RgbaImage};
 use mod_rdp::{
@@ -1150,53 +1156,6 @@ impl RdpWorkspaceState {
         }
     }
 
-    /// Cycle through available `mod-ssh` hosts for optional 3389 SSH tunnel routing.
-    pub fn cycle_ssh_tunnel(&mut self) {
-        if let Ok(fresh) = SshAssetStore::load_or_starter(&self.ssh_assets_path) {
-            self.ssh_store = fresh;
-        }
-        let ids: Vec<String> = self.ssh_store.hosts.iter().map(|h| h.id.clone()).collect();
-        if ids.is_empty() {
-            self.selected_ssh_tunnel_id = None;
-            self.feedback = "当前没有可用的 SSH 跳板机资产".into();
-            return;
-        }
-        let next = match &self.selected_ssh_tunnel_id {
-            None => Some(ids[0].clone()),
-            Some(cur) => {
-                if let Some(pos) = ids.iter().position(|id| id == cur) {
-                    if pos + 1 < ids.len() {
-                        Some(ids[pos + 1].clone())
-                    } else {
-                        None
-                    }
-                } else {
-                    Some(ids[0].clone())
-                }
-            }
-        };
-        self.selected_ssh_tunnel_id = next.clone();
-        if let Some(a) = self.selected_asset_mut() {
-            a.ssh_tunnel_host_id = next.clone();
-        }
-        let _ = self.store.save(&self.assets_path);
-        match next {
-            Some(id) => {
-                let name = self
-                    .ssh_store
-                    .hosts
-                    .iter()
-                    .find(|h| h.id == id)
-                    .map(|h| format!("{} ({}:{})", h.name, h.hostname, h.port))
-                    .unwrap_or(id);
-                self.feedback = format!("已启用 SSH 隧道穿透：经由 {name}");
-            }
-            None => {
-                self.feedback = "已切换为直连模式（不使用 SSH 隧道）".into();
-            }
-        }
-    }
-
     pub fn import_portal_target(&mut self, window: &mut Window, cx: &mut Context<AtelierApp>) -> bool {
         let raw = self.portal_import_input.read(cx).value().trim().to_string();
         if raw.is_empty() {
@@ -1260,6 +1219,19 @@ impl RdpWorkspaceState {
                 return;
             }
         };
+
+        // Focus existing live session window for this host instead of spawning duplicate windows.
+        let target_key = format_socket_addr(&asset.hostname, asset.port);
+        if let Some(existing_id) = self
+            .active_sessions
+            .iter()
+            .find(|s| s.host_port == target_key && !s.window_closed.load(Ordering::Relaxed))
+            .map(|s| s.id.clone())
+        {
+            self.focus_session_window(&existing_id, cx);
+            self.feedback = format!("已切换到已打开的远程桌面窗口：{}", asset.name);
+            return;
+        }
 
         // Safety gate: require explicit confirmation before exposing a local shared folder to a prod host!
         if asset.is_prod() && self.folder_policy.is_enabled() && !bypass_prod_share_confirm {
@@ -2080,6 +2052,110 @@ fn spawn_live_ironrdp_thread(
         .ok();
 }
 
+/// Native OS IME bridge (`EntityInputHandler`) for the independent RDP canvas window so macOS/Windows
+/// CJK input methods compose and deliver Unicode text straight to the remote Windows cursor.
+struct RdpImeBridge {
+    preedit: String,
+    window_view: WeakEntity<RdpSessionWindowView>,
+}
+
+impl EntityInputHandler for RdpImeBridge {
+    fn text_for_range(
+        &mut self,
+        _range_utf16: std::ops::Range<usize>,
+        _adjusted_range: &mut Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        Some(self.preedit.clone())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let len = self.preedit.encode_utf16().count();
+        Some(UTF16Selection {
+            range: len..len,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        let len = self.preedit.encode_utf16().count();
+        (len > 0).then_some(0..len)
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.preedit.is_empty() {
+            self.preedit.clear();
+            let _ = self.window_view.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range_utf16: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.preedit.clear();
+        if !new_text.is_empty() {
+            let committed = new_text.to_string();
+            let _ = self.window_view.update(cx, |view, cx| {
+                view.send_input(RdpInputEvent::TypeUnicodeString(committed));
+                cx.notify();
+            });
+        } else {
+            let _ = self.window_view.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range_utf16: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        _new_selected_range_utf16: Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.preedit = new_text.to_string();
+        let _ = self.window_view.update(cx, |_, cx| cx.notify());
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: std::ops::Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(Bounds {
+            origin: point(
+                element_bounds.origin.x + px(24.0),
+                element_bounds.bottom() - px(44.0),
+            ),
+            size: size(px(120.0), px(24.0)),
+        })
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.preedit.encode_utf16().count())
+    }
+}
+
 /// Dedicated, completely independent OS window rendering a live remote Windows desktop!
 pub struct RdpSessionWindowView {
     asset: RdpAsset,
@@ -2096,10 +2172,14 @@ pub struct RdpSessionWindowView {
     host_wake: Arc<Notify>,
     reconnect_ctx: RdpReconnectContext,
 
-    // Floating Chinese / Unicode direct-type bar & consolidated "发送按键 ▾" popover
+    // Floating Chinese / Unicode direct-type bar, split menus & immersive mode
     unicode_bar_open: bool,
     unicode_input: Entity<InputState>,
+    ime_bridge: Entity<RdpImeBridge>,
     keys_menu_open: bool,
+    display_menu_open: bool,
+    toolbar_collapsed: bool,
+    confirm_disconnect: bool,
     tofu_banner_dismissed: bool,
 
     // Wheel accumulator for crisp Windows WHEEL_DELTA (±120) scaling
@@ -2152,6 +2232,11 @@ impl RdpSessionWindowView {
             InputState::new(window, cx)
                 .placeholder("在此输入中文或长文本，按回车发送到远端光标（Esc 关闭）")
         });
+        let weak_self = cx.entity().downgrade();
+        let ime_bridge = cx.new(|_| RdpImeBridge {
+            preedit: String::new(),
+            window_view: weak_self,
+        });
 
         let sub_enter = cx.subscribe_in(
             &unicode_input,
@@ -2202,7 +2287,11 @@ impl RdpSessionWindowView {
             reconnect_ctx,
             unicode_bar_open: false,
             unicode_input,
+            ime_bridge,
             keys_menu_open: false,
+            display_menu_open: false,
+            toolbar_collapsed: false,
+            confirm_disconnect: false,
             tofu_banner_dismissed: false,
             wheel_accum: RdpWheelAccumulator::default(),
             resize_debouncer: ResizeDebouncer::new(init_w, init_h, 500),
@@ -2606,6 +2695,7 @@ impl RdpSessionWindowView {
         self.send_input(RdpInputEvent::TypeUnicodeString(text.clone()));
         self.unicode_input
             .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
+        self.unicode_bar_open = false;
         window.focus(&self.canvas_focus);
         self.set_timed_hint(format!("已直输 {} 个字符到远端光标", text.chars().count()));
     }
@@ -2719,8 +2809,11 @@ impl Render for RdpSessionWindowView {
                     false,
                     &pal,
                 )
+                .tooltip(tip("支持画布直接中文输入；也可点此批量粘贴/发送长文本"))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.keys_menu_open = false;
+                    this.display_menu_open = false;
+                    this.confirm_disconnect = false;
                     this.unicode_bar_open = !this.unicode_bar_open;
                     if this.unicode_bar_open {
                         this.unicode_input
@@ -2745,20 +2838,81 @@ impl Render for RdpSessionWindowView {
                     &pal,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
+                    this.display_menu_open = false;
+                    this.confirm_disconnect = false;
                     this.keys_menu_open = !this.keys_menu_open;
                     cx.notify();
                 })),
             )
             .child(
                 v3_btn(
+                    "win-rdp-disp-menu",
+                    "显示与剪贴板",
+                    Some(Icon::ChevronDown),
+                    if self.display_menu_open {
+                        BtnKind::Active
+                    } else {
+                        BtnKind::Ghost
+                    },
+                    false,
+                    &pal,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.keys_menu_open = false;
+                    this.confirm_disconnect = false;
+                    this.display_menu_open = !this.display_menu_open;
+                    cx.notify();
+                })),
+            )
+            .child(
+                icon_btn_tip(
+                    "win-rdp-immerse",
+                    Icon::Maximize,
+                    self.toolbar_collapsed,
+                    "沉浸模式（隐藏工具栏）",
+                    None,
+                    &pal,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.keys_menu_open = false;
+                    this.display_menu_open = false;
+                    this.confirm_disconnect = false;
+                    this.toolbar_collapsed = !this.toolbar_collapsed;
+                    window.focus(&this.canvas_focus);
+                    cx.notify();
+                })),
+            )
+            .when(self.confirm_disconnect && is_prod && is_connected, |el| {
+                el.child(
+                    v3_btn("win-rdp-close-cancel", "取消", None, BtnKind::Ghost, false, &pal)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_disconnect = false;
+                            window.focus(&this.canvas_focus);
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(
+                v3_btn(
                     "win-rdp-close",
-                    "断开",
+                    if self.confirm_disconnect && is_prod && is_connected {
+                        "确认断开"
+                    } else {
+                        "断开"
+                    },
                     None,
                     BtnKind::Danger,
                     false,
                     &pal,
                 )
-                .on_click(cx.listener(|this, _, window, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if is_prod && is_connected && !this.confirm_disconnect {
+                        this.confirm_disconnect = true;
+                        this.keys_menu_open = false;
+                        this.display_menu_open = false;
+                        cx.notify();
+                        return;
+                    }
                     this.window_closed.store(true, Ordering::Relaxed);
                     this.stop_session(Some(window));
                     window.remove_window();
@@ -2823,13 +2977,12 @@ impl Render for RdpSessionWindowView {
                         })),
                     )
                     .child(
-                        icon_btn("win-rdp-dismiss-fp", Icon::X, false, &pal).on_click(cx.listener(
-                            |this, _, window, cx| {
+                        icon_btn_tip("win-rdp-dismiss-fp", Icon::X, false, "稍后提醒", None, &pal)
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.tofu_banner_dismissed = true;
                                 window.focus(&this.canvas_focus);
                                 cx.notify();
-                            },
-                        )),
+                            })),
                     ),
             )
         } else {
@@ -2876,56 +3029,62 @@ impl Render for RdpSessionWindowView {
                         })),
                     )
                     .child(
-                        icon_btn("win-rdp-close-unicode", Icon::X, false, &pal).on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.unicode_bar_open = false;
-                                window.focus(&this.canvas_focus);
-                                cx.notify();
-                            }),
-                        ),
+                        icon_btn_tip(
+                            "win-rdp-close-unicode",
+                            Icon::X,
+                            false,
+                            "关闭文本输入栏",
+                            Some("Esc"),
+                            &pal,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.unicode_bar_open = false;
+                            window.focus(&this.canvas_focus);
+                            cx.notify();
+                        })),
                     ),
             )
         } else {
             None
         };
 
-        // Consolidated "发送按键 ▾" popover menu with click-outside backdrop
-        let keys_menu_overlay = if self.keys_menu_open {
-            let hover_bg = pal.raise;
-            let menu_row = |id: &'static str,
-                            label: &'static str,
-                            checked: Option<bool>,
-                            pal: &AtelierPalette| {
-                h_flex()
-                    .id(id)
-                    .w_full()
-                    .h(px(30.0))
-                    .px(px(10.0))
-                    .gap(px(8.0))
-                    .items_center()
-                    .rounded(dim::RAD_ROW)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .child(
+        // Split menus: "发送按键 ▾" (keyboard macros & Cmd→Ctrl) and "显示与剪贴板 ▾" (display & clipboard)
+        let hover_bg_menu = pal.raise;
+        let menu_row = move |id: &'static str,
+                             label: &'static str,
+                             checked: Option<bool>,
+                             pal: &AtelierPalette| {
+            h_flex()
+                .id(id)
+                .w_full()
+                .h(px(30.0))
+                .px(px(10.0))
+                .gap(px(8.0))
+                .items_center()
+                .rounded(dim::RAD_ROW)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg_menu))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(12.0))
+                        .text_color(pal.text_1)
+                        .child(label),
+                )
+                .when_some(checked, |el, on| {
+                    el.child(if on {
+                        icon_14(Icon::Check, pal.accent).into_any_element()
+                    } else {
                         div()
-                            .flex_1()
-                            .text_size(px(12.0))
-                            .text_color(pal.text_1)
-                            .child(label),
-                    )
-                    .when_some(checked, |el, on| {
-                        el.child(if on {
-                            icon_14(Icon::Check, pal.accent).into_any_element()
-                        } else {
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(pal.text_3)
-                                .child("关")
-                                .into_any_element()
-                        })
+                            .text_size(px(11.0))
+                            .text_color(pal.text_3)
+                            .child("关")
+                            .into_any_element()
                     })
-            };
+                })
+        };
 
+        let keys_menu_overlay = if self.keys_menu_open {
             Some(
                 div()
                     .id("win-rdp-keys-backdrop")
@@ -2947,8 +3106,8 @@ impl Render for RdpSessionWindowView {
                             .id("win-rdp-keys-popover")
                             .absolute()
                             .top(px(6.0))
-                            .right(px(12.0))
-                            .w(px(236.0))
+                            .right(px(176.0))
+                            .w(px(224.0))
                             .p(px(6.0))
                             .gap(px(2.0))
                             .rounded(dim::RAD_CARD)
@@ -2996,7 +3155,46 @@ impl Render for RdpSessionWindowView {
                                     window.focus(&this.canvas_focus);
                                     cx.notify();
                                 })),
-                            )
+                            ),
+                    ),
+            )
+        } else {
+            None
+        };
+
+        let display_menu_overlay = if self.display_menu_open {
+            Some(
+                div()
+                    .id("win-rdp-disp-backdrop")
+                    .absolute()
+                    .top(dim::TOOL_H)
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.display_menu_open = false;
+                            window.focus(&this.canvas_focus);
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        v_flex()
+                            .id("win-rdp-disp-popover")
+                            .absolute()
+                            .top(px(6.0))
+                            .right(px(64.0))
+                            .w(px(236.0))
+                            .p(px(6.0))
+                            .gap(px(2.0))
+                            .rounded(dim::RAD_CARD)
+                            .bg(pal.bg_2)
+                            .border_1()
+                            .border_color(pal.line_2)
+                            .shadow_lg()
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(
                                 menu_row(
                                     "win-menu-clip",
@@ -3021,7 +3219,7 @@ impl Render for RdpSessionWindowView {
                             .child(
                                 menu_row("win-menu-sync-clip", "立即同步本机剪贴板", None, &pal)
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.keys_menu_open = false;
+                                        this.display_menu_open = false;
                                         this.send_input(RdpInputEvent::PollClipboardNow);
                                         this.set_timed_hint("已触发本机剪贴板同步");
                                         window.focus(&this.canvas_focus);
@@ -3050,7 +3248,7 @@ impl Render for RdpSessionWindowView {
                             .child(
                                 menu_row("win-menu-fit", "立即适配当前窗口", None, &pal).on_click(
                                     cx.listener(|this, _, window, cx| {
-                                        this.keys_menu_open = false;
+                                        this.display_menu_open = false;
                                         this.fit_window_now(window);
                                         window.focus(&this.canvas_focus);
                                         cx.notify();
@@ -3066,7 +3264,7 @@ impl Render for RdpSessionWindowView {
                                 )
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.hidpi_sharp = !this.hidpi_sharp;
-                                    this.keys_menu_open = false;
+                                    this.display_menu_open = false;
                                     this.fit_window_now(window);
                                     window.focus(&this.canvas_focus);
                                     cx.notify();
@@ -3088,7 +3286,8 @@ impl Render for RdpSessionWindowView {
             .bg(pal.term_bg)
             .overflow_hidden()
             .track_focus(&self.canvas_focus)
-            // Intercept `Tab` and `Shift+Tab` BEFORE `gpui_component::Root`'s focus-cycling action!
+            // Intercept `Tab` and `Shift+Tab` BEFORE `gpui_component::Root`'s focus-cycling action,
+            // sending BOTH key-down (`press: true`) and key-up (`press: false`) so remote Windows never sticks!
             .on_action(cx.listener(|this, _: &RdpCanvasTab, _, cx| {
                 this.send_input(RdpInputEvent::SyncKey {
                     key: "tab".into(),
@@ -3096,17 +3295,30 @@ impl Render for RdpSessionWindowView {
                     modifiers: HostKeyModifiers::default(),
                     press: true,
                 });
-                cx.stop_propagation();
-            }))
-            .on_action(cx.listener(|this, _: &RdpCanvasShiftTab, _, cx| {
                 this.send_input(RdpInputEvent::SyncKey {
                     key: "tab".into(),
                     key_char: None,
-                    modifiers: HostKeyModifiers {
-                        shift: true,
-                        ..Default::default()
-                    },
+                    modifiers: HostKeyModifiers::default(),
+                    press: false,
+                });
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|this, _: &RdpCanvasShiftTab, _, cx| {
+                let mods = HostKeyModifiers {
+                    shift: true,
+                    ..Default::default()
+                };
+                this.send_input(RdpInputEvent::SyncKey {
+                    key: "tab".into(),
+                    key_char: None,
+                    modifiers: mods,
                     press: true,
+                });
+                this.send_input(RdpInputEvent::SyncKey {
+                    key: "tab".into(),
+                    key_char: None,
+                    modifiers: mods,
+                    press: false,
                 });
                 cx.stop_propagation();
             }))
@@ -3244,25 +3456,49 @@ impl Render for RdpSessionWindowView {
                 cx.stop_propagation();
             }))
             .on_key_down(cx.listener(|this, evt: &KeyDownEvent, _, cx| {
+                // Let OS CJK IME compose non-ASCII characters natively via `RdpImeBridge`!
+                let is_ime_composing = !this.ime_bridge.read(cx).preedit.is_empty();
+                let is_non_ascii_text = !evt.keystroke.modifiers.platform
+                    && !evt.keystroke.modifiers.control
+                    && !evt.keystroke.modifiers.alt
+                    && evt
+                        .keystroke
+                        .key_char
+                        .as_deref()
+                        .is_some_and(|s| !s.is_ascii());
+                if is_ime_composing || is_non_ascii_text {
+                    return;
+                }
                 this.handle_key(&evt.keystroke, true);
                 cx.stop_propagation();
             }))
             .on_key_up(cx.listener(|this, evt: &KeyUpEvent, _, cx| {
+                if !this.ime_bridge.read(cx).preedit.is_empty() {
+                    return;
+                }
                 this.handle_key(&evt.keystroke, false);
                 cx.stop_propagation();
             }))
-            .child(
+            .child({
+                let canvas_fh = self.canvas_focus.clone();
+                let ime_ent = self.ime_bridge.clone();
                 canvas(
                     move |bounds, _, _| {
                         if let Ok(mut b) = bounds_ref.lock() {
                             *b = bounds;
                         }
                     },
-                    |_, _, _, _| {},
+                    move |bounds, _, window, cx| {
+                        window.handle_input(
+                            &canvas_fh,
+                            ElementInputHandler::new(bounds, ime_ent.clone()),
+                            cx,
+                        );
+                    },
                 )
                 .absolute()
-                .inset_0(),
-            )
+                .inset_0()
+            })
             .child(if let Some(render_img) = &self.current_render_image {
                 img(render_img.clone())
                     .object_fit(ObjectFit::Contain)
@@ -3427,7 +3663,58 @@ impl Render for RdpSessionWindowView {
                     .into_any_element()
             })
             .when_some(tofu_banner, |el, b| el.child(b))
-            .when_some(unicode_overlay, |el, u| el.child(u));
+            .when_some(unicode_overlay, |el, u| el.child(u))
+            .when(!self.ime_bridge.read(cx).preedit.is_empty(), |el| {
+                let pre = self.ime_bridge.read(cx).preedit.clone();
+                el.child(
+                    h_flex()
+                        .absolute()
+                        .bottom(px(16.0))
+                        .left(px(16.0))
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(dim::RAD_BTN)
+                        .bg(pal.bg_2)
+                        .border_1()
+                        .border_color(pal.accent)
+                        .shadow_md()
+                        .text_size(px(13.0))
+                        .text_color(pal.text_1)
+                        .child(pre),
+                )
+            })
+            .when(self.toolbar_collapsed, |el| {
+                let restore_hover = pal.raise_2;
+                let host_name = self.asset.name.clone();
+                el.child(
+                    h_flex()
+                        .id("win-rdp-restore-bar")
+                        .absolute()
+                        .top(px(8.0))
+                        .left(px(12.0))
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .gap(px(6.0))
+                        .items_center()
+                        .rounded(px(999.0))
+                        .bg(pal.bg_2.opacity(0.88))
+                        .border_1()
+                        .border_color(pal.line_2)
+                        .shadow_md()
+                        .text_size(px(12.0))
+                        .text_color(pal.text_1)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(restore_hover))
+                        .tooltip(tip("退出沉浸模式，恢复顶部工具栏"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toolbar_collapsed = false;
+                            window.focus(&this.canvas_focus);
+                            cx.notify();
+                        }))
+                        .child(icon_14(Icon::Minimize, pal.text_2))
+                        .child(format!("恢复工具栏 · {host_name}")),
+                )
+            });
 
         let status_primary = self
             .active_timed_hint(telem.state)
@@ -3491,6 +3778,14 @@ impl Render for RdpSessionWindowView {
                     this.keys_menu_open = false;
                     window.focus(&this.canvas_focus);
                     cx.notify();
+                } else if this.display_menu_open {
+                    this.display_menu_open = false;
+                    window.focus(&this.canvas_focus);
+                    cx.notify();
+                } else if this.confirm_disconnect {
+                    this.confirm_disconnect = false;
+                    window.focus(&this.canvas_focus);
+                    cx.notify();
                 } else if this.unicode_bar_open {
                     this.unicode_bar_open = false;
                     window.focus(&this.canvas_focus);
@@ -3502,41 +3797,43 @@ impl Render for RdpSessionWindowView {
             .child(
                 v_flex()
                     .size_full()
-                    .child(top_bar)
-                    .when(is_prod, |el| {
-                        el.child(
-                            h_flex()
-                                .flex_none()
-                                .w_full()
-                                .h(px(36.0))
-                                .px(px(16.0))
-                                .gap(px(8.0))
-                                .items_center()
-                                .bg(pal.danger_tint)
-                                .border_b_1()
-                                .border_color(pal.line)
-                                .child(icon_14(Icon::TriangleAlert, pal.danger))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(12.0))
-                                        .line_height(px(16.0))
-                                        .text_color(pal.text_1)
-                                        .child(format!(
-                                            "生产主机 · {} ({}) · {}",
-                                            self.asset.name,
-                                            addr_label,
-                                            self.asset.display_user()
-                                        )),
-                                ),
-                        )
+                    .when(!self.toolbar_collapsed, |el| {
+                        el.child(top_bar).when(is_prod, |inner| {
+                            inner.child(
+                                h_flex()
+                                    .flex_none()
+                                    .w_full()
+                                    .h(px(36.0))
+                                    .px(px(16.0))
+                                    .gap(px(8.0))
+                                    .items_center()
+                                    .bg(pal.danger_tint)
+                                    .border_b_1()
+                                    .border_color(pal.line)
+                                    .child(icon_14(Icon::TriangleAlert, pal.danger))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.0))
+                                            .line_height(px(16.0))
+                                            .text_color(pal.text_1)
+                                            .child(format!(
+                                                "生产主机 · {} ({}) · {}",
+                                                self.asset.name,
+                                                addr_label,
+                                                self.asset.display_user()
+                                            )),
+                                    ),
+                            )
+                        })
                     })
                     .child(desktop_surface)
-                    .child(win_status),
+                    .when(!self.toolbar_collapsed, |el| el.child(win_status)),
             )
             .when_some(keys_menu_overlay, |el, m| el.child(m))
+            .when_some(display_menu_overlay, |el, m| el.child(m))
     }
 }
 
@@ -3662,6 +3959,10 @@ pub fn render_rdp_sidebar(
         first_grp = false;
         for host in hosts {
             let hid = host.id.clone();
+            let hid_ctx = host.id.clone();
+            let hname = host.name.clone();
+            let haddr = host.hostname.clone();
+            let henv = host.env.clone();
             let active = rdp.selected_host_id.as_deref() == Some(host.id.as_str());
             let host_key = format_socket_addr(&host.hostname, host.port);
             // Green dot ONLY lights up when a session for this host is genuinely Connected!
@@ -3674,7 +3975,9 @@ pub fn render_rdp_sidebar(
             } else {
                 "直连"
             };
-            list = list.child(
+            let view_handle = cx.entity().clone();
+            list = list.child(with_context_menu(
+                SharedString::from(format!("rdp-sb-ctx-{}", host.id)),
                 sidebar_row2(
                     SharedString::from(format!("rdp-sb-{}", host.id)),
                     RowLeading::Dot(live),
@@ -3685,11 +3988,85 @@ pub fn render_rdp_sidebar(
                     active,
                     pal,
                 )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.rdp.select_host(&hid, window, cx);
-                    this.navigate_to(MainSection::Rdp, cx);
-                })),
-            );
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                        this.rdp.select_host(&hid, window, cx);
+                        this.record_recent(RecentActivityItem {
+                            key: format!("rdp:{hid}"),
+                            icon: Icon::Monitor,
+                            title: hname.clone(),
+                            meta: haddr.clone(),
+                            env: Some(henv.clone()),
+                            target: RecentActivityTarget::RdpHost(hid.clone()),
+                        });
+                        this.navigate_to(MainSection::Rdp, cx);
+                        if e.click_count >= 2 {
+                            let vault = this.vault.clone();
+                            let wake = this.wake_notify.clone();
+                            this.rdp
+                                .open_live_ironrdp_window(&vault, wake, false, window, cx);
+                            this.sync_vault_state();
+                            cx.notify();
+                        }
+                    }),
+                ),
+                move |menu, _window, _cx| {
+                    let v1 = view_handle.clone();
+                    let v2 = view_handle.clone();
+                    let v3 = view_handle.clone();
+                    let v4 = view_handle.clone();
+                    let id1 = hid_ctx.clone();
+                    let id2 = hid_ctx.clone();
+                    let id3 = hid_ctx.clone();
+                    let id4 = hid_ctx.clone();
+                    menu.item(PopupMenuItem::new("打开远程桌面").on_click(
+                        move |_, window, cx| {
+                            let id = id1.clone();
+                            v1.update(cx, |this, cx| {
+                                this.rdp.select_host(&id, window, cx);
+                                this.navigate_to(MainSection::Rdp, cx);
+                                let vault = this.vault.clone();
+                                let wake = this.wake_notify.clone();
+                                this.rdp
+                                    .open_live_ironrdp_window(&vault, wake, false, window, cx);
+                                this.sync_vault_state();
+                                cx.notify();
+                            });
+                        },
+                    ))
+                    .item(PopupMenuItem::new("用系统客户端打开").on_click(
+                        move |_, window, cx| {
+                            let id = id2.clone();
+                            v2.update(cx, |this, cx| {
+                                this.rdp.select_host(&id, window, cx);
+                                this.rdp.launch_native_fallback(cx);
+                                cx.notify();
+                            });
+                        },
+                    ))
+                    .separator()
+                    .item(PopupMenuItem::new("编辑主机").on_click(move |_, window, cx| {
+                        let id = id3.clone();
+                        v3.update(cx, |this, cx| {
+                            this.rdp.select_host(&id, window, cx);
+                            this.navigate_to(MainSection::Rdp, cx);
+                            let proj = this.active_project_id.clone();
+                            this.rdp.open_edit_host_drawer(proj, window, cx);
+                            cx.notify();
+                        });
+                    }))
+                    .item(PopupMenuItem::new("删除主机").on_click(move |_, window, cx| {
+                        let id = id4.clone();
+                        v4.update(cx, |this, cx| {
+                            this.rdp.select_host(&id, window, cx);
+                            this.rdp.confirm_delete_host_id = Some(id);
+                            this.navigate_to(MainSection::Rdp, cx);
+                            cx.notify();
+                        });
+                    }))
+                },
+            ));
         }
     }
 
@@ -3703,7 +4080,7 @@ pub fn render_rdp_sidebar(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
                 .child(list),
         )
         .into_any_element()
@@ -3717,14 +4094,29 @@ pub fn render_rdp(
 ) -> AnyElement {
     let rdp = &app.rdp;
     let selected_asset = rdp.selected_asset().cloned();
-    let host_title = selected_asset
-        .as_ref()
-        .map(|a| a.name.clone())
-        .unwrap_or_else(|| "远程桌面".into());
-    let host_env = selected_asset
-        .as_ref()
-        .map(|a| a.env.as_str())
-        .unwrap_or("dev");
+    let typed_host_raw = rdp.host_input.read(cx).value().trim().to_owned();
+    let host_edited_away = selected_asset.as_ref().is_some_and(|a| {
+        let saved_addr = format_socket_addr(&a.hostname, a.port);
+        !typed_host_raw.is_empty()
+            && !typed_host_raw.eq_ignore_ascii_case(&saved_addr)
+            && !typed_host_raw.eq_ignore_ascii_case(&a.hostname)
+    });
+    let host_title = if host_edited_away {
+        format!("临时目标 · {typed_host_raw}")
+    } else {
+        selected_asset
+            .as_ref()
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| "远程桌面".into())
+    };
+    let host_env = if host_edited_away {
+        "dev"
+    } else {
+        selected_asset
+            .as_ref()
+            .map(|a| a.env.as_str())
+            .unwrap_or("dev")
+    };
     let active_quality = selected_asset
         .as_ref()
         .map(|a| a.quality)
@@ -3872,19 +4264,20 @@ pub fn render_rdp(
         )
         .child(
             v3_btn(
-                "rdp-open-live-win",
-                "连接",
-                Some(Icon::Monitor),
-                BtnKind::Secondary,
+                "rdp-tb-new-host",
+                "新建主机",
+                Some(Icon::Plus),
+                if rdp.host_drawer_open && rdp.editing_host_id.is_none() {
+                    BtnKind::Active
+                } else {
+                    BtnKind::Secondary
+                },
                 false,
                 pal,
             )
             .on_click(cx.listener(|this, _, window, cx| {
-                let vault = this.vault.clone();
-                let wake = this.wake_notify.clone();
-                this.rdp
-                    .open_live_ironrdp_window(&vault, wake, false, window, cx);
-                this.sync_vault_state();
+                let proj = this.active_project_id.clone();
+                this.rdp.open_new_host_drawer(proj, window, cx);
                 cx.notify();
             })),
         );
@@ -4065,13 +4458,19 @@ pub fn render_rdp(
                         .items_center()
                         .when(selected_asset.is_some(), |el| {
                             el.child(
-                                icon_btn("rdp-edit-sel-host", Icon::Pencil, false, pal).on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        let proj = this.active_project_id.clone();
-                                        this.rdp.open_edit_host_drawer(proj, window, cx);
-                                        cx.notify();
-                                    }),
-                                ),
+                                icon_btn_tip(
+                                    "rdp-edit-sel-host",
+                                    Icon::Pencil,
+                                    false,
+                                    "编辑主机信息",
+                                    None,
+                                    pal,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let proj = this.active_project_id.clone();
+                                    this.rdp.open_edit_host_drawer(proj, window, cx);
+                                    cx.notify();
+                                })),
                             )
                         })
                         .when_some(selected_asset.as_ref().map(|a| a.id.clone()), |el, hid| {
@@ -4116,12 +4515,18 @@ pub fn render_rdp(
                                 )
                             } else {
                                 el.child(
-                                    icon_btn("rdp-del-sel-host", Icon::Trash, false, pal).on_click(
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.rdp.confirm_delete_host_id = Some(hid.clone());
-                                            cx.notify();
-                                        }),
-                                    ),
+                                    icon_btn_tip(
+                                        "rdp-del-sel-host",
+                                        Icon::Trash,
+                                        false,
+                                        "删除当前主机",
+                                        None,
+                                        pal,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.rdp.confirm_delete_host_id = Some(hid.clone());
+                                        cx.notify();
+                                    })),
                                 )
                             }
                         }),
@@ -4280,48 +4685,70 @@ pub fn render_rdp(
                         cx.notify();
                     })),
                 )
-                .child(
-                    v3_btn(
-                        "rdp-cycle-quality",
+                .child({
+                    let q_items = vec![
+                        DropdownItem::new(
+                            RdpQualityPreset::LanSharp,
+                            "清晰（局域网高画质）",
+                            active_quality == RdpQualityPreset::LanSharp,
+                        ),
+                        DropdownItem::new(
+                            RdpQualityPreset::Balanced,
+                            "平衡（默认）",
+                            active_quality == RdpQualityPreset::Balanced,
+                        ),
+                        DropdownItem::new(
+                            RdpQualityPreset::LowBandwidth,
+                            "省流（弱网低带宽）",
+                            active_quality == RdpQualityPreset::LowBandwidth,
+                        ),
+                    ];
+                    v3_select(
+                        "rdp-quality-sel",
                         format!("画质 · {}", short_quality_label(active_quality)),
-                        None,
-                        BtnKind::Secondary,
-                        false,
+                        q_items,
                         pal,
+                        cx,
+                        |this, next, _, cx| {
+                            if let Some(a) = this.rdp.selected_asset_mut() {
+                                a.quality = next;
+                            }
+                            let _ = this.rdp.store.save(&this.rdp.assets_path);
+                            this.rdp.feedback =
+                                format!("画质已设为 {}", short_quality_label(next));
+                            cx.notify();
+                        },
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let next = match this
-                            .rdp
-                            .selected_asset()
-                            .map(|a| a.quality)
-                            .unwrap_or(RdpQualityPreset::Balanced)
-                        {
-                            RdpQualityPreset::LanSharp => RdpQualityPreset::Balanced,
-                            RdpQualityPreset::Balanced => RdpQualityPreset::LowBandwidth,
-                            RdpQualityPreset::LowBandwidth => RdpQualityPreset::LanSharp,
-                        };
-                        if let Some(a) = this.rdp.selected_asset_mut() {
-                            a.quality = next;
-                        }
-                        let _ = this.rdp.store.save(&this.rdp.assets_path);
-                        this.rdp.feedback = format!("画质已设为 {}", short_quality_label(next));
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    v3_btn(
-                        "rdp-cycle-tunnel",
+                })
+                .child({
+                    let cur_tun = rdp.selected_ssh_tunnel_id.clone();
+                    let mut tun_items = vec![DropdownItem::new(None, "直连", cur_tun.is_none())];
+                    for h in &rdp.ssh_store.hosts {
+                        tun_items.push(
+                            DropdownItem::new(
+                                Some(h.id.clone()),
+                                h.name.clone(),
+                                cur_tun.as_deref() == Some(h.id.as_str()),
+                            )
+                            .meta(format!("{}@{}", h.username, h.hostname)),
+                        );
+                    }
+                    v3_select(
+                        "rdp-tunnel-sel",
                         tunnel_label,
-                        Some(Icon::Shield),
-                        BtnKind::Secondary,
-                        false,
+                        tun_items,
                         pal,
+                        cx,
+                        |this, picked, _, cx| {
+                            this.rdp.selected_ssh_tunnel_id = picked.clone();
+                            if let Some(a) = this.rdp.selected_asset_mut() {
+                                a.ssh_tunnel_host_id = picked;
+                            }
+                            let _ = this.rdp.store.save(&this.rdp.assets_path);
+                            cx.notify();
+                        },
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.rdp.cycle_ssh_tunnel();
-                        cx.notify();
-                    })),
-                ),
+                }),
         )
         .when_some(pinned_fp, |el, fp| {
             el.child(
@@ -4567,12 +4994,11 @@ pub fn render_rdp(
                     )
                     .child(div().flex_1())
                     .child(
-                        icon_btn("rdp-share-close", Icon::X, false, pal).on_click(cx.listener(
-                            |this, _, _, cx| {
+                        icon_btn_tip("rdp-share-close", Icon::X, false, "关闭", None, pal)
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.rdp.close_drawers();
                                 cx.notify();
-                            },
-                        )),
+                            })),
                     ),
             )
             .child(
@@ -4581,7 +5007,7 @@ pub fn render_rdp(
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .child(
                         v_flex()
                             .w_full()
@@ -4636,7 +5062,41 @@ pub fn render_rdp(
                                         ),
                                 )
                             })
-                            .child(v3_input(&rdp.rdpdr_dir_input, pal.bg_1, true))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap(px(6.0))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(v3_input(&rdp.rdpdr_dir_input, pal.bg_1, true)),
+                                    )
+                                    .child(
+                                        browse_icon_btn(
+                                            "rdp-share-browse",
+                                            "选择本地共享目录",
+                                            pal,
+                                        )
+                                        .on_click(cx.listener(|_, _, window, cx| {
+                                            pick_directory_for(
+                                                "选择要只读共享的本地目录",
+                                                window,
+                                                cx,
+                                                |this, path, window, cx| {
+                                                    this.rdp.rdpdr_dir_input.update(cx, |i, cx| {
+                                                        i.set_value(
+                                                            path.to_string_lossy().into_owned(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                },
+                                            );
+                                        })),
+                                    ),
+                            )
                             .when_some(rdp.share_drawer_error.clone(), |el, err| {
                                 el.child(
                                     div()
@@ -4726,12 +5186,11 @@ pub fn render_rdp(
                     )
                     .child(div().flex_1())
                     .child(
-                        icon_btn("rdp-import-close", Icon::X, false, pal).on_click(cx.listener(
-                            |this, _, _, cx| {
+                        icon_btn_tip("rdp-import-close", Icon::X, false, "关闭", None, pal)
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.rdp.close_drawers();
                                 cx.notify();
-                            },
-                        )),
+                            })),
                     ),
             )
             .child(
@@ -4740,7 +5199,7 @@ pub fn render_rdp(
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .child(
                         v_flex()
                             .w_full()
@@ -4751,7 +5210,53 @@ pub fn render_rdp(
                                     .text_size(px(12.0))
                                     .line_height(px(18.0))
                                     .text_color(pal.text_3)
-                                    .child("粘贴 4A 导出的 rdp:// 链接或 .rdp 文件内容，导入时会自动剥离整盘映射"),
+                                    .child("粘贴 4A 导出的 rdp:// 链接或 .rdp 文件内容，或直接从本机选取 .rdp 文件（导入时自动剥离整盘映射）"),
+                            )
+                            .child(
+                                h_flex().gap(px(8.0)).child(
+                                    v3_btn(
+                                        "rdp-import-pick-file",
+                                        "从 .rdp 文件读取",
+                                        Some(Icon::FolderOpen),
+                                        BtnKind::Secondary,
+                                        false,
+                                        pal,
+                                    )
+                                    .on_click(cx.listener(|_, _, window, cx| {
+                                        pick_file_for(
+                                            "选择 .rdp 配置文件",
+                                            window,
+                                            cx,
+                                            |this, path, window, cx| {
+                                                match std::fs::read(&path) {
+                                                    Ok(bytes) => {
+                                                        let text = if bytes.starts_with(&[0xFF, 0xFE]) {
+                                                            let u16s: Vec<u16> = bytes[2..]
+                                                                .as_chunks::<2>()
+                                                                .0
+                                                                .iter()
+                                                                .map(|&c| u16::from_le_bytes(c))
+                                                                .collect();
+                                                            String::from_utf16_lossy(&u16s)
+                                                        } else {
+                                                            String::from_utf8_lossy(&bytes).into_owned()
+                                                        };
+                                                        this.rdp.portal_import_input.update(
+                                                            cx,
+                                                            |i, cx| i.set_value(text, window, cx),
+                                                        );
+                                                        this.rdp.import_drawer_error = None;
+                                                    }
+                                                    Err(e) => {
+                                                        this.rdp.import_drawer_error =
+                                                            Some(format!("读取文件失败：{e}"));
+                                                    }
+                                                }
+                                                cx.notify();
+                                            },
+                                        );
+                                    })),
+                                ),
                             )
                             .child(
                                 div()
@@ -4863,12 +5368,11 @@ pub fn render_rdp(
                     )
                     .child(div().flex_1())
                     .child(
-                        icon_btn("rdp-host-drawer-close", Icon::X, false, pal).on_click(
-                            cx.listener(|this, _, _, cx| {
+                        icon_btn_tip("rdp-host-drawer-close", Icon::X, false, "关闭", None, pal)
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.rdp.close_drawers();
                                 cx.notify();
-                            }),
-                        ),
+                            })),
                     ),
             )
             .child(
@@ -4877,7 +5381,7 @@ pub fn render_rdp(
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .child(
                         v_flex()
                             .w_full()
@@ -4939,16 +5443,32 @@ pub fn render_rdp(
                                             .text_color(pal.text_3)
                                             .child("所属项目"),
                                     )
-                                    .child(
-                                        select_btn("rdp-edit-proj-cycle", edit_proj_label, pal)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.rdp.edit_project_id = cycle_project_id(
-                                                    this.rdp.edit_project_id.as_deref(),
-                                                    &this.config.projects,
-                                                );
+                                    .child({
+                                        let cur_p = rdp.edit_project_id.clone();
+                                        let mut proj_items = vec![DropdownItem::new(
+                                            None,
+                                            "未归属",
+                                            cur_p.is_none(),
+                                        )];
+                                        for p in &app.config.projects {
+                                            proj_items.push(DropdownItem::new(
+                                                Some(p.id.clone()),
+                                                p.name.clone(),
+                                                cur_p.as_deref() == Some(p.id.as_str()),
+                                            ));
+                                        }
+                                        v3_select(
+                                            "rdp-edit-proj-sel",
+                                            edit_proj_label,
+                                            proj_items,
+                                            pal,
+                                            cx,
+                                            |this, picked, _, cx| {
+                                                this.rdp.edit_project_id = picked;
                                                 cx.notify();
-                                            })),
-                                    ),
+                                            },
+                                        )
+                                    }),
                             )
                             .child(
                                 v_flex()
@@ -4959,36 +5479,35 @@ pub fn render_rdp(
                                             .text_color(pal.text_3)
                                             .child("SSH 跳板隧道"),
                                     )
-                                    .child(
-                                        v3_btn(
-                                            "rdp-edit-cycle-tunnel",
+                                    .child({
+                                        let cur_tun = rdp.edit_ssh_tunnel_id.clone();
+                                        let mut tun_items = vec![DropdownItem::new(
+                                            None,
+                                            "直连（不使用 SSH 隧道）",
+                                            cur_tun.is_none(),
+                                        )];
+                                        for h in &rdp.ssh_store.hosts {
+                                            tun_items.push(
+                                                DropdownItem::new(
+                                                    Some(h.id.clone()),
+                                                    h.name.clone(),
+                                                    cur_tun.as_deref() == Some(h.id.as_str()),
+                                                )
+                                                .meta(format!("{}@{}", h.username, h.hostname)),
+                                            );
+                                        }
+                                        v3_select(
+                                            "rdp-edit-tun-sel",
                                             edit_tunnel_label,
-                                            Some(Icon::Shield),
-                                            BtnKind::Secondary,
-                                            false,
+                                            tun_items,
                                             pal,
+                                            cx,
+                                            |this, picked, _, cx| {
+                                                this.rdp.edit_ssh_tunnel_id = picked;
+                                                cx.notify();
+                                            },
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let ids: Vec<String> = this
-                                                .rdp
-                                                .ssh_store
-                                                .hosts
-                                                .iter()
-                                                .map(|h| h.id.clone())
-                                                .collect();
-                                            this.rdp.edit_ssh_tunnel_id = match &this
-                                                .rdp
-                                                .edit_ssh_tunnel_id
-                                            {
-                                                None => ids.first().cloned(),
-                                                Some(cur) => ids
-                                                    .iter()
-                                                    .position(|id| id == cur)
-                                                    .and_then(|pos| ids.get(pos + 1).cloned()),
-                                            };
-                                            cx.notify();
-                                        })),
-                                    ),
+                                    }),
                             )
                             .when_some(rdp.host_drawer_error.clone(), |el, err| {
                                 el.child(
@@ -5059,7 +5578,7 @@ pub fn render_rdp(
         .min_h_0()
         .w_full()
         .bg(pal.bg_1)
-        .overflow_y_scroll()
+        .overflow_y_scrollbar()
         .child(
             v_flex()
                 .w_full()

@@ -323,6 +323,10 @@ impl TerminalEmulator {
         self.term.mode().contains(TermMode::BRACKETED_PASTE)
     }
 
+    pub fn alt_screen_mode(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
     pub fn snapshot(&self) -> TerminalSnapshot {
         self.snapshot_with_history(0)
     }
@@ -694,6 +698,13 @@ impl LocalTerminalSession {
         self.emu
             .lock()
             .map(|e| e.bracketed_paste_mode())
+            .unwrap_or(false)
+    }
+
+    pub fn alt_screen_mode(&self) -> bool {
+        self.emu
+            .lock()
+            .map(|e| e.alt_screen_mode())
             .unwrap_or(false)
     }
 

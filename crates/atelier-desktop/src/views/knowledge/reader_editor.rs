@@ -8,7 +8,7 @@
 
 use super::drawers::render_drawer;
 use super::markdown_view::{
-    LocatedMdBlock, MdBlock, highlight_matches_block, highlight_matches_paragraph,
+    LocatedMdBlock, MdBlock, ReaderTextCtx, highlight_matches_block, highlight_matches_paragraph,
     highlight_wash_and_ink, is_safe_http_url, parse_markdown_blocks_with_lines, render_code_block,
     render_image_block, render_inline_text, render_md_table, render_runbook_card,
     should_skip_leading_h1, strip_inline_markdown, strip_leading_step_number,
@@ -18,19 +18,22 @@ use super::{
     format_relative_time, start_clip_specific_url_task, start_embedding_index_task,
     start_hybrid_search_task, start_resync_doc_task,
 };
-use crate::app::AtelierApp;
+use crate::app::{AtelierApp, ResizeTarget};
 use crate::icons::{Icon, icon_12, icon_14, icon_16};
 use crate::theme::{AtelierPalette, dim, format_thousands, mono_font_family};
 use crate::ui::{
-    BtnKind, bare_input_slot, bare_textarea, cycle_project_id, icon_btn, kbd_on_pri, seg_container,
-    seg_item, select_btn, sidebar_row, status_dot, toolbar, v3_btn,
+    BtnKind, DropdownItem, bare_input_slot, bare_textarea, icon_btn_tip, kbd_on_pri,
+    resize_divider_v, seg_container, seg_item, sidebar_row, status_dot, tip, toolbar, v3_btn,
+    v3_input_sm, v3_select,
 };
 use chrono::{Local, Utc};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
+use gpui_component::notification::NotificationType;
+use gpui_component::scroll::ScrollableElement;
 use gpui_component::{h_flex, v_flex};
 use mod_knowledge::markdown::ParsedDocument;
-use mod_knowledge::model::{Highlight, KnowledgeKind};
+use mod_knowledge::model::{Highlight, HighlightColor, KnowledgeKind};
 use std::collections::HashSet;
 
 fn kind_display_label(kind: KnowledgeKind) -> &'static str {
@@ -190,8 +193,12 @@ pub fn render_knowledge_pane(
                 ks.pane_mode == KnowledgePaneMode::SplitPreview,
                 pal,
             )
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(cx.listener(|this, _, window, cx| {
                 this.knowledge.pane_mode = KnowledgePaneMode::SplitPreview;
+                this.knowledge.reader_sel = None;
+                this.knowledge
+                    .editor_body_input
+                    .update(cx, |i, cx| i.focus(window, cx));
                 cx.notify();
             })),
         );
@@ -207,8 +214,12 @@ pub fn render_knowledge_pane(
             ks.pane_mode == KnowledgePaneMode::Editor,
             pal,
         )
-        .on_click(cx.listener(|this, _, _, cx| {
+        .on_click(cx.listener(|this, _, window, cx| {
             this.knowledge.pane_mode = KnowledgePaneMode::Editor;
+            this.knowledge.reader_sel = None;
+            this.knowledge
+                .editor_body_input
+                .update(cx, |i, cx| i.focus(window, cx));
             cx.notify();
         })),
     );
@@ -234,6 +245,7 @@ pub fn render_knowledge_pane(
             })
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
+            .tooltip(tip(if is_fav { "取消收藏" } else { "加入收藏" }))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.knowledge.toggle_current_favorite(window, cx);
                 cx.notify();
@@ -387,14 +399,20 @@ pub fn render_knowledge_pane(
         }))
     });
 
-    let more_btn = icon_btn("kn-tb-more", Icon::MoreHorizontal, ks.more_menu_open, pal).on_click(
-        cx.listener(|this, _, _, cx| {
+    let more_btn = icon_btn_tip(
+        "kn-tb-more",
+        Icon::MoreHorizontal,
+        ks.more_menu_open,
+        "更多操作",
+        None,
+        pal,
+    )
+        .on_click(cx.listener(|this, _, _, cx| {
             let next = !this.knowledge.more_menu_open;
             this.knowledge.close_popovers();
             this.knowledge.more_menu_open = next;
             cx.notify();
-        }),
-    );
+        }));
 
     let top_bar = toolbar(pal)
         .gap(px(8.0))
@@ -515,7 +533,6 @@ pub fn render_knowledge_pane(
             .id("kn-more-menu")
             .w(px(224.0))
             .max_h_full()
-            .overflow_y_scroll()
             .p(px(4.0))
             .gap(px(2.0))
             .rounded(dim::RAD_CARD)
@@ -922,7 +939,7 @@ pub fn render_knowledge_pane(
                     this.knowledge.confirm_delete_doc_id = None;
                     cx.notify();
                 }))
-                .child(menu),
+                .child(menu.overflow_y_scrollbar()),
         )
     } else {
         None
@@ -934,8 +951,91 @@ pub fn render_knowledge_pane(
         None
     };
 
+    let doc_find_bar = if ks.doc_find_open {
+        let matches = ks.doc_find_match_lines(cx);
+        let has_q = !ks.doc_find_input.read(cx).value().trim().is_empty();
+        let match_lbl = if !has_q {
+            String::new()
+        } else if matches.is_empty() {
+            "无匹配".to_string()
+        } else {
+            format!("{} / {}", ks.doc_find_match_idx.min(matches.len() - 1) + 1, matches.len())
+        };
+        Some(
+            h_flex()
+                .flex_none()
+                .w_full()
+                .h(px(40.0))
+                .px(px(16.0))
+                .gap(px(8.0))
+                .items_center()
+                .bg(pal.bg_2)
+                .border_b_1()
+                .border_color(pal.line)
+                .child(icon_14(Icon::Search, pal.text_3))
+                .child(
+                    div()
+                        .flex_1()
+                        .max_w(px(280.0))
+                        .min_w(px(120.0))
+                        .child(v3_input_sm(&ks.doc_find_input, pal.bg_1, false)),
+                )
+                .when(!match_lbl.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .font_family(mono_font_family())
+                            .text_size(px(12.0))
+                            .text_color(pal.text_3)
+                            .child(match_lbl),
+                    )
+                })
+                .child(
+                    icon_btn_tip("kn-find-prev", Icon::ChevronLeft, false, "上一处匹配", None, pal)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.knowledge.step_doc_find(-1, cx);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    icon_btn_tip("kn-find-next", Icon::ChevronRight, false, "下一处匹配", None, pal)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.knowledge.step_doc_find(1, cx);
+                            cx.notify();
+                        })),
+                )
+                .child(div().flex_1())
+                .child(
+                    icon_btn_tip("kn-find-close", Icon::X, false, "关闭页内查找", Some("Esc"), pal)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.knowledge.close_doc_find();
+                            cx.notify();
+                        })),
+                ),
+        )
+    } else {
+        None
+    };
+
     div()
         .key_context("KnowledgeWorkspace")
+        .track_focus(&ks.reader_focus)
+        .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+            let key = e.keystroke.key.as_str();
+            let cmd = e.keystroke.modifiers.platform || e.keystroke.modifiers.control;
+            if cmd && key.eq_ignore_ascii_case("c") {
+                if let Some(sel) = this.knowledge.reader_sel.as_ref().filter(|s| s.has_non_empty()) {
+                    let txt = sel.text.clone();
+                    cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                    this.push_toast(NotificationType::Info, "已复制选中文本", window, cx);
+                    cx.stop_propagation();
+                }
+            } else if key == "escape" && this.knowledge.reader_sel.is_some() {
+                this.knowledge.reader_sel = None;
+                cx.stop_propagation();
+                cx.notify();
+            }
+        }))
         .relative()
         .size_full()
         .overflow_hidden()
@@ -951,6 +1051,10 @@ pub fn render_knowledge_pane(
                     this.knowledge.wikilink_picker_open = false;
                     changed = true;
                 }
+                if this.knowledge.reader_sel.is_some() {
+                    this.knowledge.reader_sel = None;
+                    changed = true;
+                }
                 if changed {
                     cx.notify();
                 }
@@ -961,6 +1065,7 @@ pub fn render_knowledge_pane(
                 .size_full()
                 .overflow_hidden()
                 .child(top_bar)
+                .when_some(doc_find_bar, |el, b| el.child(b))
                 .child(
                     v_flex()
                         .flex_1()
@@ -1403,6 +1508,7 @@ fn render_reader_body(
 
     let total_body_lines = parsed.body.lines().count().max(1) as u32;
     let block_starts: Vec<u32> = located_blocks.iter().map(|lb| lb.start_line).collect();
+    let rctx = ReaderTextCtx::for_document(ks, cx);
 
     for (bidx, LocatedMdBlock { start_line, block }) in located_blocks.into_iter().enumerate() {
         let block_end_line = block_starts
@@ -1527,6 +1633,7 @@ fn render_reader_body(
                     px(15.0),
                     px(26.0),
                     pal.text_1,
+                    &rctx,
                     pal,
                     cx,
                 );
@@ -1574,6 +1681,7 @@ fn render_reader_body(
                                                 .rounded(px(4.0))
                                                 .cursor_pointer()
                                                 .hover(move |s| s.bg(act_hover))
+                                                .tooltip(tip("划线并批注此段"))
                                                 .on_click(cx.listener(move |this, _, window, cx| {
                                                     this.knowledge.open_highlight_for_quote(
                                                         quote_for_hl.clone(),
@@ -1594,12 +1702,17 @@ fn render_reader_body(
                                                 .rounded(px(4.0))
                                                 .cursor_pointer()
                                                 .hover(move |s| s.bg(act_hover))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                .tooltip(tip("复制整段"))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
                                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                                         quote_for_cp.clone(),
                                                     ));
-                                                    this.knowledge.status_msg = "已复制段落".into();
-                                                    cx.notify();
+                                                    this.push_toast(
+                                                        NotificationType::Info,
+                                                        "已复制段落",
+                                                        window,
+                                                        cx,
+                                                    );
                                                 }))
                                                 .child(icon_12(Icon::Copy, pal.text_2)),
                                         ),
@@ -1646,6 +1759,7 @@ fn render_reader_body(
                     px(15.0),
                     px(26.0),
                     pal.text_2,
+                    &rctx,
                     pal,
                     cx,
                 );
@@ -1702,6 +1816,7 @@ fn render_reader_body(
                     px(15.0),
                     px(26.0),
                     pal.text_1,
+                    &rctx,
                     pal,
                     cx,
                 );
@@ -1758,6 +1873,7 @@ fn render_reader_body(
                     px(15.0),
                     px(26.0),
                     pal.text_1,
+                    &rctx,
                     pal,
                     cx,
                 );
@@ -1821,6 +1937,7 @@ fn render_reader_body(
                     px(15.0),
                     px(26.0),
                     if checked { pal.text_3 } else { pal.text_1 },
+                    &rctx,
                     pal,
                     cx,
                 );
@@ -1871,7 +1988,7 @@ fn render_reader_body(
             MdBlock::Table { headers, rows } => {
                 let tid = tbl_idx;
                 tbl_idx += 1;
-                let tbl = render_md_table(tid, &headers, &rows, pal, cx);
+                let tbl = render_md_table(tid, &headers, &rows, &rctx, pal, cx);
                 article = article.child(blk_row(tbl, None, show_margin, 16.0));
             }
 
@@ -1880,7 +1997,7 @@ fn render_reader_body(
                 code_idx += 1;
                 let copied = ks.is_recently_copied(&format!("kn-rd-code-{cid}"));
                 let code_el =
-                    render_code_block("kn-rd-code", cid, lang, code, copied, pal, cx);
+                    render_code_block("kn-rd-code", cid, lang, code, copied, &rctx, pal, cx);
                 article = article.child(blk_row(code_el, None, show_margin, 12.0));
             }
 
@@ -2085,23 +2202,141 @@ fn render_reader_body(
         ));
     }
 
+    // Floating 5-color Highlight + Copy + Annotate pill bar anchored above mouse-dragged text
+    let sel_toolbar = ks
+        .reader_sel
+        .as_ref()
+        .filter(|s| !s.dragging && s.has_non_empty() && s.allow_highlight)
+        .map(|sel| {
+            let pane_bounds = ks.reader_pane_bounds.get();
+            let pane_w = f32::from(pane_bounds.size.width).max(320.0);
+            let pane_h = f32::from(pane_bounds.size.height).max(160.0);
+            let rel_x = f32::from(sel.anchor_pos.x - pane_bounds.origin.x);
+            let rel_y = f32::from(sel.anchor_pos.y - pane_bounds.origin.y);
+            let left_px = (rel_x - 128.0).clamp(12.0, (pane_w - 280.0).max(12.0));
+            let top_px = if rel_y > 54.0 {
+                (rel_y - 46.0).min(pane_h - 46.0)
+            } else {
+                (rel_y + 18.0).min(pane_h - 46.0)
+            };
+            let sel_quote_copy = sel.text.clone();
+            let sel_quote_note = sel.text.clone();
+            let colors: &[(HighlightColor, &'static str)] = &[
+                (HighlightColor::Yellow, "黄色划线"),
+                (HighlightColor::Green, "绿色划线"),
+                (HighlightColor::Blue, "蓝色划线"),
+                (HighlightColor::Pink, "粉色划线"),
+                (HighlightColor::Purple, "紫色划线"),
+            ];
+            let mut bar = h_flex()
+                .id("kn-sel-hl-toolbar")
+                .absolute()
+                .top(px(top_px))
+                .left(px(left_px))
+                .h(px(34.0))
+                .px(px(8.0))
+                .gap(px(4.0))
+                .items_center()
+                .rounded(px(999.0))
+                .bg(pal.bg_2)
+                .border_1()
+                .border_color(pal.line_2)
+                .shadow_lg()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            let hover_dot = pal.raise_2;
+            for (ci, &(color, label)) in colors.iter().enumerate() {
+                let (_, ink) = highlight_wash_and_ink(color, pal);
+                let q = sel.text.clone();
+                bar = bar.child(
+                    div()
+                        .id(("kn-sel-hl-col", ci))
+                        .flex()
+                        .size(px(22.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(999.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_dot))
+                        .tooltip(tip(label))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.knowledge.quick_create_highlight(q.clone(), color, window, cx) {
+                                this.push_toast(NotificationType::Success, "已添加划线", window, cx);
+                            }
+                            cx.notify();
+                        }))
+                        .child(div().size(px(12.0)).rounded(px(999.0)).bg(ink)),
+                );
+            }
+            bar = bar
+                .child(div().w(px(1.0)).h(px(16.0)).mx(px(2.0)).bg(pal.line))
+                .child(
+                    icon_btn_tip("kn-sel-hl-note", Icon::Highlighter, false, "添加划线批注", None, pal)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.knowledge.reader_sel = None;
+                            this.knowledge.open_highlight_for_quote(
+                                sel_quote_note.clone(),
+                                window,
+                                cx,
+                            );
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    icon_btn_tip("kn-sel-hl-copy", Icon::Copy, false, "复制选中文本", Some("⌘C"), pal)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                sel_quote_copy.clone(),
+                            ));
+                            this.knowledge.reader_sel = None;
+                            this.push_toast(
+                                NotificationType::Info,
+                                "已复制选中文本",
+                                window,
+                                cx,
+                            );
+                            cx.notify();
+                        })),
+                );
+            bar
+        });
+
+    let bounds_cell = ks.reader_pane_bounds.clone();
+    let bounds_tracker = canvas(
+        move |bounds, _, _| {
+            bounds_cell.set(bounds);
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0();
+
     div()
-        .id("kn-reader-scroll")
-        .track_scroll(&ks.reader_scroll)
+        .relative()
         .flex_1()
         .min_w_0()
         .min_h_0()
-        .h_full()
-        .overflow_y_scroll()
+        .size_full()
+        .overflow_hidden()
+        .child(bounds_tracker)
         .child(
-            h_flex()
-                .w_full()
-                .justify_center()
-                .items_start()
-                .pt(if compact { px(24.0) } else { px(36.0) })
-                .px(if compact { px(20.0) } else { px(36.0) })
-                .child(article),
+            div()
+                .id("kn-reader-scroll")
+                .track_scroll(&ks.reader_scroll)
+                .size_full()
+                .overflow_y_scroll()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_center()
+                        .items_start()
+                        .pt(if compact { px(24.0) } else { px(36.0) })
+                        .px(if compact { px(20.0) } else { px(36.0) })
+                        .child(article),
+                ),
         )
+        .vertical_scrollbar(&ks.reader_scroll)
+        .when_some(sel_toolbar, |el, bar| el.child(bar))
         .into_any_element()
 }
 
@@ -2159,59 +2394,62 @@ fn render_editor_meta_bar(
         .child(field_pill("标题", &ks.editor_title_input, None))
         .child({
             let has_projects = !app.config.projects.is_empty();
-            let hover_bg = pal.raise;
             let mut pill = field_pill(
                 "项目",
                 &ks.editor_project_input,
-                Some(if has_projects { px(148.0) } else { px(124.0) }),
+                Some(if has_projects { px(164.0) } else { px(124.0) }),
             );
             if has_projects {
-                pill = pill.child(
-                    div()
-                        .id(SharedString::from(format!("{id_prefix}-proj-pick")))
-                        .flex()
-                        .flex_none()
-                        .size(px(20.0))
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.0))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let cur = this
-                                .knowledge
-                                .editor_project_input
-                                .read(cx)
-                                .value()
-                                .trim()
-                                .to_owned();
-                            let next = cycle_project_id(
-                                (!cur.is_empty()).then_some(cur.as_str()),
-                                &this.config.projects,
-                            )
-                            .unwrap_or_default();
-                            this.knowledge
-                                .editor_project_input
-                                .update(cx, |i, cx| i.set_value(next, window, cx));
-                            cx.notify();
-                        }))
-                        .child(icon_12(Icon::ChevronsUpDown, pal.text_3)),
-                );
+                let cur_p = ks.editor_project_input.read(cx).value().trim().to_owned();
+                let mut proj_items = vec![DropdownItem::new(String::new(), "未归属", cur_p.is_empty())];
+                for p in &app.config.projects {
+                    proj_items.push(DropdownItem::new(
+                        p.id.clone(),
+                        p.name.clone(),
+                        cur_p == p.id,
+                    ));
+                }
+                pill = pill.child(v3_select(
+                    SharedString::from(format!("{id_prefix}-proj-sel")),
+                    "选",
+                    proj_items,
+                    pal,
+                    cx,
+                    |this, picked, window, cx| {
+                        this.knowledge
+                            .editor_project_input
+                            .update(cx, |i, cx| i.set_value(picked, window, cx));
+                        cx.notify();
+                    },
+                ));
             }
             pill
         })
         .child(field_pill("标签", &ks.editor_tags_input, Some(px(156.0))))
-        .child(
-            select_btn(
-                SharedString::from(format!("{id_prefix}-kind")),
+        .child({
+            let cur_kind = ks.editor_kind;
+            let kind_items = vec![
+                DropdownItem::new(KnowledgeKind::Note, "笔记", cur_kind == KnowledgeKind::Note),
+                DropdownItem::new(
+                    KnowledgeKind::Runbook,
+                    "Runbook",
+                    cur_kind == KnowledgeKind::Runbook,
+                ),
+                DropdownItem::new(KnowledgeKind::Clip, "剪藏", cur_kind == KnowledgeKind::Clip),
+                DropdownItem::new(KnowledgeKind::Feed, "订阅", cur_kind == KnowledgeKind::Feed),
+            ];
+            v3_select(
+                SharedString::from(format!("{id_prefix}-kind-sel")),
                 kind_display_label(ks.editor_kind),
+                kind_items,
                 pal,
+                cx,
+                |this, picked, _, cx| {
+                    this.knowledge.editor_kind = picked;
+                    cx.notify();
+                },
             )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.knowledge.cycle_editor_kind();
-                cx.notify();
-            })),
-        )
+        })
         .when(is_dirty, |el| {
             el.child(
                 v3_btn(
@@ -2398,7 +2636,7 @@ fn render_markdown_insert_bar(
             .flex_none()
             .w_full()
             .max_h(px(148.0))
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
             .px(px(12.0))
             .py(px(8.0))
             .bg(pal.bg_2)
@@ -2453,6 +2691,7 @@ fn render_split_preview_body(
     let mut tbl_idx = 0usize;
     let mut h2_num = 0usize;
     let mut saw_first_block = false;
+    let rctx = ReaderTextCtx::for_document(ks, cx);
 
     for (bidx, LocatedMdBlock { start_line, block }) in live_blocks.into_iter().enumerate() {
         if !saw_first_block {
@@ -2544,6 +2783,7 @@ fn render_split_preview_body(
                     px(15.0),
                     px(26.0),
                     pal.text_1,
+                    &rctx,
                     pal,
                     cx,
                 ));
@@ -2601,6 +2841,7 @@ fn render_split_preview_body(
                             px(15.0),
                             px(26.0),
                             pal.text_2,
+                            &rctx,
                             pal,
                             cx,
                         ))),
@@ -2628,6 +2869,7 @@ fn render_split_preview_body(
                             px(15.0),
                             px(26.0),
                             pal.text_1,
+                            &rctx,
                             pal,
                             cx,
                         ))),
@@ -2657,6 +2899,7 @@ fn render_split_preview_body(
                             px(15.0),
                             px(26.0),
                             pal.text_1,
+                            &rctx,
                             pal,
                             cx,
                         ))),
@@ -2699,6 +2942,7 @@ fn render_split_preview_body(
                             px(15.0),
                             px(26.0),
                             if checked { pal.text_3 } else { pal.text_1 },
+                            &rctx,
                             pal,
                             cx,
                         ))),
@@ -2710,7 +2954,7 @@ fn render_split_preview_body(
             MdBlock::Table { headers, rows } => {
                 let tid = 1000 + tbl_idx;
                 tbl_idx += 1;
-                preview = preview.child(render_md_table(tid, &headers, &rows, pal, cx));
+                preview = preview.child(render_md_table(tid, &headers, &rows, &rctx, pal, cx));
             }
             MdBlock::Code { lang, code } => {
                 let cid = code_idx;
@@ -2722,6 +2966,7 @@ fn render_split_preview_body(
                     lang,
                     code,
                     copied,
+                    &rctx,
                     pal,
                     cx,
                 ));
@@ -2771,6 +3016,9 @@ fn render_split_preview_body(
 
     let body_chars = live_body.chars().filter(|c| !c.is_whitespace()).count();
 
+    let left_grow = (app.knowledge_preview_ratio * 100.0).clamp(25.0, 75.0);
+    let right_grow = (100.0 - left_grow).max(25.0);
+
     v_flex()
         .size_full()
         .overflow_hidden()
@@ -2783,7 +3031,11 @@ fn render_split_preview_body(
                 .overflow_hidden()
                 .child(
                     v_flex()
-                        .flex_1()
+                        .key_context("KnowledgeEditor")
+                        .flex_grow()
+                        .flex_shrink()
+                        .flex_basis(px(0.0))
+                        .w(px(left_grow))
                         .min_w_0()
                         .min_h_0()
                         .h_full()
@@ -2805,18 +3057,52 @@ fn render_split_preview_body(
                                 .child(bare_textarea(&ks.editor_body_input, true)),
                         ),
                 )
-                .child(div().flex_none().w(px(1.0)).h_full().bg(pal.line))
+                .child(
+                    resize_divider_v(
+                        "kn-split-resize",
+                        app.is_resizing(ResizeTarget::KnowledgeSplitPreview),
+                        pal,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if e.click_count >= 2 {
+                                this.knowledge_preview_ratio = 0.5;
+                                cx.notify();
+                            } else {
+                                this.begin_resize(
+                                    ResizeTarget::KnowledgeSplitPreview,
+                                    e.position,
+                                    this.knowledge_preview_ratio,
+                                    960.0,
+                                    cx,
+                                );
+                            }
+                        }),
+                    ),
+                )
                 .child(
                     div()
-                        .id("kn-split-preview-scroll")
-                        .track_scroll(&ks.split_preview_scroll)
-                        .flex_1()
+                        .relative()
+                        .flex_grow()
+                        .flex_shrink()
+                        .flex_basis(px(0.0))
+                        .w(px(right_grow))
                         .min_w_0()
                         .min_h_0()
                         .h_full()
                         .bg(pal.bg_1)
-                        .overflow_y_scroll()
-                        .child(div().w_full().p(px(28.0)).child(preview)),
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("kn-split-preview-scroll")
+                                .track_scroll(&ks.split_preview_scroll)
+                                .size_full()
+                                .overflow_y_scroll()
+                                .child(div().w_full().p(px(28.0)).child(preview)),
+                        )
+                        .vertical_scrollbar(&ks.split_preview_scroll),
                 ),
         )
         .into_any_element()
@@ -2852,6 +3138,7 @@ fn render_editor_body(
                 .py(px(16.0))
                 .child(
                     v_flex()
+                        .key_context("KnowledgeEditor")
                         .w_full()
                         .max_w(px(820.0))
                         .h_full()

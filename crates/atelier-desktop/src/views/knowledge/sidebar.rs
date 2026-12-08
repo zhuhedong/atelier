@@ -8,16 +8,18 @@
 //! - Dynamic section header and auto-saving document selection
 
 use super::{KnowledgeDocSummary, KnowledgeFilterKind, count_for_filter, format_relative_time};
-use crate::app::AtelierApp;
+use crate::app::{AtelierApp, MainSection, RecentActivityItem, RecentActivityTarget};
 use crate::icons::{Icon, icon_12, icon_14, icon_16};
 use crate::theme::{AtelierPalette, dim, format_thousands};
 use crate::ui::{
     BtnKind, RowLeading, bare_input_slot, sidebar_group, sidebar_project_filter_row, sidebar_row,
-    sidebar_row2, toggle_switch, v3_btn, v3_input_sm,
+    sidebar_row2, tip, toggle_switch, v3_btn, v3_input_sm, with_context_menu,
 };
 use chrono::Utc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
+use gpui_component::menu::PopupMenuItem;
+use gpui_component::scroll::ScrollableElement;
 use gpui_component::{h_flex, v_flex};
 use mod_knowledge::model::KnowledgeKind;
 
@@ -100,6 +102,7 @@ pub fn render_knowledge_sidebar(
                     .rounded(px(4.0))
                     .cursor_pointer()
                     .hover(move |s| s.bg(clear_hover))
+                    .tooltip(tip("清除搜索"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.knowledge.clear_search(window, cx);
                         cx.notify();
@@ -570,20 +573,32 @@ pub fn render_knowledge_sidebar(
                 }),
         );
     } else {
+        let space_root = active_space.root_dir.clone();
         for (i, doc) in ks.visible_docs.iter().enumerate() {
             let selected = ks.selected_doc_id.as_deref() == Some(doc.id.as_str());
             let doc_id = doc.id.clone();
+            let doc_title = doc.title.clone();
+            let doc_meta = doc_row_meta(doc);
+            let doc_abs = space_root.join(&doc.rel_path);
+            let is_fav = doc.favorite;
+            let is_priv = doc.ai_exclude;
             let row_badge = if doc.kind == KnowledgeKind::Feed && ks.unread_doc_ids.contains(&doc.id) {
                 Some(SharedString::from("未读"))
             } else {
                 None
             };
-            list = list.child(
+            let view_handle = cx.entity().clone();
+            let doc_id_click = doc_id.clone();
+            let doc_title_click = doc_title.clone();
+            let doc_meta_click = doc_meta.clone();
+
+            list = list.child(with_context_menu(
+                ("kn-doc-ctx", i),
                 sidebar_row2(
                     ("kn-doc-row", i),
                     RowLeading::Icon(doc_row_icon(doc)),
-                    doc.title.clone(),
-                    doc_row_meta(doc),
+                    doc_title.clone(),
+                    doc_meta,
                     false,
                     row_badge,
                     selected,
@@ -591,10 +606,90 @@ pub fn render_knowledge_sidebar(
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.knowledge.space_menu_open = false;
-                    this.knowledge.select_document(&doc_id, window, cx);
-                    this.navigate_to(crate::app::MainSection::KnowledgeSlot, cx);
+                    this.knowledge.select_document(&doc_id_click, window, cx);
+                    this.record_recent(RecentActivityItem {
+                        key: format!("kn:{doc_id_click}"),
+                        icon: Icon::FileText,
+                        title: doc_title_click.clone(),
+                        meta: doc_meta_click.clone(),
+                        env: None,
+                        target: RecentActivityTarget::KnowledgeDoc(doc_id_click.clone()),
+                    });
+                    this.navigate_to(MainSection::KnowledgeSlot, cx);
                 })),
-            );
+                move |menu, _window, _cx| {
+                    let v1 = view_handle.clone();
+                    let v2 = view_handle.clone();
+                    let v3 = view_handle.clone();
+                    let v4 = view_handle.clone();
+                    let v5 = view_handle.clone();
+                    let d1 = doc_id.clone();
+                    let d2 = doc_id.clone();
+                    let d3 = doc_id.clone();
+                    let d4 = doc_id.clone();
+                    let d5 = doc_id.clone();
+                    let abs = doc_abs.clone();
+                    menu.item(PopupMenuItem::new("打开文档").on_click(move |_, window, cx| {
+                        let d = d1.clone();
+                        v1.update(cx, |this, cx| {
+                            this.knowledge.select_document(&d, window, cx);
+                            this.navigate_to(MainSection::KnowledgeSlot, cx);
+                        });
+                    }))
+                    .item(PopupMenuItem::new("在分屏中并排打开").on_click(
+                        move |_, window, cx| {
+                            let d = d2.clone();
+                            v2.update(cx, |this, cx| {
+                                this.knowledge.select_document(&d, window, cx);
+                                this.navigate_to(MainSection::Split, cx);
+                            });
+                        },
+                    ))
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(if is_fav { "取消收藏" } else { "加入收藏" }).on_click(
+                            move |_, window, cx| {
+                                let d = d3.clone();
+                                v3.update(cx, |this, cx| {
+                                    this.knowledge.select_document(&d, window, cx);
+                                    this.knowledge.toggle_current_favorite(window, cx);
+                                    cx.notify();
+                                });
+                            },
+                        ),
+                    )
+                    .item(
+                        PopupMenuItem::new(if is_priv {
+                            "取消「仅本机 · 不发给 AI」"
+                        } else {
+                            "设为「仅本机 · 不发给 AI」"
+                        })
+                        .on_click(move |_, window, cx| {
+                            let d = d4.clone();
+                            v4.update(cx, |this, cx| {
+                                this.knowledge.select_document(&d, window, cx);
+                                this.knowledge.toggle_current_ai_exclude(window, cx);
+                                cx.notify();
+                            });
+                        }),
+                    )
+                    .item(PopupMenuItem::new("在文件管理器中显示").on_click(
+                        move |_, _, cx| {
+                            cx.reveal_path(&abs);
+                        },
+                    ))
+                    .separator()
+                    .item(PopupMenuItem::new("删除文档").on_click(move |_, window, cx| {
+                        let d = d5.clone();
+                        v5.update(cx, |this, cx| {
+                            this.knowledge.select_document(&d, window, cx);
+                            this.knowledge.confirm_delete_doc_id = Some(d);
+                            this.knowledge.more_menu_open = true;
+                            this.navigate_to(MainSection::KnowledgeSlot, cx);
+                        });
+                    }))
+                },
+            ));
         }
     }
 
@@ -608,7 +703,7 @@ pub fn render_knowledge_sidebar(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
                 .child(list),
         )
         .into_any_element()

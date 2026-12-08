@@ -433,3 +433,23 @@ fn inline_links_tilde_fences_safe_urls_and_anchored_highlight_blocks() {
     assert!(!highlight_matches_block(&hl, full, 1, 2, "第一段提到 502 Bad Gateway 错误。", "第一段提到 502 Bad Gateway 错误。"));
     assert!(highlight_matches_block(&hl, full, 3, 3, "第二段详细分析 502 Bad Gateway 根因。", "第二段详细分析 502 Bad Gateway 根因。"));
 }
+
+#[::core::prelude::v1::test]
+fn knowledge_doc_find_and_reader_word_selection_helpers() {
+    use super::find_matching_lines;
+    use super::markdown_view::word_byte_range_at;
+
+    let body = "# Runbook\n检查 nginx_error 日志\n重启 Gateway 服务\n查看 NGINX 状态";
+    assert_eq!(find_matching_lines(body, "nginx"), vec![2, 4]);
+    assert_eq!(find_matching_lines(body, "gateway"), vec![3]);
+    assert!(find_matching_lines(body, "   ").is_empty());
+
+    let line = "检查 nginx_error 与生产网关日志";
+    let ascii_pos = line.find("error").unwrap();
+    let ascii_range = word_byte_range_at(line, ascii_pos);
+    assert_eq!(&line[ascii_range], "nginx_error");
+
+    let cjk_pos = line.find("生产").unwrap();
+    let cjk_range = word_byte_range_at(line, cjk_pos);
+    assert_eq!(&line[cjk_range], "与生产网关日志");
+}

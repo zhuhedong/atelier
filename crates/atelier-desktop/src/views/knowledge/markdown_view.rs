@@ -6,12 +6,14 @@
 //! - Inline bold, italic, bold-italic, strikethrough, inline code, and 5-color highlight washes
 //! - Live-parameterized Runbook cards & one-click copyable code blocks
 
+use super::ReaderTextSelection;
 use crate::app::AtelierApp;
 use crate::icons::{Icon, icon_12, icon_14, icon_16};
 use crate::theme::{AtelierPalette, dim, mono_font_family};
 use crate::ui::{BtnKind, v3_btn};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
+use gpui_component::scroll::ScrollableElement;
 use gpui_component::{h_flex, v_flex};
 use mod_knowledge::model::{ExecutableSnippet, Highlight, HighlightColor};
 use std::collections::BTreeMap;
@@ -477,8 +479,542 @@ fn find_md_link_url_end(s: &str) -> Option<usize> {
     None
 }
 
-/// Renders rich inline Markdown with clickable `[[wikilinks]]` and external `[label](url)` links
-/// via GPUI `InteractiveText`, plus 5-color highlight washes.
+/// Finds the UTF-8 byte range of the word or CJK run around `byte_idx` for double-click selection.
+pub fn word_byte_range_at(text: &str, byte_idx: usize) -> Range<usize> {
+    if text.is_empty() {
+        return 0..0;
+    }
+    let mut pos = byte_idx.min(text.len());
+    while pos > 0 && !text.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    if pos == text.len() {
+        pos = text.char_indices().last().map(|(i, _)| i).unwrap_or(0);
+    }
+    let classify = |ch: char| -> u8 {
+        if ch.is_whitespace() {
+            0
+        } else if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            1
+        } else if ('\u{4E00}'..='\u{9FFF}').contains(&ch)
+            || ('\u{3400}'..='\u{4DBF}').contains(&ch)
+        {
+            2
+        } else {
+            3
+        }
+    };
+    let Some(cur_ch) = text[pos..].chars().next() else {
+        return pos..pos;
+    };
+    let cls = classify(cur_ch);
+    let mut start = pos;
+    for (i, ch) in text[..pos].char_indices().rev() {
+        if classify(ch) == cls {
+            start = i;
+        } else {
+            break;
+        }
+    }
+    let mut end = pos + cur_ch.len_utf8();
+    for (rel, ch) in text[end..].char_indices() {
+        if classify(ch) == cls {
+            end = pos + cur_ch.len_utf8() + rel + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    start..end
+}
+
+/// Custom GPUI `Element` wrapping `StyledText` + `TextLayout` to deliver real mouse-drag
+/// character selection, double/triple-click selection, brass selection paint, I-beam/hand cursor,
+/// and clickable `[[wikilinks]]` + `https://` links without losing v3 styling.
+struct SelectableRichText {
+    id: ElementId,
+    block_key: String,
+    text: SharedString,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+    links: Vec<(Range<usize>, InlineTarget)>,
+    selection: Option<Range<usize>>,
+    selection_bg: Hsla,
+    allow_highlight_toolbar: bool,
+    entity: Entity<AtelierApp>,
+    styled_text: StyledText,
+}
+
+impl SelectableRichText {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        id: ElementId,
+        block_key: String,
+        text: SharedString,
+        highlights: Vec<(Range<usize>, HighlightStyle)>,
+        links: Vec<(Range<usize>, InlineTarget)>,
+        selection: Option<Range<usize>>,
+        selection_bg: Hsla,
+        allow_highlight_toolbar: bool,
+        entity: Entity<AtelierApp>,
+    ) -> Self {
+        let styled_text = StyledText::new(text.clone());
+        Self {
+            id,
+            block_key,
+            text,
+            highlights,
+            links,
+            selection,
+            selection_bg,
+            allow_highlight_toolbar,
+            entity,
+            styled_text,
+        }
+    }
+
+    fn link_at(layout: &TextLayout, links: &[(Range<usize>, InlineTarget)], pos: Point<Pixels>) -> Option<InlineTarget> {
+        let offset = layout.index_for_position(pos).ok()?;
+        links
+            .iter()
+            .find(|(r, _)| r.contains(&offset))
+            .map(|(_, t)| t.clone())
+    }
+
+    fn paint_selection_range(
+        range: Range<usize>,
+        layout: &TextLayout,
+        bounds: Bounds<Pixels>,
+        bg: Hsla,
+        window: &mut Window,
+    ) {
+        if range.start >= range.end {
+            return;
+        }
+        let Some(start_pos) = layout.position_for_index(range.start) else {
+            return;
+        };
+        let Some(end_pos) = layout.position_for_index(range.end) else {
+            return;
+        };
+        let lh = layout.line_height();
+        if (start_pos.y - end_pos.y).abs() < px(1.0) {
+            window.paint_quad(quad(
+                Bounds::from_corners(start_pos, point(end_pos.x, end_pos.y + lh)),
+                px(2.0),
+                bg,
+                Edges::default(),
+                gpui::transparent_black(),
+                BorderStyle::default(),
+            ));
+        } else {
+            window.paint_quad(quad(
+                Bounds::from_corners(start_pos, point(bounds.right(), start_pos.y + lh)),
+                px(2.0),
+                bg,
+                Edges::default(),
+                gpui::transparent_black(),
+                BorderStyle::default(),
+            ));
+            if end_pos.y > start_pos.y + lh {
+                window.paint_quad(quad(
+                    Bounds::from_corners(
+                        point(bounds.left(), start_pos.y + lh),
+                        point(bounds.right(), end_pos.y),
+                    ),
+                    px(0.0),
+                    bg,
+                    Edges::default(),
+                    gpui::transparent_black(),
+                    BorderStyle::default(),
+                ));
+            }
+            window.paint_quad(quad(
+                Bounds::from_corners(point(bounds.left(), end_pos.y), point(end_pos.x, end_pos.y + lh)),
+                px(2.0),
+                bg,
+                Edges::default(),
+                gpui::transparent_black(),
+                BorderStyle::default(),
+            ));
+        }
+    }
+}
+
+impl IntoElement for SelectableRichText {
+    type Element = Self;
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for SelectableRichText {
+    type RequestLayoutState = ();
+    type PrepaintState = Hitbox;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        self.styled_text = if self.highlights.is_empty() {
+            StyledText::new(self.text.clone())
+        } else {
+            StyledText::new(self.text.clone()).with_highlights(self.highlights.clone())
+        };
+        let (layout_id, _) =
+            self.styled_text
+                .request_layout(global_id, inspector_id, window, cx);
+        (layout_id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.styled_text
+            .prepaint(id, inspector_id, bounds, &mut (), window, cx);
+        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+    }
+
+    fn paint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        hitbox: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let layout = self.styled_text.layout().clone();
+        if let Some(sel) = self.selection.clone() {
+            Self::paint_selection_range(sel, &layout, bounds, self.selection_bg, window);
+        }
+        self.styled_text
+            .paint(global_id, None, bounds, &mut (), &mut (), window, cx);
+
+        let mouse_pos = window.mouse_position();
+        if Self::link_at(&layout, &self.links, mouse_pos).is_some() {
+            window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+        } else {
+            window.set_cursor_style(CursorStyle::IBeam, hitbox);
+        }
+
+        let hb_down = hitbox.clone();
+        let layout_down = layout.clone();
+        let text_down = self.text.clone();
+        let key_down = self.block_key.clone();
+        let ent_down = self.entity.clone();
+        let allow_hl_down = self.allow_highlight_toolbar;
+        window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+            if !phase.bubble() || ev.button != MouseButton::Left || !hb_down.is_hovered(window) {
+                return;
+            }
+            let raw_idx = layout_down
+                .index_for_position(ev.position)
+                .unwrap_or_else(|i| i)
+                .min(text_down.len());
+            let (anchor, cursor, dragging) = if ev.click_count >= 3 {
+                (0, text_down.len(), false)
+            } else if ev.click_count == 2 {
+                let r = word_byte_range_at(&text_down, raw_idx);
+                (r.start, r.end, false)
+            } else {
+                (raw_idx, raw_idx, true)
+            };
+            let selected_text = if anchor != cursor {
+                let (s, e) = if anchor <= cursor {
+                    (anchor, cursor)
+                } else {
+                    (cursor, anchor)
+                };
+                text_down.get(s..e).unwrap_or("").to_string()
+            } else {
+                String::new()
+            };
+            let key = key_down.clone();
+            let pos = ev.position;
+            ent_down.update(cx, |app, cx| {
+                window.focus(&app.knowledge.reader_focus);
+                app.knowledge.reader_sel = Some(ReaderTextSelection {
+                    block_key: key,
+                    anchor,
+                    cursor,
+                    dragging,
+                    text: selected_text,
+                    anchor_pos: pos,
+                    allow_highlight: allow_hl_down,
+                });
+                cx.notify();
+            });
+            cx.stop_propagation();
+        });
+
+        let layout_move = layout.clone();
+        let text_move = self.text.clone();
+        let key_move = self.block_key.clone();
+        let ent_move = self.entity.clone();
+        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
+            if !phase.bubble() {
+                return;
+            }
+            let is_this_dragging = ent_move
+                .read(cx)
+                .knowledge
+                .reader_sel
+                .as_ref()
+                .is_some_and(|s| s.dragging && s.block_key == key_move);
+            if !is_this_dragging {
+                return;
+            }
+            let cur_idx = layout_move
+                .index_for_position(ev.position)
+                .unwrap_or_else(|i| i)
+                .min(text_move.len());
+            let pos = ev.position;
+            ent_move.update(cx, |app, cx| {
+                if let Some(sel) = app.knowledge.reader_sel.as_mut()
+                    && sel.dragging
+                    && sel.block_key == key_move
+                    && sel.cursor != cur_idx
+                {
+                    sel.cursor = cur_idx;
+                    let r = sel.ordered_range();
+                    sel.text = text_move.get(r).unwrap_or("").to_string();
+                    sel.anchor_pos = pos;
+                    cx.notify();
+                }
+            });
+        });
+
+        let layout_up = layout;
+        let links_up = self.links.clone();
+        let key_up = self.block_key.clone();
+        let ent_up = self.entity.clone();
+        window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+            if !phase.bubble() || ev.button != MouseButton::Left {
+                return;
+            }
+            let is_this_dragging = ent_up
+                .read(cx)
+                .knowledge
+                .reader_sel
+                .as_ref()
+                .is_some_and(|s| s.dragging && s.block_key == key_up);
+            if !is_this_dragging {
+                return;
+            }
+            let mut clicked_link: Option<InlineTarget> = None;
+            ent_up.update(cx, |app, cx| {
+                if let Some(sel) = app.knowledge.reader_sel.as_mut()
+                    && sel.block_key == key_up
+                {
+                    sel.dragging = false;
+                    sel.anchor_pos = ev.position;
+                    if !sel.has_non_empty() {
+                        app.knowledge.reader_sel = None;
+                        clicked_link = Self::link_at(&layout_up, &links_up, ev.position);
+                    }
+                    cx.notify();
+                }
+            });
+            if let Some(target) = clicked_link {
+                match target {
+                    InlineTarget::Wikilink(name) => {
+                        ent_up.update(cx, |app, cx| {
+                            app.knowledge
+                                .select_document_by_title_or_id(&name, window, cx);
+                            cx.notify();
+                        });
+                    }
+                    InlineTarget::ExternalUrl(url) => {
+                        if is_safe_http_url(&url) {
+                            cx.open_url(&url);
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Snapshot of Knowledge reader/search/selection state passed into Markdown text renderers.
+/// Avoids re-entrant `cx.entity().read(cx)` inside `AtelierApp::render` (which panics in GPUI).
+#[derive(Clone, Default)]
+pub struct ReaderTextCtx {
+    pub find_query_lower: String,
+    pub active_sel_block: Option<String>,
+    pub active_sel_range: Option<std::ops::Range<usize>>,
+    pub allow_highlight_toolbar: bool,
+}
+
+impl ReaderTextCtx {
+    pub fn for_document(ks: &super::KnowledgeViewState, cx: &App) -> Self {
+        let find_query_lower = if ks.doc_find_open {
+            ks.doc_find_input.read(cx).value().trim().to_lowercase()
+        } else {
+            String::new()
+        };
+        let (active_sel_block, active_sel_range) = ks
+            .reader_sel
+            .as_ref()
+            .map(|s| (Some(s.block_key.clone()), Some(s.ordered_range())))
+            .unwrap_or((None, None));
+        Self {
+            find_query_lower,
+            active_sel_block,
+            active_sel_range,
+            allow_highlight_toolbar: ks.pane_mode == super::KnowledgePaneMode::Reader,
+        }
+    }
+
+    pub fn for_rag(ks: &super::KnowledgeViewState) -> Self {
+        let (active_sel_block, active_sel_range) = ks
+            .reader_sel
+            .as_ref()
+            .map(|s| (Some(s.block_key.clone()), Some(s.ordered_range())))
+            .unwrap_or((None, None));
+        Self {
+            find_query_lower: String::new(),
+            active_sel_block,
+            active_sel_range,
+            allow_highlight_toolbar: false,
+        }
+    }
+
+    pub fn selection_for(&self, block_key: &str) -> Option<std::ops::Range<usize>> {
+        if self.active_sel_block.as_deref() == Some(block_key) {
+            self.active_sel_range.clone()
+        } else {
+            None
+        }
+    }
+}
+
+/// Finds all case-insensitive match byte ranges in `haystack` safely respecting UTF-8 boundaries.
+fn find_case_insensitive_byte_ranges(
+    haystack: &str,
+    needle_lower: &str,
+) -> Vec<std::ops::Range<usize>> {
+    if needle_lower.is_empty() || haystack.is_empty() {
+        return Vec::new();
+    }
+    let hay_lower = haystack.to_lowercase();
+    if hay_lower.len() == haystack.len() {
+        let mut out = Vec::new();
+        let mut from = 0usize;
+        while let Some(rel) = hay_lower[from..].find(needle_lower) {
+            let s = from + rel;
+            let e = s + needle_lower.len();
+            if haystack.is_char_boundary(s) && haystack.is_char_boundary(e) {
+                out.push(s..e);
+            }
+            from = e.max(from + 1);
+            while from < hay_lower.len() && !hay_lower.is_char_boundary(from) {
+                from += 1;
+            }
+            if from >= hay_lower.len() {
+                break;
+            }
+        }
+        return out;
+    }
+    let mut lower_buf = String::with_capacity(haystack.len());
+    let mut map: Vec<usize> = Vec::with_capacity(haystack.len() + 1);
+    for (orig_b, ch) in haystack.char_indices() {
+        for lc in ch.to_lowercase() {
+            for _ in 0..lc.len_utf8() {
+                map.push(orig_b);
+            }
+            lower_buf.push(lc);
+        }
+    }
+    map.push(haystack.len());
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = lower_buf[from..].find(needle_lower) {
+        let ls = from + rel;
+        let le = ls + needle_lower.len();
+        let s = map[ls];
+        let e = map[le];
+        if s < e && haystack.is_char_boundary(s) && haystack.is_char_boundary(e) {
+            out.push(s..e);
+        }
+        from = le.max(from + 1);
+        while from < lower_buf.len() && !lower_buf.is_char_boundary(from) {
+            from += 1;
+        }
+        if from >= lower_buf.len() {
+            break;
+        }
+    }
+    out
+}
+
+/// Overlays `ov` with `overlay_style` onto sorted, non-overlapping GPUI `StyledText` highlight runs.
+fn overlay_highlight_range(
+    runs: &mut Vec<(std::ops::Range<usize>, HighlightStyle)>,
+    ov: std::ops::Range<usize>,
+    overlay_style: HighlightStyle,
+) {
+    if ov.start >= ov.end {
+        return;
+    }
+    let old = std::mem::take(runs);
+    let mut out: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::with_capacity(old.len() + 2);
+    let mut cursor = ov.start;
+    for (r, st) in old {
+        if r.end <= ov.start || r.start >= ov.end {
+            if r.start >= ov.end && cursor < ov.end {
+                out.push((cursor..ov.end, overlay_style));
+                cursor = ov.end;
+            }
+            out.push((r, st));
+            continue;
+        }
+        if r.start < ov.start {
+            out.push((r.start..ov.start, st));
+        }
+        let seg_s = r.start.max(ov.start);
+        let seg_e = r.end.min(ov.end);
+        if cursor < seg_s {
+            out.push((cursor..seg_s, overlay_style));
+        }
+        let mut merged = st;
+        if overlay_style.background_color.is_some() {
+            merged.background_color = overlay_style.background_color;
+        }
+        if overlay_style.color.is_some() {
+            merged.color = overlay_style.color;
+        }
+        out.push((seg_s..seg_e, merged));
+        cursor = seg_e;
+        if r.end > ov.end {
+            out.push((ov.end..r.end, st));
+        }
+    }
+    if cursor < ov.end {
+        out.push((cursor..ov.end, overlay_style));
+    }
+    *runs = out;
+}
+
+/// Renders rich inline Markdown with mouse-drag text selection, clickable `[[wikilinks]]` and
+/// external `[label](url)` links, plus 5-color highlight washes and active in-doc search highlights.
 #[allow(clippy::too_many_arguments)]
 pub fn render_inline_text(
     id: impl Into<ElementId>,
@@ -487,57 +1023,46 @@ pub fn render_inline_text(
     text_size: Pixels,
     line_height: Pixels,
     text_color: Hsla,
+    rctx: &ReaderTextCtx,
     pal: &AtelierPalette,
     cx: &mut Context<AtelierApp>,
 ) -> Div {
-    let (visible, runs, links) = parse_inline_markdown_with_links(raw, highlights, pal);
-    let base = div()
+    let elem_id: ElementId = id.into();
+    let block_key = format!("{elem_id:?}");
+    let (visible, mut runs, links) = parse_inline_markdown_with_links(raw, highlights, pal);
+
+    // Highlight active in-document `⌘F` matches in warm brass wash without overlapping runs
+    if !rctx.find_query_lower.is_empty() {
+        let find_style = HighlightStyle {
+            background_color: Some(pal.accent_selection),
+            color: Some(pal.text_1),
+            ..Default::default()
+        };
+        for r in find_case_insensitive_byte_ranges(&visible, &rctx.find_query_lower) {
+            overlay_highlight_range(&mut runs, r, find_style);
+        }
+    }
+
+    let active_sel = rctx.selection_for(&block_key);
+    let allow_hl_bar = rctx.allow_highlight_toolbar && !block_key.contains("rag");
+
+    div()
         .w_full()
         .min_w_0()
         .text_size(text_size)
         .line_height(line_height)
-        .text_color(text_color);
-
-    if links.is_empty() {
-        if runs.is_empty() {
-            base.child(visible)
-        } else {
-            base.child(StyledText::new(visible).with_highlights(runs))
-        }
-    } else {
-        let styled = if runs.is_empty() {
-            StyledText::new(visible)
-        } else {
-            StyledText::new(visible).with_highlights(runs)
-        };
-        let ranges: Vec<Range<usize>> = links.iter().map(|(r, _)| r.clone()).collect();
-        let targets: Vec<InlineTarget> = links.into_iter().map(|(_, t)| t).collect();
-        let entity = cx.entity().clone();
-        let interactive = InteractiveText::new(id, styled).on_click(
-            ranges,
-            move |idx, window, app_cx| {
-                let Some(target) = targets.get(idx) else {
-                    return;
-                };
-                match target {
-                    InlineTarget::Wikilink(name) => {
-                        let name = name.clone();
-                        entity.update(app_cx, |app, cx| {
-                            app.knowledge
-                                .select_document_by_title_or_id(&name, window, cx);
-                            cx.notify();
-                        });
-                    }
-                    InlineTarget::ExternalUrl(url) => {
-                        if is_safe_http_url(url) {
-                            app_cx.open_url(url);
-                        }
-                    }
-                }
-            },
-        );
-        base.child(interactive)
-    }
+        .text_color(text_color)
+        .child(SelectableRichText::new(
+            elem_id,
+            block_key,
+            SharedString::from(visible),
+            runs,
+            links,
+            active_sel,
+            pal.accent_selection,
+            allow_hl_bar,
+            cx.entity().clone(),
+        ))
 }
 
 /// Checks if a highlight matches a paragraph (raw OR stripped inline visible text).
@@ -678,6 +1203,7 @@ pub fn render_md_table(
     tbl_idx: usize,
     headers: &[String],
     rows: &[Vec<String>],
+    rctx: &ReaderTextCtx,
     pal: &AtelierPalette,
     cx: &mut Context<AtelierApp>,
 ) -> AnyElement {
@@ -714,6 +1240,7 @@ pub fn render_md_table(
             px(12.0),
             px(16.0),
             pal.text_3,
+            rctx,
             pal,
             cx,
         );
@@ -741,6 +1268,7 @@ pub fn render_md_table(
                 px(13.0),
                 px(20.0),
                 pal.text_1,
+                rctx,
                 pal,
                 cx,
             );
@@ -758,12 +1286,14 @@ pub fn render_md_table(
 }
 
 /// Renders a standard fenced Markdown code block with language header and one-click Copy button.
+#[allow(clippy::too_many_arguments)]
 pub fn render_code_block(
     id_prefix: &'static str,
     cid: usize,
     lang: String,
     code: String,
     recently_copied: bool,
+    rctx: &ReaderTextCtx,
     pal: &AtelierPalette,
     cx: &mut Context<AtelierApp>,
 ) -> AnyElement {
@@ -829,18 +1359,31 @@ pub fn render_code_block(
                 )
                 .child(copy_btn),
         )
-        .child(
+        .child({
+            let code_id = SharedString::from(format!("{id_prefix}-body-{cid}"));
+            let block_key = format!("code-{id_prefix}-{cid}");
+            let active_sel = rctx.selection_for(&block_key);
             div()
-                .id(SharedString::from(format!("{id_prefix}-body-{cid}")))
+                .id(code_id.clone())
                 .w_full()
                 .p(px(12.0))
-                .overflow_x_scroll()
+                .overflow_x_scrollbar()
                 .font_family(mono_font_family())
                 .text_size(px(13.0))
                 .line_height(px(22.0))
                 .text_color(pal.text_1)
-                .child(code),
-        )
+                .child(SelectableRichText::new(
+                    ElementId::Name(SharedString::from(format!("{id_prefix}-codesel-{cid}"))),
+                    block_key,
+                    SharedString::from(code),
+                    Vec::new(),
+                    Vec::new(),
+                    active_sel,
+                    pal.accent_selection,
+                    false,
+                    cx.entity().clone(),
+                ))
+        })
         .into_any_element()
 }
 
@@ -1020,7 +1563,7 @@ pub fn render_runbook_card(
                 .p(px(12.0))
                 .rounded(dim::RAD_ROW)
                 .bg(pal.bg_0)
-                .overflow_x_scroll()
+                .overflow_x_scrollbar()
                 .child(render_code_with_brass_overrides(&code, overrides, pal)),
         )
         .into_any_element()

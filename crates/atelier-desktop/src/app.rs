@@ -1,6 +1,6 @@
 use crate::icons::{Icon, icon_14, icon_14_hover, icon_16, icon_18};
 use crate::theme::{AtelierPalette, apply_atelier_theme, dim, format_thousands, mono_font_family, palette};
-use crate::ui::{self, icon_btn, kbd, prod_tick, status_bar, status_dot};
+use crate::ui::{self, icon_btn_tip, kbd, prod_tick, status_bar, status_dot};
 use crate::views;
 use atelier_host_core::{
     AppPaths, HostConfig, HostEngine, HostMetricsSnapshot, TaskCenter, TaskStatus, project_matches,
@@ -13,7 +13,10 @@ use atelier_vault::{SecretMetadata, SecretScope, SecretValue, VaultManager};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::input::{InputEvent, InputState};
-use gpui_component::{h_flex, v_flex};
+use gpui_component::menu::PopupMenuItem;
+use gpui_component::notification::{Notification, NotificationType};
+use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::{WindowExt as _, h_flex, v_flex};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -25,7 +28,12 @@ actions!(
         ToggleSidebar,
         ToggleSplit,
         OpenSettings,
+        CloseActiveTab,
+        NextTab,
+        PrevTab,
         SaveDocument,
+        KnowledgeFindInDoc,
+        KnowledgeToggleBold,
         SshComposeSend,
         SshCanvasTab,
         SshCanvasShiftTab,
@@ -36,6 +44,8 @@ actions!(
         DbCompletionNext,
         DbCompletionPrev,
         DbCompletionApply,
+        DbCompletionDismiss,
+        DevToolRun,
         RdpCanvasTab,
         RdpCanvasShiftTab,
         PaletteMoveUp,
@@ -43,6 +53,47 @@ actions!(
         CloseOverlay
     ]
 );
+
+/// Interactive drag-to-resize target across the desktop shell and modules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeTarget {
+    Sidebar,
+    SplitWorkspace,
+    KnowledgeSplitPreview,
+    SshDualPane,
+    DbSqlEditor,
+    DbRowInspector,
+    DbGridColumn(usize),
+    DevToolsSplit,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ActiveResizeDrag {
+    pub target: ResizeTarget,
+    pub start_x: f32,
+    pub start_y: f32,
+    pub start_value: f32,
+    pub container_span: f32,
+}
+
+/// Real MRU recent activity target shown on Launcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecentActivityTarget {
+    KnowledgeDoc(String),
+    SshHost(String),
+    DbConn(String),
+    RdpHost(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct RecentActivityItem {
+    pub key: String,
+    pub icon: Icon,
+    pub title: String,
+    pub meta: String,
+    pub env: Option<String>,
+    pub target: RecentActivityTarget,
+}
 
 #[derive(Debug, Clone)]
 pub enum PaletteEntryTarget {
@@ -177,6 +228,14 @@ pub struct AtelierApp {
     pub sidebar_module: SidebarModule,
     pub sidebar_collapsed: bool,
     pub user_sidebar_collapsed: bool,
+    pub sidebar_width: f32,
+    pub knowledge_preview_ratio: f32,
+    pub ssh_dual_ratio: f32,
+    pub devtools_split_ratio: f32,
+    pub db_editor_height: f32,
+    pub db_inspector_width: f32,
+    pub db_col_widths: std::collections::HashMap<usize, f32>,
+    pub active_resize: Option<ActiveResizeDrag>,
     pub open_tabs: Vec<MainSection>,
     pub project_menu_open: bool,
     pub active_settings_tab: SettingsTab,
@@ -184,6 +243,8 @@ pub struct AtelierApp {
     pub palette_open: bool,
     pub palette_entries: Vec<PaletteEntry>,
     pub palette_selected_idx: usize,
+    pub palette_scroll: ScrollHandle,
+    pub recent_items: Vec<RecentActivityItem>,
 
     // Launcher / Palette search state
     pub search_input: Entity<InputState>,
@@ -201,6 +262,10 @@ pub struct AtelierApp {
     pub secret_label_input: Entity<InputState>,
     pub secret_val_input: Entity<InputState>,
     pub secret_scope_selected: SecretScope,
+    pub vault_search_input: Entity<InputState>,
+    pub vault_scope_filter: Option<SecretScope>,
+    pub rotating_secret_id: Option<String>,
+    pub rotating_secret_val_input: Entity<InputState>,
     pub vault_keyring_enabled: bool,
     pub confirm_delete_secret_id: Option<String>,
     pub vault_copied_secret_id: Option<(String, Instant)>,
@@ -299,6 +364,14 @@ impl AtelierApp {
                 .masked(true)
                 .placeholder("口令、私钥或令牌")
         });
+        let vault_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("按名称、ID 或用途筛选凭据")
+        });
+        let rotating_secret_val_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("输入新凭据内容（保持原密钥 ID 不变）")
+        });
         let proxy_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
                 .placeholder("例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7891");
@@ -354,6 +427,32 @@ impl AtelierApp {
             |this, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::PressEnter { .. }) {
                     this.unlock_or_init_vault_passphrase(window, cx);
+                }
+            },
+        );
+        let sub_devtool_input = cx.subscribe_in(
+            &devtool_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::Change)
+                    && this.active_section == MainSection::DevTools
+                    && !matches!(this.active_devtool, DevToolKind::Uuid | DevToolKind::Http)
+                {
+                    this.run_devtool_action(false, window, cx);
+                }
+            },
+        );
+        let sub_vault_search = cx.subscribe(&vault_search_input, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let sub_rotate_secret = cx.subscribe_in(
+            &rotating_secret_val_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.rotate_vault_secret(window, cx);
                 }
             },
         );
@@ -478,9 +577,10 @@ impl AtelierApp {
 
         let restored_section = section_from_key(&config.window_layout.last_section);
         let user_sidebar_collapsed = config.window_layout.sidebar_collapsed;
-        let restored_sidebar_collapsed = match restored_section {
-            MainSection::Launcher | MainSection::Split | MainSection::DevTools => true,
-            _ => user_sidebar_collapsed,
+        let restored_sidebar_collapsed = if restored_section == MainSection::Launcher {
+            true
+        } else {
+            user_sidebar_collapsed
         };
         let restored_tabs: Vec<MainSection> = if config.window_layout.open_tabs.is_empty() {
             vec![
@@ -551,6 +651,14 @@ impl AtelierApp {
             },
             sidebar_collapsed: restored_sidebar_collapsed,
             user_sidebar_collapsed,
+            sidebar_width: f32::from(dim::SIDEBAR_W),
+            knowledge_preview_ratio: 0.50,
+            ssh_dual_ratio: 0.50,
+            devtools_split_ratio: 0.50,
+            db_editor_height: 176.0,
+            db_inspector_width: 312.0,
+            db_col_widths: std::collections::HashMap::new(),
+            active_resize: None,
             open_tabs: restored_tabs,
             project_menu_open: false,
             active_settings_tab: SettingsTab::Vault,
@@ -558,6 +666,8 @@ impl AtelierApp {
             palette_open: false,
             palette_entries: Vec::new(),
             palette_selected_idx: 0,
+            palette_scroll: ScrollHandle::new(),
+            recent_items: Vec::new(),
             search_input,
             search_query: String::new(),
             status_banner: String::new(),
@@ -569,6 +679,10 @@ impl AtelierApp {
             secret_label_input,
             secret_val_input,
             secret_scope_selected: SecretScope::Ssh,
+            vault_search_input,
+            vault_scope_filter: None,
+            rotating_secret_id: None,
+            rotating_secret_val_input,
             vault_keyring_enabled,
             confirm_delete_secret_id: None,
             vault_copied_secret_id: None,
@@ -596,6 +710,9 @@ impl AtelierApp {
             _subscriptions: vec![
                 sub_search,
                 sub_vault_pass,
+                sub_devtool_input,
+                sub_vault_search,
+                sub_rotate_secret,
                 sub_sec_lbl,
                 sub_sec_val,
                 sub_proxy,
@@ -683,6 +800,171 @@ impl AtelierApp {
         self.status_banner_at = Some(Instant::now());
     }
 
+    /// Shows an immediate toast notification via `gpui_component::Root` and mirrors it in the status bar.
+    pub fn push_toast(
+        &mut self,
+        kind: NotificationType,
+        msg: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = msg.into();
+        self.set_status_banner(text.clone());
+        let note = Notification::new()
+            .with_type(kind)
+            .message(text)
+            .autohide(true);
+        window.push_notification(note, cx);
+    }
+
+    /// Records a real MRU recent item for the Launcher list (most recent first, max 12).
+    pub fn record_recent(&mut self, item: RecentActivityItem) {
+        self.recent_items.retain(|r| r.key != item.key);
+        self.recent_items.insert(0, item);
+        self.recent_items.truncate(12);
+    }
+
+    pub fn is_resizing(&self, target: ResizeTarget) -> bool {
+        self.active_resize.is_some_and(|d| d.target == target)
+    }
+
+    /// Starts an interactive mouse-drag resize operation.
+    pub fn begin_resize(
+        &mut self,
+        target: ResizeTarget,
+        pos: Point<Pixels>,
+        start_value: f32,
+        container_span: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_resize = Some(ActiveResizeDrag {
+            target,
+            start_x: pos.x.into(),
+            start_y: pos.y.into(),
+            start_value,
+            container_span: container_span.max(120.0),
+        });
+        cx.notify();
+    }
+
+    /// Updates the active drag-resize target smoothly as the mouse moves.
+    pub fn update_resize(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(drag) = self.active_resize else {
+            return;
+        };
+        let cur_x: f32 = pos.x.into();
+        let cur_y: f32 = pos.y.into();
+        let dx = cur_x - drag.start_x;
+        let dy = cur_y - drag.start_y;
+        match drag.target {
+            ResizeTarget::Sidebar => {
+                self.sidebar_width = (drag.start_value + dx).clamp(180.0, 420.0);
+            }
+            ResizeTarget::SplitWorkspace => {
+                let pct = (drag.start_value + (dx / drag.container_span) * 100.0).clamp(20.0, 80.0);
+                self.config.window_layout.split_ratio_pct = pct.round() as u8;
+            }
+            ResizeTarget::KnowledgeSplitPreview => {
+                self.knowledge_preview_ratio =
+                    (drag.start_value + dx / drag.container_span).clamp(0.25, 0.75);
+            }
+            ResizeTarget::SshDualPane => {
+                self.ssh_dual_ratio =
+                    (drag.start_value + dx / drag.container_span).clamp(0.25, 0.75);
+            }
+            ResizeTarget::DbSqlEditor => {
+                self.db_editor_height = (drag.start_value + dy).clamp(96.0, 520.0);
+            }
+            ResizeTarget::DbRowInspector => {
+                self.db_inspector_width = (drag.start_value - dx).clamp(240.0, 540.0);
+            }
+            ResizeTarget::DbGridColumn(ci) => {
+                let next_w = (drag.start_value + dx).clamp(64.0, 560.0);
+                self.db_col_widths.insert(ci, next_w);
+            }
+            ResizeTarget::DevToolsSplit => {
+                self.devtools_split_ratio =
+                    (drag.start_value + dx / drag.container_span).clamp(0.25, 0.75);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Ends the active mouse-drag resize and persists layout if needed.
+    pub fn end_resize(&mut self, cx: &mut Context<Self>) {
+        if let Some(drag) = self.active_resize.take() {
+            if drag.target == ResizeTarget::SplitWorkspace {
+                self.save_config();
+            }
+            cx.notify();
+        }
+    }
+
+    /// Closes every open tab except `Launcher` and `keep`.
+    pub fn close_other_tabs(&mut self, keep: MainSection, cx: &mut Context<Self>) {
+        self.open_tabs
+            .retain(|&s| s == MainSection::Launcher || s == keep);
+        if !self.open_tabs.contains(&self.active_section) {
+            self.navigate_to(keep, cx);
+            return;
+        }
+        self.persist_window_layout();
+        cx.notify();
+    }
+
+    /// Cycles active tab forward or backward (`Ctrl+Tab` / `Ctrl+Shift+Tab`).
+    pub fn step_open_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.open_tabs.len();
+        if len <= 1 {
+            return;
+        }
+        let cur = self
+            .open_tabs
+            .iter()
+            .position(|&s| s == self.active_section)
+            .unwrap_or(0);
+        let next_idx = (cur as isize + delta).rem_euclid(len as isize) as usize;
+        if let Some(&sec) = self.open_tabs.get(next_idx) {
+            self.navigate_to(sec, cx);
+        }
+    }
+
+    /// Scrolls the Command Palette result list so `palette_selected_idx` stays inside the viewport.
+    pub fn scroll_palette_to_selected(&self) {
+        if self.palette_entries.is_empty() {
+            return;
+        }
+        // Compute vertical y-position of the selected item accounting for group headers (32px) and rows (40px).
+        let mut y = 0.0f32;
+        let mut last_group: Option<&'static str> = None;
+        for (i, entry) in self.palette_entries.iter().enumerate() {
+            if last_group != Some(entry.group) {
+                last_group = Some(entry.group);
+                y += 32.0;
+            }
+            if i == self.palette_selected_idx {
+                break;
+            }
+            y += 40.0;
+        }
+        let item_top = y;
+        let item_bottom = y + 40.0;
+        let bounds_h: f32 = self.palette_scroll.bounds().size.height.into();
+        let viewport_h = if bounds_h > 40.0 { bounds_h } else { 320.0 };
+        let cur_offset = self.palette_scroll.offset();
+        let scroll_top = -f32::from(cur_offset.y);
+        let scroll_bottom = scroll_top + viewport_h;
+        if item_top < scroll_top + 8.0 {
+            self.palette_scroll
+                .set_offset(point(cur_offset.x, px(-(item_top - 8.0).max(0.0))));
+        } else if item_bottom > scroll_bottom - 8.0 {
+            let max_y: f32 = self.palette_scroll.max_offset().height.into();
+            let target = (item_bottom - viewport_h + 8.0).clamp(0.0, max_y.max(0.0));
+            self.palette_scroll
+                .set_offset(point(cur_offset.x, px(-target)));
+        }
+    }
+
     pub fn active_status_banner(&self) -> Option<&str> {
         if self.status_banner.is_empty() {
             return None;
@@ -760,10 +1042,10 @@ impl AtelierApp {
                 self.sidebar_module = SidebarModule::Rdp;
                 self.sidebar_collapsed = self.user_sidebar_collapsed;
             }
-            MainSection::Settings => {
+            MainSection::Settings | MainSection::Split | MainSection::DevTools => {
                 self.sidebar_collapsed = self.user_sidebar_collapsed;
             }
-            MainSection::Launcher | MainSection::Split | MainSection::DevTools => {
+            MainSection::Launcher => {
                 self.sidebar_collapsed = true;
             }
             MainSection::ModuleStore => {}
@@ -840,6 +1122,14 @@ impl AtelierApp {
             .find(|h| h.id == host_id)
             .cloned()
         {
+            self.record_recent(RecentActivityItem {
+                key: format!("ssh:{}", host.id),
+                icon: Icon::Terminal,
+                title: host.name.clone(),
+                meta: format!("{}@{}", host.username, host.hostname),
+                env: Some(host.env.clone()),
+                target: RecentActivityTarget::SshHost(host.id.clone()),
+            });
             self.ssh.selected_host_id = Some(host.id.clone());
             if let Some(live_tab_id) = self
                 .ssh
@@ -853,7 +1143,28 @@ impl AtelierApp {
                 .map(|t| t.id.clone())
             {
                 self.ssh.select_tab(live_tab_id);
+            } else if let Some(tofu_tab_id) = self
+                .ssh
+                .pending_tofu
+                .as_ref()
+                .filter(|c| c.host.id == host.id)
+                .map(|c| c.session_id.clone())
+                .filter(|sid| self.ssh.tabs.iter().any(|t| t.id == *sid))
+            {
+                // Keep existing TOFU confirmation tab focused instead of spawning duplicate attempts
+                self.ssh.select_tab(tofu_tab_id);
             } else {
+                // Replace any stale failed tab for the same host rather than piling up dead tabs
+                let stale_ids: Vec<String> = self
+                    .ssh
+                    .tabs
+                    .iter()
+                    .filter(|t| !t.is_alive() && t.host_id.as_deref() == Some(host.id.as_str()))
+                    .map(|t| t.id.clone())
+                    .collect();
+                for sid in stale_ids {
+                    self.ssh.close_tab(&sid);
+                }
                 self.ssh
                     .connect_host_by_id(host_id, self.vault.clone(), self.wake_notify.clone());
             }
@@ -1249,6 +1560,9 @@ impl AtelierApp {
         }
         // Clear sensitive in-memory UI input buffers immediately on lock.
         self.confirm_delete_secret_id = None;
+        self.rotating_secret_id = None;
+        self.rotating_secret_val_input
+            .update(cx, |i, cx| i.set_value(String::new(), window, cx));
         self.secret_val_input
             .update(cx, |i, cx| i.set_value(String::new(), window, cx));
         self.knowledge.clear_github_pat_input(window, cx);
@@ -1300,6 +1614,52 @@ impl AtelierApp {
         cx.notify();
     }
 
+    pub fn rotate_vault_secret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sec_id) = self.rotating_secret_id.clone() else {
+            return;
+        };
+        let Some(meta) = self.vault_secrets.iter().find(|s| s.id == sec_id).cloned() else {
+            self.rotating_secret_id = None;
+            cx.notify();
+            return;
+        };
+        let new_val = self.rotating_secret_val_input.read(cx).value().to_string();
+        if new_val.is_empty() {
+            self.vault_status_msg = "请输入新的凭据内容".into();
+            cx.notify();
+            return;
+        }
+        let res = if let Ok(mut v) = self.vault.lock() {
+            v.put_secret(
+                Some(meta.id.clone()),
+                meta.label.clone(),
+                meta.scope,
+                SecretValue::new(new_val),
+            )
+        } else {
+            return;
+        };
+        match res {
+            Ok(_) => {
+                self.rotating_secret_id = None;
+                self.rotating_secret_val_input
+                    .update(cx, |i, cx| i.set_value(String::new(), window, cx));
+                self.sync_vault_state();
+                self.vault_status_msg = format!("已更新「{}」的凭据内容", meta.label);
+                self.push_toast(
+                    NotificationType::Success,
+                    format!("已轮换凭据「{}」", meta.label),
+                    window,
+                    cx,
+                );
+            }
+            Err(e) => {
+                self.vault_status_msg = format!("更新凭据失败：{e}");
+            }
+        }
+        cx.notify();
+    }
+
     pub fn delete_vault_secret(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Ok(mut v) = self.vault.lock() {
             match v.delete_secret(id) {
@@ -1341,7 +1701,12 @@ impl AtelierApp {
         self.ssh.ensure_default_local_session();
         self.ssh
             .fill_compose_bar_with_confirm(rendered_cmd, title, force_confirm, window, cx);
-        self.set_status_banner(format!("已填入草稿 · 来自 {title}"));
+        self.push_toast(
+            NotificationType::Info,
+            format!("已填入终端草稿 · 来自 {title}"),
+            window,
+            cx,
+        );
         cx.notify();
     }
 
@@ -1487,6 +1852,11 @@ impl AtelierApp {
         let in_settings = self.active_section == MainSection::Settings;
 
         // Top 44px drag header: macOS traffic-light room + collapse button
+        let sb_shortcut = if cfg!(target_os = "macos") {
+            "⌘B"
+        } else {
+            "⌃⇧B"
+        };
         let side_top = h_flex()
             .flex_none()
             .w_full()
@@ -1502,14 +1872,20 @@ impl AtelierApp {
                     .window_control_area(WindowControlArea::Drag),
             )
             .child(
-                icon_btn("sb-collapse", Icon::Sidebar, false, pal).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.sidebar_collapsed = true;
-                        this.user_sidebar_collapsed = true;
-                        this.persist_window_layout();
-                        cx.notify();
-                    },
-                )),
+                icon_btn_tip(
+                    "sb-collapse",
+                    Icon::Sidebar,
+                    false,
+                    "收起侧栏",
+                    Some(sb_shortcut),
+                    pal,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sidebar_collapsed = true;
+                    this.user_sidebar_collapsed = true;
+                    this.persist_window_layout();
+                    cx.notify();
+                })),
             );
 
         // Second row: Settings title OR 4-icon module switcher + New (+) button
@@ -1534,28 +1910,41 @@ impl AtelierApp {
                 .gap(px(4.0))
                 .items_center();
 
-            for &(sm, ic, _label) in SidebarModule::NAV_ITEMS {
+            for &(sm, ic, label) in SidebarModule::NAV_ITEMS {
                 let active = self.sidebar_module == sm;
                 nav = nav.child(
-                    icon_btn(SharedString::from(format!("sb-nav-{sm:?}")), ic, active, pal)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.sidebar_module = sm;
-                            let target = match sm {
-                                SidebarModule::Knowledge => MainSection::KnowledgeSlot,
-                                SidebarModule::Ssh => MainSection::SshSlot,
-                                SidebarModule::Database => MainSection::Database,
-                                SidebarModule::Rdp => MainSection::Rdp,
-                            };
-                            this.navigate_to(target, cx);
-                        })),
+                    icon_btn_tip(
+                        SharedString::from(format!("sb-nav-{sm:?}")),
+                        ic,
+                        active,
+                        label,
+                        None,
+                        pal,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.sidebar_module = sm;
+                        let target = match sm {
+                            SidebarModule::Knowledge => MainSection::KnowledgeSlot,
+                            SidebarModule::Ssh => MainSection::SshSlot,
+                            SidebarModule::Database => MainSection::Database,
+                            SidebarModule::Rdp => MainSection::Rdp,
+                        };
+                        this.navigate_to(target, cx);
+                    })),
                 );
             }
 
             let cur_mod = self.sidebar_module;
+            let new_tip = match cur_mod {
+                SidebarModule::Knowledge => "新建笔记",
+                SidebarModule::Ssh => "新建 SSH 主机",
+                SidebarModule::Database => "新建数据库连接",
+                SidebarModule::Rdp => "新建远程桌面主机",
+            };
             nav.child(div().flex_1())
                 .child(
-                    icon_btn("sb-new-item", Icon::Plus, false, pal).on_click(cx.listener(
-                        move |this, _, window, cx| match cur_mod {
+                    icon_btn_tip("sb-new-item", Icon::Plus, false, new_tip, None, pal).on_click(
+                        cx.listener(move |this, _, window, cx| match cur_mod {
                             SidebarModule::Knowledge => {
                                 this.navigate_to(MainSection::KnowledgeSlot, cx);
                                 this.knowledge.create_document(
@@ -1597,8 +1986,8 @@ impl AtelierApp {
                                 }
                                 cx.notify();
                             }
-                        },
-                    )),
+                        }),
+                    ),
                 )
                 .into_any_element()
         };
@@ -1656,20 +2045,24 @@ impl AtelierApp {
                     .child(icon_14(Icon::ChevronsUpDown, pal.text_3)),
             )
             .child(
-                icon_btn("sb-open-settings", Icon::Settings, in_settings, pal).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.navigate_to(MainSection::Settings, cx);
-                    }),
-                ),
+                icon_btn_tip(
+                    "sb-open-settings",
+                    Icon::Settings,
+                    in_settings,
+                    "设置",
+                    Some(if cfg!(target_os = "macos") { "⌘," } else { "⌃," }),
+                    pal,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.navigate_to(MainSection::Settings, cx);
+                })),
             );
 
         v_flex()
             .flex_none()
-            .w(dim::SIDEBAR_W)
+            .w(px(self.sidebar_width))
             .h_full()
             .bg(pal.bg_0)
-            .border_r_1()
-            .border_color(pal.line)
             .overflow_hidden()
             .child(side_top)
             .child(side_head)
@@ -1767,10 +2160,10 @@ impl AtelierApp {
                     .border_1()
                     .border_color(pal.line_2)
                     .shadow_lg()
-                    .overflow_y_scroll()
                     .occlude()
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(rows),
+                    .child(rows)
+                    .overflow_y_scrollbar(),
             )
     }
 
@@ -1898,20 +2291,28 @@ impl AtelierApp {
                         .window_control_area(WindowControlArea::Drag),
                 );
             }
+            let sb_shortcut = if cfg!(target_os = "macos") {
+                "⌘B"
+            } else {
+                "⌃⇧B"
+            };
             lead = lead.child(
-                icon_btn("bar-expand-sb", Icon::Sidebar, false, pal).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.sidebar_collapsed = false;
-                        if !matches!(
-                            this.active_section,
-                            MainSection::Launcher | MainSection::Split | MainSection::DevTools
-                        ) {
-                            this.user_sidebar_collapsed = false;
-                        }
-                        this.persist_window_layout();
-                        cx.notify();
-                    },
-                )),
+                icon_btn_tip(
+                    "bar-expand-sb",
+                    Icon::Sidebar,
+                    false,
+                    "展开侧栏",
+                    Some(sb_shortcut),
+                    pal,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sidebar_collapsed = false;
+                    if this.active_section != MainSection::Launcher {
+                        this.user_sidebar_collapsed = false;
+                    }
+                    this.persist_window_layout();
+                    cx.notify();
+                })),
             );
             bar = bar.child(lead);
         }
@@ -1926,6 +2327,7 @@ impl AtelierApp {
             .items_center()
             .overflow_x_scroll();
 
+        let app_weak_tabs = cx.entity().downgrade();
         for &sec in &self.open_tabs {
             let active = self.active_section == sec;
             let (ic, label, is_prod) = self.tab_descriptor(sec, cx);
@@ -1937,13 +2339,15 @@ impl AtelierApp {
             let hover_bg = if active { pal.raise_2 } else { pal.raise };
             let fg = if active { pal.text_1 } else { pal.text_3 };
             let ic_col = if active { pal.text_2 } else { pal.text_3 };
-            let closable = active && sec != MainSection::Launcher;
+            let can_close = sec != MainSection::Launcher;
+            let tab_grp: SharedString = format!("top-tab-grp-{sec:?}").into();
 
             let mut tab = h_flex()
                 .id(SharedString::from(format!("top-tab-{sec:?}")))
+                .group(tab_grp.clone())
                 .flex_shrink()
                 .min_w(px(64.0))
-                .max_w(px(184.0))
+                .max_w(px(196.0))
                 .h(px(28.0))
                 .px(px(10.0))
                 .gap(px(8.0))
@@ -1957,42 +2361,119 @@ impl AtelierApp {
                 .hover(move |s| s.bg(hover_bg))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.navigate_to(sec, cx);
-                }));
+                }))
+                .when(can_close, |el| {
+                    el.on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.close_tab(sec, window, cx);
+                        }),
+                    )
+                });
 
             if is_prod {
                 tab = tab.child(prod_tick(pal));
             }
             tab = tab
                 .child(icon_16(ic, ic_col))
-                .child(div().flex_1().min_w_0().truncate().child(label));
+                .child(div().flex_1().min_w_0().truncate().child(label.clone()));
 
-            if closable {
+            if can_close {
                 let close_hover = pal.text_1;
                 let close_grp: SharedString = format!("top-tab-x-grp-{sec:?}").into();
-                tab = tab.child(
-                    div()
-                        .id(SharedString::from(format!("top-tab-x-{sec:?}")))
-                        .group(close_grp.clone())
-                        .flex()
-                        .flex_none()
-                        .mr(px(-4.0))
-                        .size(px(16.0))
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.0))
-                        .text_color(pal.text_3)
-                        .cursor_pointer()
-                        .hover(move |s| s.text_color(close_hover))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.close_tab(sec, window, cx);
-                        }))
-                        .child(icon_14_hover(Icon::X, pal.text_3, close_grp, close_hover)),
-                );
+                let close_btn = div()
+                    .id(SharedString::from(format!("top-tab-x-{sec:?}")))
+                    .group(close_grp.clone())
+                    .flex()
+                    .flex_none()
+                    .mr(px(-4.0))
+                    .size(px(16.0))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.0))
+                    .text_color(pal.text_3)
+                    .cursor_pointer()
+                    .when(!active, |el| {
+                        el.opacity(0.0)
+                            .group_hover(tab_grp.clone(), |s| s.opacity(1.0))
+                    })
+                    .hover(move |s| s.text_color(close_hover))
+                    .tooltip(ui::tip("关闭标签（也可中键点击）"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.close_tab(sec, window, cx);
+                    }))
+                    .child(icon_14_hover(Icon::X, pal.text_3, close_grp, close_hover));
+                tab = tab.child(close_btn);
             }
 
-            tab_items = tab_items.child(tab);
+            let weak_ctx = app_weak_tabs.clone();
+            let wrapped_tab = ui::with_context_menu_inline(
+                SharedString::from(format!("top-tab-ctx-{sec:?}")),
+                tab,
+                move |mut menu, _window, _cx| {
+                    if can_close {
+                        let w1 = weak_ctx.clone();
+                        menu = menu.item(PopupMenuItem::new("关闭标签").on_click(
+                            move |_, window, cx| {
+                                let _ = w1.update(cx, |this, cx| this.close_tab(sec, window, cx));
+                            },
+                        ));
+                    }
+                    let w2 = weak_ctx.clone();
+                    menu = menu.item(PopupMenuItem::new("关闭其他标签").on_click(
+                        move |_, _window, cx| {
+                            let _ = w2.update(cx, |this, cx| this.close_other_tabs(sec, cx));
+                        },
+                    ));
+                    let split_key = match sec {
+                        MainSection::KnowledgeSlot => Some("knowledge"),
+                        MainSection::SshSlot => Some("ssh"),
+                        MainSection::Database => Some("database"),
+                        _ => None,
+                    };
+                    if let Some(sk) = split_key {
+                        let w3 = weak_ctx.clone();
+                        menu = menu.separator().item(
+                            PopupMenuItem::new("在分屏中并排打开").on_click(
+                                move |_, _window, cx| {
+                                    let _ = w3.update(cx, |this, cx| {
+                                        this.config.window_layout.split_left = sk.into();
+                                        if this
+                                            .config
+                                            .window_layout
+                                            .split_right
+                                            .eq_ignore_ascii_case(sk)
+                                        {
+                                            this.config.window_layout.split_right = if sk == "ssh" {
+                                                "runbook".into()
+                                            } else {
+                                                "ssh".into()
+                                            };
+                                        }
+                                        this.navigate_to(MainSection::Split, cx);
+                                    });
+                                },
+                            ),
+                        );
+                    }
+                    menu
+                },
+            );
+            tab_items = tab_items.child(wrapped_tab);
         }
+
+        let kbd_label = if cfg!(target_os = "macos") {
+            "⌘K"
+        } else {
+            "⌃⇧K"
+        };
+        let split_kbd = if cfg!(target_os = "macos") {
+            "⌘\\"
+        } else {
+            "⌃⇧\\"
+        };
 
         let tabs_row = h_flex()
             .flex_1()
@@ -2003,11 +2484,17 @@ impl AtelierApp {
             .overflow_hidden()
             .child(tab_items)
             .child(
-                icon_btn("bar-new-tab", Icon::Plus, false, pal).on_click(cx.listener(
-                    |this, _, window, cx| {
-                        this.open_palette_with_prefix("", window, cx);
-                    },
-                )),
+                icon_btn_tip(
+                    "bar-new-tab",
+                    Icon::Plus,
+                    false,
+                    "打开或跳转",
+                    Some(kbd_label),
+                    pal,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_palette_with_prefix("", window, cx);
+                })),
             )
             .child(
                 div()
@@ -2018,11 +2505,6 @@ impl AtelierApp {
             );
 
         // Quick jump search capsule (216px)
-        let kbd_label = if cfg!(target_os = "macos") {
-            "⌘K"
-        } else {
-            "⌃⇧K"
-        };
         let jump_hover = pal.raise_2;
         let jump = h_flex()
             .id("bar-jump-palette")
@@ -2039,6 +2521,7 @@ impl AtelierApp {
             .text_color(pal.text_3)
             .cursor_pointer()
             .hover(move |s| s.bg(jump_hover))
+            .tooltip(ui::tip_kbd("全局命令面板与搜索", kbd_label))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_palette_with_prefix("", window, cx);
             }))
@@ -2048,16 +2531,22 @@ impl AtelierApp {
 
         // Split toggle icon button
         let split_on = self.active_section == MainSection::Split;
-        let split_btn = icon_btn("bar-split-toggle", Icon::Columns2, split_on, pal).on_click(
-            cx.listener(|this, _, _, cx| {
-                if this.active_section == MainSection::Split {
-                    let prev = this.last_non_split_section;
-                    this.navigate_to(prev, cx);
-                } else {
-                    this.navigate_to(MainSection::Split, cx);
-                }
-            }),
-        );
+        let split_btn = icon_btn_tip(
+            "bar-split-toggle",
+            Icon::Columns2,
+            split_on,
+            if split_on { "退出分屏" } else { "分屏并排" },
+            Some(split_kbd),
+            pal,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            if this.active_section == MainSection::Split {
+                let prev = this.last_non_split_section;
+                this.navigate_to(prev, cx);
+            } else {
+                this.navigate_to(MainSection::Split, cx);
+            }
+        }));
 
         bar = bar.child(tabs_row).child(jump).child(split_btn);
 
@@ -2332,7 +2821,14 @@ impl AtelierApp {
                         .filter(|c| !c.is_whitespace())
                         .count()
                 };
-                let left_el = if is_dirty {
+                let left_el = if let Some(b) = self.active_status_banner() {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(pal.text_2)
+                        .child(b.to_string())
+                } else if is_dirty {
                     let shortcut = if cfg!(target_os = "macos") { "⌘S" } else { "⌃S" };
                     div()
                         .flex_1()
@@ -2415,10 +2911,15 @@ impl AtelierApp {
                         t.metrics.cpu_pct, mem_pct
                     ))
                 });
-                let ssh_msg = (!self.ssh.status_msg.is_empty()
-                    && self.ssh.status_msg != "就绪"
-                    && self.ssh.status_msg != "已就绪")
-                    .then(|| self.ssh.status_msg.clone());
+                let ssh_msg = self
+                    .active_status_banner()
+                    .map(str::to_string)
+                    .or_else(|| {
+                        (!self.ssh.status_msg.is_empty()
+                            && self.ssh.status_msg != "就绪"
+                            && self.ssh.status_msg != "已就绪")
+                            .then(|| self.ssh.status_msg.clone())
+                    });
                 let has_ssh_msg = ssh_msg.is_some();
                 bar.child(div().flex_none().whitespace_nowrap().child(conn_state))
                     .child(div().flex_none().whitespace_nowrap().child(via))
@@ -2485,9 +2986,14 @@ impl AtelierApp {
                     .current_result
                     .as_ref()
                     .map(|r| format!("{} 行 · {} ms", format_thousands(r.rows.len()), r.elapsed_ms));
-                let db_msg = (!self.database.status_msg.is_empty()
-                    && self.database.status_msg != "就绪")
-                    .then(|| self.database.status_msg.clone());
+                let db_msg = self
+                    .active_status_banner()
+                    .map(str::to_string)
+                    .or_else(|| {
+                        (!self.database.status_msg.is_empty()
+                            && self.database.status_msg != "就绪")
+                            .then(|| self.database.status_msg.clone())
+                    });
                 let has_db_msg = db_msg.is_some();
                 bar.child(
                     div()
@@ -2541,26 +3047,62 @@ impl AtelierApp {
                     "就绪".into()
                 };
                 bar.child(div().flex_none().whitespace_nowrap().child(left))
-                    .child(div().flex_1())
+                    .when_some(self.active_status_banner(), |el, msg| {
+                        el.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(pal.text_2)
+                                .child(msg.to_string()),
+                        )
+                    })
+                    .when(self.active_status_banner().is_none(), |el| {
+                        el.child(div().flex_1())
+                    })
                     .child(div().flex_none().whitespace_nowrap().child(share_label))
             }
 
             MainSection::DevTools => {
+                let banner = self.active_status_banner().map(str::to_string);
+                let has_b = banner.is_some();
                 if self.active_devtool == DevToolKind::Http {
                     bar.child(div().flex_none().whitespace_nowrap().child("接口调试"))
                         .child(div().flex_none().whitespace_nowrap().child("遵循系统代理与直连规则"))
-                        .child(div().flex_1())
+                        .when_some(banner, |el, msg| {
+                            el.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(pal.text_2)
+                                    .child(msg),
+                            )
+                        })
+                        .when(!has_b, |el| el.child(div().flex_1()))
                         .child(div().flex_none().whitespace_nowrap().child("UTF-8"))
                 } else {
                     bar.child(div().flex_none().whitespace_nowrap().child("本机运算"))
                         .child(div().flex_none().whitespace_nowrap().child("离线可用"))
-                        .child(div().flex_1())
+                        .when_some(banner, |el, msg| {
+                            el.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(pal.text_2)
+                                    .child(msg),
+                            )
+                        })
+                        .when(!has_b, |el| el.child(div().flex_1()))
                         .child(div().flex_none().whitespace_nowrap().child("UTF-8"))
                 }
             }
 
-            MainSection::Settings | MainSection::ModuleStore => bar
-                .child(
+            MainSection::Settings | MainSection::ModuleStore => {
+                let banner = self.active_status_banner().map(str::to_string);
+                let has_b = banner.is_some();
+                bar.child(
                     h_flex()
                         .flex_none()
                         .whitespace_nowrap()
@@ -2569,8 +3111,19 @@ impl AtelierApp {
                         .child(icon_14(Icon::Atelier, pal.text_3))
                         .child(concat!("Atelier ", env!("CARGO_PKG_VERSION"))),
                 )
-                .child(div().flex_1())
-                .child(vault_chip),
+                .when_some(banner, |el, msg| {
+                    el.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(pal.text_2)
+                            .child(msg),
+                    )
+                })
+                .when(!has_b, |el| el.child(div().flex_1()))
+                .child(vault_chip)
+            }
         }
     }
 
@@ -2981,6 +3534,21 @@ impl AtelierApp {
             }
             PaletteEntryTarget::KnowledgeDoc(doc_id) => {
                 self.knowledge.select_document(&doc_id, window, cx);
+                if let Some(d) = self.knowledge.all_docs.iter().find(|d| d.id == doc_id) {
+                    self.record_recent(RecentActivityItem {
+                        key: format!("kn:{}", d.id),
+                        icon: if d.ai_exclude { Icon::EyeOff } else { Icon::BookOpen },
+                        title: d.title.clone(),
+                        meta: match d.kind {
+                            mod_knowledge::model::KnowledgeKind::Runbook => "Runbook".into(),
+                            mod_knowledge::model::KnowledgeKind::Clip => "剪藏".into(),
+                            mod_knowledge::model::KnowledgeKind::Feed => "订阅".into(),
+                            _ => "笔记".into(),
+                        },
+                        env: None,
+                        target: RecentActivityTarget::KnowledgeDoc(d.id.clone()),
+                    });
+                }
                 if in_split {
                     self.config.window_layout.split_left = "knowledge".into();
                     if self.config.window_layout.split_right.eq_ignore_ascii_case("knowledge") {
@@ -2996,6 +3564,7 @@ impl AtelierApp {
             }
             PaletteEntryTarget::SshHost(hid) => {
                 self.open_ssh_host(&hid, cx);
+                window.focus(&self.ssh.canvas_focus);
                 if in_split {
                     self.config.window_layout.split_right = "ssh".into();
                     if self.config.window_layout.split_left.eq_ignore_ascii_case("ssh") {
@@ -3006,9 +3575,29 @@ impl AtelierApp {
             }
             PaletteEntryTarget::RdpHost(hid) => {
                 self.rdp.select_host(&hid, window, cx);
+                if let Some(h) = self.rdp.store.hosts.iter().find(|h| h.id == hid) {
+                    self.record_recent(RecentActivityItem {
+                        key: format!("rdp:{}", h.id),
+                        icon: Icon::Monitor,
+                        title: h.name.clone(),
+                        meta: format!("{}:{}", h.hostname, h.port),
+                        env: Some(h.env.clone()),
+                        target: RecentActivityTarget::RdpHost(h.id.clone()),
+                    });
+                }
                 self.navigate_to(MainSection::Rdp, cx);
             }
             PaletteEntryTarget::DbConn(cid) => {
+                if let Some(c) = self.database.connections.iter().find(|c| c.config.id == cid) {
+                    self.record_recent(RecentActivityItem {
+                        key: format!("db:{}", c.config.id),
+                        icon: Icon::Database,
+                        title: c.config.name.clone(),
+                        meta: c.config.driver_id.trim_start_matches("drv-").to_uppercase(),
+                        env: Some(c.config.env.clone()),
+                        target: RecentActivityTarget::DbConn(c.config.id.clone()),
+                    });
+                }
                 self.db_select_connection(cid, cx);
                 if in_split {
                     self.config.window_layout.split_left = "database".into();
@@ -3179,6 +3768,7 @@ impl AtelierApp {
                     } else {
                         this.palette_selected_idx - 1
                     };
+                    this.scroll_palette_to_selected();
                     cx.notify();
                 }
             }))
@@ -3186,6 +3776,7 @@ impl AtelierApp {
                 let len = this.palette_entries.len();
                 if len > 0 {
                     this.palette_selected_idx = (this.palette_selected_idx + 1) % len;
+                    this.scroll_palette_to_selected();
                     cx.notify();
                 }
             }))
@@ -3235,11 +3826,19 @@ impl AtelierApp {
             )
             .child(
                 div()
-                    .id("pal-results-scroll")
+                    .relative()
                     .flex_1()
                     .min_h(px(100.0))
-                    .overflow_y_scroll()
-                    .child(list),
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("pal-results-scroll")
+                            .size_full()
+                            .track_scroll(&self.palette_scroll)
+                            .overflow_y_scroll()
+                            .child(list),
+                    )
+                    .vertical_scrollbar(&self.palette_scroll),
             )
             .child(
                 h_flex()
@@ -3363,16 +3962,20 @@ impl Render for AtelierApp {
                 .load_sql_draft(&sql, format!("来自 Runbook「{title}」"), window, cx);
         }
         if matches!(self.active_section, MainSection::SshSlot | MainSection::Split) {
+            let sb_w = if self.sidebar_collapsed {
+                0.0
+            } else {
+                self.sidebar_width
+            };
             let avail_w = if self.active_section == MainSection::Split {
                 let left_ratio =
-                    (f32::from(self.config.window_layout.split_ratio_pct.clamp(25, 75))) / 100.0;
-                (vp_w - 48.0) * (1.0 - left_ratio)
-            } else if self.sidebar_collapsed {
-                vp_w - 48.0
+                    (f32::from(self.config.window_layout.split_ratio_pct.clamp(20, 80))) / 100.0;
+                (vp_w - sb_w - 48.0).max(320.0) * (1.0 - left_ratio)
             } else {
-                vp_w - 48.0 - 248.0
+                (vp_w - sb_w - 48.0).max(320.0)
             };
-            let avail_h = (vp_h - 44.0 - 156.0 - 28.0).max(200.0);
+            let compose_h = if self.ssh.compose_collapsed { 44.0 } else { 156.0 };
+            let avail_h = (vp_h - 44.0 - compose_h - 28.0).max(200.0);
             self.ssh.sync_viewport_pty_size(
                 avail_w,
                 avail_h,
@@ -3389,9 +3992,9 @@ impl Render for AtelierApp {
             MainSection::Launcher => {
                 views::launcher::render_launcher(self, &metrics, &pal, window, cx)
             }
-            MainSection::Split => views::split::render_split(self, &pal, cx),
+            MainSection::Split => views::split::render_split(self, &pal, window, cx),
             MainSection::KnowledgeSlot => views::knowledge::render_knowledge(self, &pal, cx),
-            MainSection::SshSlot => views::ssh::render_ssh(self, &pal, cx),
+            MainSection::SshSlot => views::ssh::render_ssh(self, &pal, window, cx),
             MainSection::Database => views::database::render_database(self, &pal, cx),
             MainSection::Rdp => views::rdp::render_rdp(self, &pal, cx),
             MainSection::DevTools => views::devtools::render_devtools(self, &pal, cx),
@@ -3403,7 +4006,25 @@ impl Render for AtelierApp {
         let mut root = div()
             .relative()
             .size_full()
+            .key_context("AtelierShell")
             .track_focus(&self.focus_handle)
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.active_resize.is_some() {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.end_resize(cx);
+                    } else {
+                        this.update_resize(ev.position, cx);
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.active_resize.is_some() {
+                        this.end_resize(cx);
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &ToggleCommandPalette, window, cx| {
                 if this.palette_open {
                     this.close_palette(window, cx);
@@ -3413,10 +4034,7 @@ impl Render for AtelierApp {
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.sidebar_collapsed = !this.sidebar_collapsed;
-                if !matches!(
-                    this.active_section,
-                    MainSection::Launcher | MainSection::Split | MainSection::DevTools
-                ) {
+                if this.active_section != MainSection::Launcher {
                     this.user_sidebar_collapsed = this.sidebar_collapsed;
                 }
                 this.persist_window_layout();
@@ -3432,6 +4050,46 @@ impl Render for AtelierApp {
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 this.navigate_to(MainSection::Settings, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseActiveTab, window, cx| {
+                let sec = this.active_section;
+                if sec != MainSection::Launcher {
+                    this.close_tab(sec, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NextTab, _, cx| {
+                this.step_open_tab(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PrevTab, _, cx| {
+                this.step_open_tab(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DevToolRun, window, cx| {
+                if this.active_section == MainSection::DevTools {
+                    if this.active_devtool == DevToolKind::Http {
+                        this.devtool_send_http(window, cx);
+                    } else {
+                        this.run_devtool_action(false, window, cx);
+                    }
+                }
+            }))
+            .on_action(cx.listener(|this, _: &KnowledgeFindInDoc, window, cx| {
+                if matches!(
+                    this.active_section,
+                    MainSection::KnowledgeSlot | MainSection::Split
+                ) {
+                    this.knowledge.open_doc_find(window, cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &KnowledgeToggleBold, window, cx| {
+                if matches!(
+                    this.active_section,
+                    MainSection::KnowledgeSlot | MainSection::Split
+                ) && this.knowledge.pane_mode != views::knowledge::KnowledgePaneMode::Reader
+                {
+                    this.knowledge.toggle_editor_bold(window, cx);
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|this, _: &SaveDocument, window, cx| {
                 if matches!(
@@ -3482,12 +4140,12 @@ impl Render for AtelierApp {
                     cx.notify();
                 }
             }))
-            .on_action(cx.listener(|this, _: &DbRunSql, _, cx| {
+            .on_action(cx.listener(|this, _: &DbRunSql, window, cx| {
                 if matches!(this.active_section, MainSection::Database | MainSection::Split)
                     && this.database.active_subtab == views::database::DbSubTab::Query
                     && !this.database.is_busy()
                 {
-                    this.db_run_editor_sql(false, false, cx);
+                    this.db_run_editor_sql(false, false, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &DbCompletionNext, _, cx| {
@@ -3509,6 +4167,14 @@ impl Render for AtelierApp {
                     && this.database.active_subtab == views::database::DbSubTab::Query
                 {
                     this.db_apply_selected_completion(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DbCompletionDismiss, _, cx| {
+                if matches!(this.active_section, MainSection::Database | MainSection::Split)
+                    && this.database.active_subtab == views::database::DbSubTab::Query
+                {
+                    this.database.completion_dismissed = true;
+                    cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
@@ -3545,8 +4211,12 @@ impl Render for AtelierApp {
                 );
 
                 let mut closed = false;
+                let mut custom_focus_set = false;
                 if in_kn {
-                    if this.knowledge.close_popovers() {
+                    if this.knowledge.doc_find_open {
+                        this.knowledge.doc_find_open = false;
+                        closed = true;
+                    } else if this.knowledge.close_popovers() {
                         closed = true;
                     } else if this.knowledge.github_pat_form_open {
                         this.knowledge.clear_github_pat_input(window, cx);
@@ -3558,16 +4228,21 @@ impl Render for AtelierApp {
                     }
                 }
                 if !closed && in_ssh {
+                    let term_focused = this.ssh.canvas_focus.is_focused(window);
                     if this.ssh.more_menu_open {
                         this.ssh.more_menu_open = false;
                         window.focus(&this.ssh.canvas_focus);
+                        custom_focus_set = true;
                         closed = true;
                     } else if this.ssh.pending_confirm.is_some() {
                         this.ssh.pending_confirm = None;
                         window.focus(&this.ssh.canvas_focus);
+                        custom_focus_set = true;
                         closed = true;
                     } else if this.ssh.confirm_close_tab_id.is_some() {
                         this.ssh.confirm_close_tab_id = None;
+                        window.focus(&this.ssh.canvas_focus);
+                        custom_focus_set = true;
                         closed = true;
                     } else if this.ssh.pending_tofu.is_some() {
                         this.ssh.pending_tofu = None;
@@ -3585,40 +4260,54 @@ impl Render for AtelierApp {
                             .compose_secret_input
                             .update(cx, |i, cx| i.set_value(String::new(), window, cx));
                         window.focus(&this.ssh.canvas_focus);
+                        custom_focus_set = true;
                         closed = true;
                     } else if this.ssh.search_open {
                         this.ssh.search_open = false;
                         window.focus(&this.ssh.canvas_focus);
+                        custom_focus_set = true;
                         closed = true;
                     } else if this.ssh.add_host_open {
                         this.ssh.close_host_drawer(window, cx);
+                        window.focus(&this.ssh.canvas_focus);
+                        custom_focus_set = true;
                         closed = true;
                     } else if this.ssh.portal_bar_open {
                         this.ssh.close_portal_drawer(window, cx);
+                        window.focus(&this.ssh.canvas_focus);
+                        custom_focus_set = true;
                         closed = true;
                     } else if this.ssh.gateway_drawer_id.is_some() {
                         this.ssh.gateway_drawer_id = None;
                         this.ssh.gw_form_error = None;
                         window.focus(&this.ssh.canvas_focus);
+                        custom_focus_set = true;
                         closed = true;
                     } else if this.ssh.pending_import_hosts.is_some() {
                         this.ssh.pending_import_hosts = None;
                         window.focus(&this.ssh.canvas_focus);
+                        custom_focus_set = true;
                         closed = true;
                     } else if this.ssh.tools_drawer_open {
                         this.ssh.tools_drawer_open = false;
                         window.focus(&this.ssh.canvas_focus);
+                        custom_focus_set = true;
                         closed = true;
-                    } else if this.ssh.sftp_mode != views::ssh::SftpViewMode::Hidden {
+                    } else if this.ssh.sftp_mode != views::ssh::SftpViewMode::Hidden
+                        && !term_focused
+                    {
+                        // Never steal Escape from vim/less when the terminal canvas itself has focus!
                         this.ssh.sftp_mode = views::ssh::SftpViewMode::Hidden;
                         this.ssh.sftp_pending_delete_path = None;
                         this.ssh.sftp_rename_target = None;
                         this.ssh.sftp_chmod_target = None;
                         window.focus(&this.ssh.canvas_focus);
+                        custom_focus_set = true;
                         closed = true;
                     } else if this.ssh.diagnose_drawer_open {
                         this.ssh.diagnose_drawer_open = false;
                         window.focus(&this.ssh.canvas_focus);
+                        custom_focus_set = true;
                         closed = true;
                     }
                 }
@@ -3702,7 +4391,9 @@ impl Render for AtelierApp {
                 }
 
                 if closed {
-                    window.focus(&this.focus_handle);
+                    if !custom_focus_set {
+                        window.focus(&this.focus_handle);
+                    }
                     cx.notify();
                 } else {
                     // Never swallow Escape when no overlay is open!
@@ -3717,7 +4408,31 @@ impl Render for AtelierApp {
                     .size_full()
                     .overflow_hidden()
                     .when(!self.sidebar_collapsed, |el| {
-                        el.child(self.render_sidebar(&pal, cx))
+                        let sb_resizing = self
+                            .active_resize
+                            .is_some_and(|d| d.target == ResizeTarget::Sidebar);
+                        el.child(self.render_sidebar(&pal, cx)).child(
+                            ui::resize_divider_v("sb-resize", sb_resizing, &pal)
+                                .tooltip(ui::tip("拖动调整侧栏宽度 · 双击还原"))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        if ev.click_count >= 2 {
+                                            this.sidebar_width = 248.0;
+                                            cx.notify();
+                                        } else {
+                                            this.begin_resize(
+                                                ResizeTarget::Sidebar,
+                                                ev.position,
+                                                this.sidebar_width,
+                                                420.0,
+                                                cx,
+                                            );
+                                        }
+                                    }),
+                                ),
+                        )
                     })
                     .child(
                         v_flex()

@@ -137,12 +137,26 @@ impl SessionLogger {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
             .collect();
-        let stamp = Utc::now().format("%Y%m%d_%H%M%S");
-        let path = log_dir.join(format!("{safe_label}_{stamp}.log"));
+        let now = Utc::now();
+        let stamp = now.format("%Y%m%d_%H%M%S");
+        let mut path = log_dir.join(format!("{safe_label}_{stamp}.log"));
         if enabled {
             std::fs::create_dir_all(log_dir)?;
+            if path.exists() {
+                let millis = now.timestamp_subsec_millis();
+                path = log_dir.join(format!("{safe_label}_{stamp}_{millis:03}.log"));
+                let mut seq = 1u32;
+                while path.exists() {
+                    path = log_dir.join(format!("{safe_label}_{stamp}_{millis:03}_{seq}.log"));
+                    seq += 1;
+                }
+            }
             let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
-            writeln!(f, "=== Atelier SSH Session Log [{session_label}] started at {} ===", Utc::now().to_rfc3339())?;
+            writeln!(
+                f,
+                "=== Atelier SSH Session Log [{session_label}] started at {} ===",
+                now.to_rfc3339()
+            )?;
         }
         Ok(Self { path, enabled })
     }

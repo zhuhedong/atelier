@@ -45,10 +45,38 @@ use mod_knowledge::model::{
 };
 use mod_knowledge::rag::{EmbeddingIndexReport, RagAnswer};
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Active character-accurate text selection inside Knowledge Reader / RAG prose blocks.
+#[derive(Debug, Clone)]
+pub struct ReaderTextSelection {
+    pub block_key: String,
+    pub anchor: usize,
+    pub cursor: usize,
+    pub dragging: bool,
+    pub text: String,
+    pub anchor_pos: Point<Pixels>,
+    pub allow_highlight: bool,
+}
+
+impl ReaderTextSelection {
+    pub fn ordered_range(&self) -> std::ops::Range<usize> {
+        if self.anchor <= self.cursor {
+            self.anchor..self.cursor
+        } else {
+            self.cursor..self.anchor
+        }
+    }
+
+    pub fn has_non_empty(&self) -> bool {
+        self.anchor != self.cursor && !self.text.trim().is_empty()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KnowledgeFilterKind {
@@ -235,6 +263,12 @@ pub struct KnowledgeViewState {
     pub active_highlight_id: Option<String>,
     pub reader_scroll: ScrollHandle,
     pub split_preview_scroll: ScrollHandle,
+    pub reader_focus: FocusHandle,
+    pub reader_sel: Option<ReaderTextSelection>,
+    pub reader_pane_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub doc_find_open: bool,
+    pub doc_find_input: Entity<InputState>,
+    pub doc_find_match_idx: usize,
     pub confirm_delete_doc_id: Option<String>,
     pub copied_hint: Option<(String, Instant)>,
 
@@ -375,6 +409,8 @@ impl KnowledgeViewState {
         let rag_question_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("输入问题后按回车，如「总结核心步骤」")
         });
+        let doc_find_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("在当前文档中查找…"));
         let share = share_drawer::KnowledgeShareState::new(window, cx);
 
         let sub_search =
@@ -510,6 +546,21 @@ impl KnowledgeViewState {
                 }
             },
         );
+        let sub_doc_find = cx.subscribe(&doc_find_input, |this, _, event: &InputEvent, cx| {
+            match event {
+                InputEvent::Change => {
+                    this.knowledge.doc_find_match_idx = 0;
+                    this.knowledge.jump_to_current_doc_find(cx);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { secondary } => {
+                    this.knowledge
+                        .step_doc_find(if *secondary { -1 } else { 1 }, cx);
+                    cx.notify();
+                }
+                _ => {}
+            }
+        });
 
         // Lightweight watcher wake timer: wakes UI only when external .md changes are detected.
         cx.spawn(async move |this, cx| {
@@ -583,6 +634,12 @@ impl KnowledgeViewState {
             active_highlight_id: None,
             reader_scroll: ScrollHandle::new(),
             split_preview_scroll: ScrollHandle::new(),
+            reader_focus: cx.focus_handle(),
+            reader_sel: None,
+            reader_pane_bounds: Rc::new(Cell::new(Bounds::default())),
+            doc_find_open: false,
+            doc_find_input,
+            doc_find_match_idx: 0,
             confirm_delete_doc_id: None,
             copied_hint: None,
             pane_mode: KnowledgePaneMode::Reader,
@@ -645,6 +702,7 @@ impl KnowledgeViewState {
                 sub_clip_html,
                 sub_new_space,
                 sub_rename_space,
+                sub_doc_find,
             ],
         };
 
@@ -1050,6 +1108,7 @@ impl KnowledgeViewState {
     ) {
         self.more_menu_open = false;
         self.confirm_delete_doc_id = None;
+        self.reader_sel = None;
         let switching_other = self.selected_doc_id.as_deref() != Some(doc_id);
         if !switching_other && self.selected_parsed.is_some() {
             return;
@@ -1290,15 +1349,6 @@ impl KnowledgeViewState {
             inp.focus(window, cx);
             cx.notify();
         });
-    }
-
-    pub fn cycle_editor_kind(&mut self) {
-        self.editor_kind = match self.editor_kind {
-            KnowledgeKind::Note => KnowledgeKind::Runbook,
-            KnowledgeKind::Runbook => KnowledgeKind::Clip,
-            KnowledgeKind::Clip => KnowledgeKind::Feed,
-            _ => KnowledgeKind::Note,
-        };
     }
 
     pub fn revert_current_document(
@@ -1863,6 +1913,126 @@ impl KnowledgeViewState {
                 self.status_msg = format!("导出归档失败：{e}");
             }
         }
+    }
+
+    /// Opens the in-document search bar (`⌘F`) and focuses its input.
+    pub fn open_doc_find(&mut self, window: &mut Window, cx: &mut Context<AtelierApp>) {
+        self.doc_find_open = true;
+        self.doc_find_match_idx = 0;
+        self.doc_find_input
+            .update(cx, |i, cx| i.focus(window, cx));
+        self.jump_to_current_doc_find(cx);
+    }
+
+    pub fn close_doc_find(&mut self) {
+        self.doc_find_open = false;
+        self.doc_find_match_idx = 0;
+    }
+
+    /// Returns 1-based line numbers in the current document body matching `doc_find_input`.
+    pub fn doc_find_match_lines(&self, cx: &App) -> Vec<u32> {
+        let q = self.doc_find_input.read(cx).value().trim().to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let body = if self.pane_mode == KnowledgePaneMode::Reader {
+            self.selected_parsed
+                .as_ref()
+                .map(|p| p.body.as_str())
+                .unwrap_or("")
+                .to_string()
+        } else {
+            self.editor_body_input.read(cx).value().to_string()
+        };
+        find_matching_lines(&body, &q)
+    }
+
+    pub fn jump_to_current_doc_find(&mut self, cx: &App) {
+        let lines = self.doc_find_match_lines(cx);
+        if lines.is_empty() {
+            return;
+        }
+        let idx = self.doc_find_match_idx.min(lines.len() - 1);
+        self.doc_find_match_idx = idx;
+        let total_lines = self
+            .selected_parsed
+            .as_ref()
+            .map(|p| p.body.lines().count().max(1))
+            .unwrap_or(1);
+        self.scroll_to_line(lines[idx], total_lines);
+    }
+
+    pub fn step_doc_find(&mut self, delta: isize, cx: &App) {
+        let lines = self.doc_find_match_lines(cx);
+        if lines.is_empty() {
+            self.doc_find_match_idx = 0;
+            return;
+        }
+        let len = lines.len();
+        self.doc_find_match_idx = if delta < 0 {
+            self.doc_find_match_idx.checked_sub(1).unwrap_or(len - 1)
+        } else {
+            (self.doc_find_match_idx + 1) % len
+        };
+        let total_lines = self
+            .selected_parsed
+            .as_ref()
+            .map(|p| p.body.lines().count().max(1))
+            .unwrap_or(1);
+        self.scroll_to_line(lines[self.doc_find_match_idx], total_lines);
+    }
+
+    /// Wraps selected text in the Markdown editor with `**...**` (bound to `⌘B` inside `KnowledgeEditor`).
+    pub fn toggle_editor_bold(&mut self, window: &mut Window, cx: &mut Context<AtelierApp>) {
+        crate::ui::wrap_selected_text(
+            &self.editor_body_input,
+            "**",
+            "**",
+            "重点内容",
+            window,
+            cx,
+        );
+    }
+
+    /// Immediately creates a persistent `TextQuote` highlight from a mouse-drag selection in Reader.
+    pub fn quick_create_highlight(
+        &mut self,
+        quote: String,
+        color: HighlightColor,
+        window: &mut Window,
+        cx: &mut Context<AtelierApp>,
+    ) -> bool {
+        let quote = quote.trim().to_owned();
+        let (Some(doc_id), Some(parsed)) =
+            (self.selected_doc_id.clone(), self.selected_parsed.as_ref())
+        else {
+            return false;
+        };
+        if quote.is_empty() {
+            return false;
+        }
+        let Some(hl) = build_highlight_anchor(&doc_id, &parsed.body, &quote, color, "") else {
+            // Fallback to opening drawer prefilled if inline markdown spans split the raw quote.
+            self.highlight_color = color;
+            self.open_highlight_for_quote(quote, window, cx);
+            return false;
+        };
+        if let Some(idx) = &self.index {
+            match idx.upsert_highlight(&hl) {
+                Ok(()) => {
+                    self.highlight_color = color;
+                    self.active_highlight_id = Some(hl.id);
+                    self.reader_sel = None;
+                    self.status_msg = "已添加划线".into();
+                }
+                Err(e) => {
+                    self.status_msg = format!("保存划线失败：{e}");
+                    return false;
+                }
+            }
+        }
+        self.reload_from_index_preserving_dirty(true, window, cx);
+        true
     }
 
     /// Pre-fills the Highlights drawer with a paragraph quote so users can highlight in 1 click.
@@ -2570,4 +2740,16 @@ pub fn build_highlight_anchor(
         created_at: now,
         updated_at: now,
     })
+}
+
+/// Returns all 1-based line numbers in `body` containing `query` (case-insensitive).
+pub fn find_matching_lines(body: &str, query: &str) -> Vec<u32> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    body.lines()
+        .enumerate()
+        .filter_map(|(i, line)| line.to_lowercase().contains(&q).then_some((i + 1) as u32))
+        .collect()
 }

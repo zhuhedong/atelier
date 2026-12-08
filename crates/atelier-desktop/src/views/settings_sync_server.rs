@@ -11,7 +11,7 @@ use crate::icons::{Icon, icon_14};
 use crate::theme::{AtelierPalette, dim, mono_font_family};
 use crate::ui::{
     BtnKind, kv_row, kv_row_top, seg_container, seg_item, settings_card, toggle_switch, v3_btn,
-    v3_input,
+    v3_btn_state, v3_input,
 };
 use crate::views::settings_sync::{fetch_sync_secret_from_vault, store_sync_secret_in_vault};
 use atelier_host_core::{HostConfig, TaskStatus};
@@ -24,7 +24,7 @@ use atelier_vault::VaultManager;
 use chrono::Local;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
-use gpui_component::input::InputState;
+use gpui_component::input::{InputEvent, InputState};
 use gpui_component::{h_flex, v_flex};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -99,6 +99,9 @@ pub struct ServerSyncPanelState {
 
     pub recovery_key_once: Option<String>,
     pub pending_bulk_delete: Option<(String, usize, usize)>,
+    pub confirm_unbind: bool,
+    pub confirm_revoke_device_id: Option<Uuid>,
+    pub confirm_revoke_share_id: Option<String>,
     pub orgs: Vec<OrgInfo>,
     pub scopes: Vec<ScopeInfo>,
     pub devices: Vec<DeviceInfo>,
@@ -107,6 +110,7 @@ pub struct ServerSyncPanelState {
     pub shares: Vec<ShareSummaryDto>,
     pub last_report_summary: String,
     pub events: Arc<Mutex<Vec<ServerSyncEvent>>>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl ServerSyncPanelState {
@@ -156,6 +160,57 @@ impl ServerSyncPanelState {
                 .placeholder("审计保留天数（30–3650）")
         });
 
+        let sub_url = cx.subscribe(&server_url_input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.server_bind_account(false, cx);
+            }
+        });
+        let sub_email = cx.subscribe(&server_email_input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.server_bind_account(false, cx);
+            }
+        });
+        let sub_name = cx.subscribe(&server_display_name_input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.server_bind_account(true, cx);
+            }
+        });
+        let sub_pass = cx.subscribe(&server_pass_input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.server_bind_account(false, cx);
+            }
+        });
+        let sub_share_base = cx.subscribe(&share_base_url_input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.server_bind_account(false, cx);
+            }
+        });
+        let sub_org = cx.subscribe(&org_name_input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.server_create_team_space(cx);
+            }
+        });
+        let sub_team = cx.subscribe(&team_scope_name_input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.server_create_team_space(cx);
+            }
+        });
+        let sub_invite = cx.subscribe(&invite_email_input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.server_invite_member(cx);
+            }
+        });
+        let sub_soft_del = cx.subscribe(&soft_delete_days_input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.server_save_retention_policy_action(cx);
+            }
+        });
+        let sub_audit_ret = cx.subscribe(&audit_retain_days_input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.server_save_retention_policy_action(cx);
+            }
+        });
+
         Self {
             subtab: ServerSubTab::Overview,
             server_url_input,
@@ -170,6 +225,9 @@ impl ServerSyncPanelState {
             audit_retain_days_input,
             recovery_key_once: None,
             pending_bulk_delete: None,
+            confirm_unbind: false,
+            confirm_revoke_device_id: None,
+            confirm_revoke_share_id: None,
             orgs: Vec::new(),
             scopes: Vec::new(),
             devices: Vec::new(),
@@ -178,6 +236,18 @@ impl ServerSyncPanelState {
             shares: Vec::new(),
             last_report_summary: String::new(),
             events: Arc::new(Mutex::new(Vec::new())),
+            _subscriptions: vec![
+                sub_url,
+                sub_email,
+                sub_name,
+                sub_pass,
+                sub_share_base,
+                sub_org,
+                sub_team,
+                sub_invite,
+                sub_soft_del,
+                sub_audit_ret,
+            ],
         }
     }
 }
@@ -564,6 +634,9 @@ impl AtelierApp {
         self.sync.server.shares.clear();
         self.sync.server.policy = None;
         self.sync.server.pending_bulk_delete = None;
+        self.sync.server.confirm_unbind = false;
+        self.sync.server.confirm_revoke_device_id = None;
+        self.sync.server.confirm_revoke_share_id = None;
         self.sync.status_msg = "已解除服务端绑定（本地数据保持完整，分享入口已隐藏）".into();
         cx.notify();
     }
@@ -1148,26 +1221,42 @@ pub fn render_server_backend_fields(
                     })),
                 )
                 .child(
-                    v3_btn(
+                    v3_btn_state(
                         "srv-register",
                         "注册账号",
                         Some(Icon::Plus),
                         BtnKind::Secondary,
                         false,
+                        app.sync.busy,
                         pal,
                     )
-                    .when(app.sync.busy, |el| el.opacity(0.55))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.server_bind_account(true, cx);
                     })),
                 )
-                .when(bound, |el| {
+                .when(bound && !srv.confirm_unbind, |el| {
                     el.child(
                         v3_btn("srv-unbind", "解绑", None, BtnKind::Ghost, false, pal).on_click(
                             cx.listener(|this, _, _, cx| {
-                                this.server_unbind_account(cx);
+                                this.sync.server.confirm_unbind = true;
+                                cx.notify();
                             }),
                         ),
+                    )
+                })
+                .when(bound && srv.confirm_unbind, |el| {
+                    el.child(
+                        v3_btn("srv-unbind-ok", "确认解绑", None, BtnKind::Danger, false, pal)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.server_unbind_account(cx);
+                            })),
+                    )
+                    .child(
+                        v3_btn("srv-unbind-cancel", "取消", None, BtnKind::Ghost, false, pal)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sync.server.confirm_unbind = false;
+                                cx.notify();
+                            })),
                     )
                 }),
         )
@@ -1651,12 +1740,52 @@ pub fn render_server_management_cards(
                                 ),
                         )
                         .when(!revoked && !d.is_current, |el| {
-                            el.child(
-                                v3_btn(("srv-revoke-dev", i), "远程吊销", Some(Icon::Power), BtnKind::Danger, false, pal)
+                            let confirming = srv.confirm_revoke_device_id == Some(did);
+                            if confirming {
+                                el.child(
+                                    v3_btn(
+                                        ("srv-revoke-dev-ok", i),
+                                        "确认吊销",
+                                        Some(Icon::Power),
+                                        BtnKind::Danger,
+                                        false,
+                                        pal,
+                                    )
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.sync.server.confirm_revoke_device_id = None;
                                         this.server_revoke_device_action(did, cx);
                                     })),
-                            )
+                                )
+                                .child(
+                                    v3_btn(
+                                        ("srv-revoke-dev-no", i),
+                                        "取消",
+                                        None,
+                                        BtnKind::Ghost,
+                                        false,
+                                        pal,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sync.server.confirm_revoke_device_id = None;
+                                        cx.notify();
+                                    })),
+                                )
+                            } else {
+                                el.child(
+                                    v3_btn(
+                                        ("srv-revoke-dev", i),
+                                        "远程吊销",
+                                        Some(Icon::Power),
+                                        BtnKind::Secondary,
+                                        false,
+                                        pal,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.sync.server.confirm_revoke_device_id = Some(did);
+                                        cx.notify();
+                                    })),
+                                )
+                            }
                         }),
                 );
             }
@@ -1720,12 +1849,56 @@ pub fn render_server_management_cards(
                                     ),
                             )
                             .when(!revoked, |el| {
-                                el.child(
-                                    v3_btn(("srv-revoke-sh", i), "吊销", Some(Icon::X), BtnKind::Danger, false, pal)
+                                let confirming =
+                                    srv.confirm_revoke_share_id.as_deref() == Some(sid.as_str());
+                                if confirming {
+                                    let sid_ok = sid.clone();
+                                    el.child(
+                                        v3_btn(
+                                            ("srv-revoke-sh-ok", i),
+                                            "确认吊销",
+                                            Some(Icon::X),
+                                            BtnKind::Danger,
+                                            false,
+                                            pal,
+                                        )
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.server_revoke_share_action(sid.clone(), cx);
+                                            this.sync.server.confirm_revoke_share_id = None;
+                                            this.server_revoke_share_action(sid_ok.clone(), cx);
                                         })),
-                                )
+                                    )
+                                    .child(
+                                        v3_btn(
+                                            ("srv-revoke-sh-no", i),
+                                            "取消",
+                                            None,
+                                            BtnKind::Ghost,
+                                            false,
+                                            pal,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sync.server.confirm_revoke_share_id = None;
+                                            cx.notify();
+                                        })),
+                                    )
+                                } else {
+                                    let sid_ask = sid.clone();
+                                    el.child(
+                                        v3_btn(
+                                            ("srv-revoke-sh", i),
+                                            "吊销",
+                                            Some(Icon::X),
+                                            BtnKind::Secondary,
+                                            false,
+                                            pal,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.sync.server.confirm_revoke_share_id =
+                                                Some(sid_ask.clone());
+                                            cx.notify();
+                                        })),
+                                    )
+                                }
                             }),
                     );
                 }

@@ -1,13 +1,15 @@
 //! Atelier v3 — Launcher (`启动台`), mirroring `docs/design/src/pages/launcher.mjs`.
 
-use crate::app::{AtelierApp, DevToolKind, MainSection, SettingsTab};
-use crate::icons::{Icon, icon_14, icon_16, icon_18};
+use crate::app::{AtelierApp, DevToolKind, MainSection, RecentActivityTarget, SettingsTab};
+use crate::icons::{Icon, icon_16, icon_18};
 use crate::theme::{AtelierPalette, dim};
-use crate::ui::{self, BtnKind, cycle_project_id, env_badge, kbd, pencil_label, v3_btn};
+use crate::ui::{self, BtnKind, DropdownItem, env_badge, kbd, pencil_label, v3_btn};
 use atelier_host_core::{HostMetricsSnapshot, project_matches};
+use atelier_protocol::EnvironmentLevel;
 use chrono::{Datelike as _, Local, Weekday};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
+use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{h_flex, v_flex};
 use mod_knowledge::model::KnowledgeKind;
 
@@ -58,8 +60,41 @@ pub fn render_launcher(
         "⌃⇧K"
     };
 
-    // Header: Date + Project switcher + 48px Search launcher + Prefix hints
-    let proj_hover = pal.raise;
+    // Header: Date + Real Project Dropdown + 48px Search launcher + Prefix hints
+    #[derive(Clone)]
+    enum LauncherProjChoice {
+        All,
+        Project(String),
+        Manage,
+    }
+    let mut proj_items = vec![
+        DropdownItem::new(
+            LauncherProjChoice::All,
+            "全部项目",
+            app.active_project_id.is_none(),
+        )
+        .icon(Icon::Layers),
+    ];
+    for p in &app.config.projects {
+        let sel = app
+            .active_project_id
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(&p.id));
+        let mut item = DropdownItem::new(
+            LauncherProjChoice::Project(p.id.clone()),
+            p.display_name().to_owned(),
+            sel,
+        )
+        .icon(Icon::Folder);
+        if p.env == EnvironmentLevel::Prod {
+            item = item.meta("生产");
+        }
+        proj_items.push(item);
+    }
+    proj_items.push(
+        DropdownItem::new(LauncherProjChoice::Manage, "管理项目...", false).icon(Icon::Settings),
+    );
+
     let date_row = h_flex()
         .mb(px(12.0))
         .gap(px(8.0))
@@ -68,28 +103,26 @@ pub fn render_launcher(
         .text_color(pal.text_3)
         .child(date_str)
         .child("·")
-        .child(
-            h_flex()
-                .id("lz-proj-cycle")
-                .px(px(8.0))
-                .py(px(4.0))
-                .gap(px(4.0))
-                .items_center()
-                .rounded(dim::RAD_BTN)
-                .text_color(pal.text_2)
-                .cursor_pointer()
-                .hover(move |s| s.bg(proj_hover))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let next = cycle_project_id(
-                        this.active_project_id.as_deref(),
-                        &this.config.projects,
-                    );
-                    this.set_active_project(next);
+        .child(ui::v3_select_ghost(
+            "lz-proj-dd",
+            proj_label,
+            proj_items,
+            pal,
+            cx,
+            |this, choice, _window, cx| match choice {
+                LauncherProjChoice::All => {
+                    this.set_active_project(None);
                     cx.notify();
-                }))
-                .child(proj_label)
-                .child(icon_14(Icon::ChevronsUpDown, pal.text_3)),
-        );
+                }
+                LauncherProjChoice::Project(pid) => {
+                    this.set_active_project(Some(pid));
+                    cx.notify();
+                }
+                LauncherProjChoice::Manage => {
+                    this.open_project_management(cx);
+                }
+            },
+        ));
 
     let search_hover = pal.bg_3;
     let search_border_hover = pal.line_2;
@@ -337,27 +370,104 @@ pub fn render_launcher(
     };
 
     let mut shown_recent = 0usize;
+    let mut shown_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut shown_doc_id: Option<String> = None;
     let active_proj = app.active_project_id.as_deref();
 
-    // 1. Latest Runbook or Note (filtered by active project when set)
-    if let Some(doc) = app
-        .knowledge
-        .all_docs
-        .iter()
-        .filter(|d| {
-            let dp = (!d.project.trim().is_empty()).then_some(d.project.as_str());
-            project_matches(dp, active_proj)
-        })
-        .find(|d| d.kind == KnowledgeKind::Runbook)
-        .or_else(|| {
-            app.knowledge.all_docs.iter().find(|d| {
+    // 0. Real MRU history items recorded during this session (most recent first)
+    for (idx, rec) in app.recent_items.iter().enumerate() {
+        if shown_recent >= 6 {
+            break;
+        }
+        let target = rec.target.clone();
+        let matches_proj = match &target {
+            RecentActivityTarget::KnowledgeDoc(did) => app
+                .knowledge
+                .all_docs
+                .iter()
+                .find(|d| d.id == *did)
+                .is_some_and(|d| {
+                    let dp = (!d.project.trim().is_empty()).then_some(d.project.as_str());
+                    project_matches(dp, active_proj)
+                }),
+            RecentActivityTarget::SshHost(hid) => app
+                .ssh
+                .store
+                .hosts
+                .iter()
+                .find(|h| h.id == *hid)
+                .is_some_and(|h| project_matches(h.project_id.as_deref(), active_proj)),
+            RecentActivityTarget::DbConn(cid) => app
+                .database
+                .connections
+                .iter()
+                .find(|c| c.config.id == *cid)
+                .is_some_and(|c| project_matches(c.config.project_id.as_deref(), active_proj)),
+            RecentActivityTarget::RdpHost(hid) => app
+                .rdp
+                .store
+                .hosts
+                .iter()
+                .find(|h| h.id == *hid)
+                .is_some_and(|h| project_matches(h.project_id.as_deref(), active_proj)),
+        };
+        if !matches_proj {
+            continue;
+        }
+        shown_keys.insert(rec.key.clone());
+        if let RecentActivityTarget::KnowledgeDoc(did) = &target {
+            shown_doc_id = Some(did.clone());
+        }
+        recent_list = recent_list.child(
+            make_recent(
+                SharedString::from(format!("lz-mru-{idx}")),
+                rec.icon,
+                rec.title.clone(),
+                rec.meta.clone(),
+                rec.env.as_deref(),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| match &target {
+                RecentActivityTarget::KnowledgeDoc(did) => {
+                    this.knowledge.select_document(did, window, cx);
+                    this.navigate_to(MainSection::KnowledgeSlot, cx);
+                }
+                RecentActivityTarget::SshHost(hid) => {
+                    this.open_ssh_host(hid, cx);
+                    window.focus(&this.ssh.canvas_focus);
+                }
+                RecentActivityTarget::DbConn(cid) => {
+                    this.navigate_to(MainSection::Database, cx);
+                    this.db_select_connection(cid.clone(), cx);
+                }
+                RecentActivityTarget::RdpHost(hid) => {
+                    this.rdp.select_host(hid, window, cx);
+                    this.navigate_to(MainSection::Rdp, cx);
+                }
+            })),
+        );
+        shown_recent += 1;
+    }
+
+    // 1. Starter fallback items if fewer than 5 MRU items exist
+    if shown_recent < 5
+        && let Some(doc) = app
+            .knowledge
+            .all_docs
+            .iter()
+            .filter(|d| {
                 let dp = (!d.project.trim().is_empty()).then_some(d.project.as_str());
-                project_matches(dp, active_proj)
+                project_matches(dp, active_proj) && !shown_keys.contains(&format!("kn:{}", d.id))
             })
-        })
+            .find(|d| d.kind == KnowledgeKind::Runbook)
+            .or_else(|| {
+                app.knowledge.all_docs.iter().find(|d| {
+                    let dp = (!d.project.trim().is_empty()).then_some(d.project.as_str());
+                    project_matches(dp, active_proj) && !shown_keys.contains(&format!("kn:{}", d.id))
+                })
+            })
     {
         let did = doc.id.clone();
+        shown_keys.insert(format!("kn:{did}"));
         shown_doc_id = Some(did.clone());
         let kind_lbl = match doc.kind {
             KnowledgeKind::Runbook => "Runbook",
@@ -387,14 +497,19 @@ pub fn render_launcher(
     }
 
     // 2. Top SSH host
-    if let Some(host) = app
-        .ssh
-        .store
-        .hosts
-        .iter()
-        .find(|h| project_matches(h.project_id.as_deref(), active_proj))
+    if shown_recent < 5
+        && let Some(host) = app
+            .ssh
+            .store
+            .hosts
+            .iter()
+            .find(|h| {
+                project_matches(h.project_id.as_deref(), active_proj)
+                    && !shown_keys.contains(&format!("ssh:{}", h.id))
+            })
     {
         let hid = host.id.clone();
+        shown_keys.insert(format!("ssh:{hid}"));
         let via = if host.gateway_id.is_some() {
             "4A"
         } else {
@@ -418,21 +533,27 @@ pub fn render_launcher(
                 meta,
                 Some(&host.env),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_ssh_host(&hid, cx);
+                window.focus(&this.ssh.canvas_focus);
             })),
         );
         shown_recent += 1;
     }
 
     // 3. Top Database connection
-    if let Some(conn) = app
-        .database
-        .connections
-        .iter()
-        .find(|c| project_matches(c.config.project_id.as_deref(), active_proj))
+    if shown_recent < 5
+        && let Some(conn) = app
+            .database
+            .connections
+            .iter()
+            .find(|c| {
+                project_matches(c.config.project_id.as_deref(), active_proj)
+                    && !shown_keys.contains(&format!("db:{}", c.config.id))
+            })
     {
         let cid = conn.config.id.clone();
+        shown_keys.insert(format!("db:{cid}"));
         let ro = app.database.workbench.toggles(&cid).read_only_lock;
         let meta = if ro { "只读" } else { "读写" }.to_string();
         recent_list = recent_list.child(
@@ -452,14 +573,19 @@ pub fn render_launcher(
     }
 
     // 4. Top RDP host
-    if let Some(host) = app
-        .rdp
-        .store
-        .hosts
-        .iter()
-        .find(|h| project_matches(h.project_id.as_deref(), active_proj))
+    if shown_recent < 5
+        && let Some(host) = app
+            .rdp
+            .store
+            .hosts
+            .iter()
+            .find(|h| {
+                project_matches(h.project_id.as_deref(), active_proj)
+                    && !shown_keys.contains(&format!("rdp:{}", h.id))
+            })
     {
         let hid = host.id.clone();
+        shown_keys.insert(format!("rdp:{hid}"));
         let meta = if host.ssh_tunnel_host_id.is_some() {
             "经 SSH 隧道"
         } else {
@@ -482,13 +608,16 @@ pub fn render_launcher(
         shown_recent += 1;
     }
 
-    // 5. Private local-only doc (if distinct from item 1)
-    if let Some(priv_doc) = app.knowledge.all_docs.iter().find(|d| {
-        let dp = (!d.project.trim().is_empty()).then_some(d.project.as_str());
-        d.ai_exclude
-            && shown_doc_id.as_deref() != Some(d.id.as_str())
-            && project_matches(dp, active_proj)
-    }) {
+    // 5. Private local-only doc (if distinct from earlier items)
+    if shown_recent < 5
+        && let Some(priv_doc) = app.knowledge.all_docs.iter().find(|d| {
+            let dp = (!d.project.trim().is_empty()).then_some(d.project.as_str());
+            d.ai_exclude
+                && shown_doc_id.as_deref() != Some(d.id.as_str())
+                && !shown_keys.contains(&format!("kn:{}", d.id))
+                && project_matches(dp, active_proj)
+        })
+    {
         let did = priv_doc.id.clone();
         recent_list = recent_list.child(
             make_recent(
@@ -856,12 +985,29 @@ pub fn render_launcher(
             .into_any_element()
     };
 
-    // Centered 1040px layout (separate scroll container from flex centering so scrolling works cleanly)
+    // Centered 1040px layout — typing any printable character opens Command Palette prefilled!
     div()
         .id("launcher-scroll")
         .size_full()
         .min_h_0()
-        .overflow_y_scroll()
+        .overflow_y_scrollbar()
+        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+            let ks = &ev.keystroke;
+            if this.palette_open
+                || ks.modifiers.platform
+                || ks.modifiers.control
+                || ks.modifiers.alt
+            {
+                return;
+            }
+            if let Some(ch) = &ks.key_char
+                && !ch.is_empty()
+                && !ch.chars().all(char::is_control)
+            {
+                cx.stop_propagation();
+                this.open_palette_with_prefix(ch, window, cx);
+            }
+        }))
         .child(
             h_flex()
                 .w_full()

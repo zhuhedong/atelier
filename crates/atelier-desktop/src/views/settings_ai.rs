@@ -7,8 +7,8 @@ use crate::app::AtelierApp;
 use crate::icons::Icon;
 use crate::theme::{AtelierPalette, mono_font_family};
 use crate::ui::{
-    BtnKind, chip_btn, kv_row, kv_row_top, seg_container, seg_item, select_btn, settings_card,
-    sub_heading, v3_btn, v3_input,
+    self, BtnKind, DropdownItem, chip_btn, kv_row, kv_row_top, seg_container, seg_item,
+    settings_card, sub_heading, v3_btn, v3_input,
 };
 use crate::views::settings::section_head;
 use atelier_ai::{AiProviderKind, AiProviderProfile, ChatMessage, ChatRequest, ChatRole, RemoteAiClient};
@@ -520,39 +520,6 @@ impl AtelierApp {
     }
 }
 
-fn cycle_provider_id(providers: &[AiProviderProfile], current: Option<&str>) -> Option<String> {
-    if providers.is_empty() {
-        return None;
-    }
-    match current {
-        None => Some(providers[0].id.clone()),
-        Some(cur) => {
-            let idx = providers.iter().position(|p| p.id == cur).unwrap_or(0);
-            providers.get(idx + 1).map(|p| p.id.clone())
-        }
-    }
-}
-
-fn cycle_embedding_provider_id(
-    providers: &[AiProviderProfile],
-    current: Option<&str>,
-) -> Option<String> {
-    let eligible: Vec<&AiProviderProfile> = providers
-        .iter()
-        .filter(|p| p.kind.supports_embedding())
-        .collect();
-    if eligible.is_empty() {
-        return None;
-    }
-    match current {
-        None => Some(eligible[0].id.clone()),
-        Some(cur) => match eligible.iter().position(|p| p.id == cur) {
-            Some(idx) => eligible.get(idx + 1).map(|p| p.id.clone()),
-            None => Some(eligible[0].id.clone()),
-        },
-    }
-}
-
 fn embedding_provider_name(providers: &[AiProviderProfile], id: Option<&str>) -> String {
     match id {
         None => "跟随默认".into(),
@@ -1044,9 +1011,42 @@ pub fn render_ai_tab(
         None
     };
 
-    // Per-scenario routing card
+    // Per-scenario routing card (real Popover dropdown menus showing provider + model)
     let provs = &app.config.ai_providers;
     let r = &app.config.ai_routing;
+    let make_chat_opts = |current: Option<&str>| -> Vec<DropdownItem<Option<String>>> {
+        let mut opts = vec![DropdownItem::new(
+            None,
+            "自动（首个可用模型）",
+            current.is_none(),
+        )];
+        for p in provs {
+            let sel = current.is_some_and(|c| c == p.id);
+            let mut item = DropdownItem::new(Some(p.id.clone()), p.name.clone(), sel);
+            if !p.chat_model.trim().is_empty() {
+                item = item.meta(p.chat_model.clone());
+            }
+            opts.push(item);
+        }
+        opts
+    };
+    let make_emb_opts = |current: Option<&str>| -> Vec<DropdownItem<Option<String>>> {
+        let mut opts = vec![DropdownItem::new(
+            None,
+            "自动（首个向量模型）",
+            current.is_none(),
+        )];
+        for p in provs.iter().filter(|p| p.kind.supports_embedding()) {
+            let sel = current.is_some_and(|c| c == p.id);
+            let mut item = DropdownItem::new(Some(p.id.clone()), p.name.clone(), sel);
+            if let Some(em) = p.embedding_model.as_deref() {
+                item = item.meta(em.to_owned());
+            }
+            opts.push(item);
+        }
+        opts
+    };
+
     let routing_card = settings_card(pal)
         .child(
             kv_row("知识库问答", true, pal)
@@ -1059,18 +1059,18 @@ pub fn render_ai_tab(
                         .text_color(pal.text_3)
                         .child("按文档与资料库检索作答"),
                 )
-                .child(
-                    select_btn("ai-rt-rag", provider_name(provs, r.rag_provider_id.as_deref()), pal)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let next = cycle_provider_id(
-                                &this.config.ai_providers,
-                                this.config.ai_routing.rag_provider_id.as_deref(),
-                            );
-                            this.config.ai_routing.rag_provider_id = next;
-                            this.save_config();
-                            cx.notify();
-                        })),
-                ),
+                .child(ui::v3_select(
+                    "ai-rt-rag-dd",
+                    provider_name(provs, r.rag_provider_id.as_deref()),
+                    make_chat_opts(r.rag_provider_id.as_deref()),
+                    pal,
+                    cx,
+                    |this, chosen, _window, cx| {
+                        this.config.ai_routing.rag_provider_id = chosen;
+                        this.save_config();
+                        cx.notify();
+                    },
+                )),
         )
         .child(
             kv_row("语义检索", false, pal)
@@ -1083,22 +1083,18 @@ pub fn render_ai_tab(
                         .text_color(pal.text_3)
                         .child("用于本地混合检索与相似段落匹配"),
                 )
-                .child(
-                    select_btn(
-                        "ai-rt-emb",
-                        embedding_provider_name(provs, r.embedding_provider_id.as_deref()),
-                        pal,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let next = cycle_embedding_provider_id(
-                            &this.config.ai_providers,
-                            this.config.ai_routing.embedding_provider_id.as_deref(),
-                        );
-                        this.config.ai_routing.embedding_provider_id = next;
+                .child(ui::v3_select(
+                    "ai-rt-emb-dd",
+                    embedding_provider_name(provs, r.embedding_provider_id.as_deref()),
+                    make_emb_opts(r.embedding_provider_id.as_deref()),
+                    pal,
+                    cx,
+                    |this, chosen, _window, cx| {
+                        this.config.ai_routing.embedding_provider_id = chosen;
                         this.save_config();
                         cx.notify();
-                    })),
-                ),
+                    },
+                )),
         )
         .child(
             kv_row("数据库助手", false, pal)
@@ -1111,18 +1107,18 @@ pub fn render_ai_tab(
                         .text_color(pal.text_3)
                         .child("根据表结构生成查询草稿"),
                 )
-                .child(
-                    select_btn("ai-rt-sql", provider_name(provs, r.sql_provider_id.as_deref()), pal)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let next = cycle_provider_id(
-                                &this.config.ai_providers,
-                                this.config.ai_routing.sql_provider_id.as_deref(),
-                            );
-                            this.config.ai_routing.sql_provider_id = next;
-                            this.save_config();
-                            cx.notify();
-                        })),
-                ),
+                .child(ui::v3_select(
+                    "ai-rt-sql-dd",
+                    provider_name(provs, r.sql_provider_id.as_deref()),
+                    make_chat_opts(r.sql_provider_id.as_deref()),
+                    pal,
+                    cx,
+                    |this, chosen, _window, cx| {
+                        this.config.ai_routing.sql_provider_id = chosen;
+                        this.save_config();
+                        cx.notify();
+                    },
+                )),
         )
         .child(
             kv_row("终端报错诊断", false, pal)
@@ -1135,22 +1131,18 @@ pub fn render_ai_tab(
                         .text_color(pal.text_3)
                         .child("分析末尾输出并给出修复建议"),
                 )
-                .child(
-                    select_btn(
-                        "ai-rt-ssh",
-                        provider_name(provs, r.ssh_diagnose_provider_id.as_deref()),
-                        pal,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let next = cycle_provider_id(
-                            &this.config.ai_providers,
-                            this.config.ai_routing.ssh_diagnose_provider_id.as_deref(),
-                        );
-                        this.config.ai_routing.ssh_diagnose_provider_id = next;
+                .child(ui::v3_select(
+                    "ai-rt-ssh-dd",
+                    provider_name(provs, r.ssh_diagnose_provider_id.as_deref()),
+                    make_chat_opts(r.ssh_diagnose_provider_id.as_deref()),
+                    pal,
+                    cx,
+                    |this, chosen, _window, cx| {
+                        this.config.ai_routing.ssh_diagnose_provider_id = chosen;
                         this.save_config();
                         cx.notify();
-                    })),
-                ),
+                    },
+                )),
         );
 
     v_flex()

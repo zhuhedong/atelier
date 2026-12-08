@@ -3,11 +3,12 @@
 //! Includes 8 offline tools (JSON / Timestamp / JWT / Base64 / UUID / Cron / URL / Regex)
 //! plus a lightweight HTTP/REST probe tool honoring `NetworkProfile` proxy & `NO_PROXY` rules.
 
-use crate::app::{AtelierApp, DevToolKind};
+use crate::app::{AtelierApp, DevToolKind, DevToolRun, ResizeTarget};
 use crate::icons::Icon;
 use crate::theme::AtelierPalette;
 use crate::ui::{
-    BtnKind, chip_btn, icon_btn, seg_container, seg_item, toolbar, v3_btn, v3_input, v3_textarea,
+    BtnKind, chip_btn, icon_btn_tip, resize_divider_v, seg_container, seg_item, toolbar, v3_btn,
+    v3_btn_state, v3_input, v3_textarea,
 };
 use atelier_host_core::{
     HttpProbeRequest, HttpProbeResponse, format_curl_command, is_sensitive_header,
@@ -16,6 +17,7 @@ use atelier_host_core::{
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::input::{InputEvent, InputState};
+use gpui_component::notification::NotificationType;
 use gpui_component::{h_flex, v_flex};
 use std::collections::HashMap;
 use std::sync::mpsc;
@@ -136,7 +138,7 @@ impl DevToolsExtraState {
             &regex_pattern_input,
             window,
             |this, _, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. })
+                if matches!(ev, InputEvent::Change | InputEvent::PressEnter { .. })
                     && this.active_devtool == DevToolKind::Regex
                 {
                     this.run_devtool_action(false, window, cx);
@@ -309,24 +311,25 @@ pub fn render_devtools(
         );
     }
 
-    let (primary_label, secondary_label) = match app.active_devtool {
-        DevToolKind::Json => ("格式化", "压缩"),
-        DevToolKind::Timestamp => ("转换时间", "当前时间"),
-        DevToolKind::Jwt => ("解码", "重新解析"),
-        DevToolKind::Base64 => ("编码", "解码"),
-        DevToolKind::Uuid => ("生成 5 个", "生成 10 个"),
-        DevToolKind::Cron => ("预览 8 次", "预览 15 次"),
-        DevToolKind::Url => ("URL 编码", "URL 解码"),
-        DevToolKind::Regex => ("执行匹配", "刷新"),
+    let (primary_label, secondary_label): (&'static str, Option<&'static str>) = match app.active_devtool {
+        DevToolKind::Json => ("格式化", Some("压缩")),
+        DevToolKind::Timestamp => ("转换时间", Some("当前时间")),
+        DevToolKind::Jwt => ("解码", None),
+        DevToolKind::Base64 => ("编码", Some("解码")),
+        DevToolKind::Uuid => ("生成 5 个", Some("生成 10 个")),
+        DevToolKind::Cron => ("预览 8 次", Some("预览 15 次")),
+        DevToolKind::Url => ("URL 编码", Some("URL 解码")),
+        DevToolKind::Regex => ("执行匹配", None),
         DevToolKind::Http => (
             if app.devtools_extra.http_busy {
                 "发送中"
             } else {
                 "发送请求"
             },
-            "复制 curl",
+            Some("复制 curl"),
         ),
     };
+    let primary_busy = app.active_devtool == DevToolKind::Http && app.devtools_extra.http_busy;
 
     let top_bar = toolbar(pal)
         .child(
@@ -338,46 +341,64 @@ pub fn render_devtools(
                 .overflow_x_scroll()
                 .child(tool_tabs),
         )
+        .when_some(secondary_label, |el, sec_lbl| {
+            el.child(
+                v3_btn("dt-run-2", sec_lbl, None, BtnKind::Secondary, false, pal).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.devtools_extra.copy_feedback_at = None;
+                        if this.active_devtool == DevToolKind::Http {
+                            let req = this.devtools_extra.build_http_request(cx);
+                            let curl = format_curl_command(&req);
+                            cx.write_to_clipboard(ClipboardItem::new_string(curl.clone()));
+                            this.devtools_extra.http_status_summary =
+                                "已复制脱敏 curl 命令（已隐藏请求头、查询参数与正文敏感字段）".into();
+                            this.set_devtool_output(curl, window, cx);
+                            this.push_toast(
+                                NotificationType::Info,
+                                "已复制脱敏 curl 命令",
+                                window,
+                                cx,
+                            );
+                        } else {
+                            this.run_devtool_action(true, window, cx);
+                        }
+                    }),
+                ),
+            )
+        })
         .child(
-            v3_btn("dt-run-2", secondary_label, None, BtnKind::Secondary, false, pal).on_click(
-                cx.listener(|this, _, window, cx| {
-                    this.devtools_extra.copy_feedback_at = None;
-                    if this.active_devtool == DevToolKind::Http {
-                        let req = this.devtools_extra.build_http_request(cx);
-                        let curl = format_curl_command(&req);
-                        cx.write_to_clipboard(ClipboardItem::new_string(curl.clone()));
-                        this.devtools_extra.http_status_summary =
-                            "已复制脱敏 curl 命令（已隐藏请求头、查询参数与正文敏感字段）".into();
-                        this.set_devtool_output(curl, window, cx);
-                        cx.notify();
-                    } else {
-                        this.run_devtool_action(true, window, cx);
-                    }
-                }),
-            ),
-        )
-        .child(
-            v3_btn("dt-run-1", primary_label, Some(Icon::Play), BtnKind::Primary, false, pal)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.devtools_extra.copy_feedback_at = None;
-                    if this.active_devtool == DevToolKind::Http {
-                        this.devtool_send_http(window, cx);
-                    } else {
-                        this.run_devtool_action(false, window, cx);
-                    }
-                })),
+            v3_btn_state(
+                "dt-run-1",
+                primary_label,
+                Some(Icon::Play),
+                BtnKind::Primary,
+                false,
+                primary_busy,
+                pal,
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.devtools_extra.copy_feedback_at = None;
+                if this.active_devtool == DevToolKind::Http {
+                    this.devtool_send_http(window, cx);
+                } else {
+                    this.run_devtool_action(false, window, cx);
+                }
+            })),
         )
         .child({
             let copy_ok = app.devtools_extra.is_copy_feedback_active();
-            icon_btn(
+            icon_btn_tip(
                 "dt-copy-out",
                 if copy_ok { Icon::Check } else { Icon::Copy },
                 copy_ok,
+                if copy_ok { "已复制结果" } else { "复制结果" },
+                None,
                 pal,
             )
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(cx.listener(|this, _, window, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(this.devtool_output.clone()));
                 this.devtools_extra.copy_feedback_at = Some(Instant::now());
+                this.push_toast(NotificationType::Info, "已复制结果到剪贴板", window, cx);
                 cx.notify();
             }))
         });
@@ -536,13 +557,28 @@ pub fn render_devtools(
             .into_any_element(),
     };
 
+    let show_left_pane = app.active_devtool != DevToolKind::Uuid;
+    let left_grow = (app.devtools_split_ratio * 100.0).clamp(25.0, 75.0);
+    let right_grow = (100.0 - left_grow).max(25.0);
+
     let right_header = if app.active_devtool == DevToolKind::Http {
         app.devtools_extra.http_status_summary.clone()
+    } else if app.active_devtool == DevToolKind::Uuid {
+        "已生成 UUID（只读 · 支持划词复制）".into()
     } else {
-        "结果".into()
+        "实时结果（只读 · 支持划词复制）".into()
     };
 
     v_flex()
+        .key_context("DevToolsWorkspace")
+        .on_action(cx.listener(|this, _: &DevToolRun, window, cx| {
+            this.devtools_extra.copy_feedback_at = None;
+            if this.active_devtool == DevToolKind::Http {
+                this.devtool_send_http(window, cx);
+            } else {
+                this.run_devtool_action(false, window, cx);
+            }
+        }))
         .size_full()
         .overflow_hidden()
         .child(top_bar)
@@ -552,12 +588,52 @@ pub fn render_devtools(
                 .min_h_0()
                 .w_full()
                 .p(px(24.0))
-                .gap(px(20.0))
+                .gap(px(12.0))
                 .overflow_hidden()
-                .child(left_pane)
+                .when(show_left_pane, |el| {
+                    el.child(
+                        div()
+                            .flex_grow()
+                            .flex_shrink()
+                            .flex_basis(px(0.0))
+                            .w(px(left_grow))
+                            .min_w_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .child(left_pane),
+                    )
+                    .child(
+                        resize_divider_v(
+                            "dt-resize",
+                            app.is_resizing(ResizeTarget::DevToolsSplit),
+                            pal,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if e.click_count >= 2 {
+                                    this.devtools_split_ratio = 0.5;
+                                    cx.notify();
+                                } else {
+                                    this.begin_resize(
+                                        ResizeTarget::DevToolsSplit,
+                                        e.position,
+                                        this.devtools_split_ratio,
+                                        960.0,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        ),
+                    )
+                })
                 .child(
                     v_flex()
-                        .flex_1()
+                        .flex_grow()
+                        .flex_shrink()
+                        .flex_basis(px(0.0))
+                        .w(px(if show_left_pane { right_grow } else { 100.0 }))
                         .min_w_0()
                         .min_h_0()
                         .h_full()
@@ -628,11 +704,14 @@ pub fn render_devtools(
                                 .min_h_0()
                                 .w_full()
                                 .overflow_hidden()
-                                .child(v3_textarea(
-                                    &app.devtools_extra.output_view_input,
-                                    pal.bg_2,
-                                    true,
-                                )),
+                                .child(
+                                    v3_textarea(
+                                        &app.devtools_extra.output_view_input,
+                                        pal.bg_2,
+                                        true,
+                                    )
+                                    .disabled(true),
+                                ),
                         ),
                 ),
         )

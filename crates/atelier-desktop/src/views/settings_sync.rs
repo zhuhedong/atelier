@@ -11,8 +11,8 @@ use crate::app::AtelierApp;
 use crate::icons::{Icon, icon_14, icon_24};
 use crate::theme::{AtelierPalette, dim, format_thousands, mono_font_family};
 use crate::ui::{
-    BtnKind, kv_row, kv_row_top, seg_container, seg_item, select_btn, settings_card, v3_btn,
-    v3_input,
+    self, BtnKind, DropdownItem, browse_icon_btn, kv_row, kv_row_top, seg_container, seg_item,
+    settings_card, v3_btn, v3_input,
 };
 use crate::views::settings::section_head;
 use crate::views::settings_sync_server::{
@@ -1427,6 +1427,26 @@ pub fn render_sync_tab(
                     .child(v3_input(&app.sync.local_folder_input, pal.bg_1, true)),
             )
             .child(
+                browse_icon_btn("sync-browse-dir", "选择本地同步目录", pal).on_click(cx.listener(
+                    |_this, _, window, cx| {
+                        ui::pick_directory_for(
+                            "选择本地云盘或同步目录",
+                            window,
+                            cx,
+                            |this, dir, window, cx| {
+                                let p = dir.display().to_string();
+                                this.sync
+                                    .local_folder_input
+                                    .update(cx, |i, cx| i.set_value(p, window, cx));
+                                this.sync_persist_profile_inputs(cx);
+                                this.sync.status_msg = "已选择并保存同步目录".into();
+                                cx.notify();
+                            },
+                        );
+                    },
+                )),
+            )
+            .child(
                 v3_btn("sync-save-dir", "保存路径", None, BtnKind::Secondary, false, pal)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.sync_persist_profile_inputs(cx);
@@ -1444,6 +1464,26 @@ pub fn render_sync_tab(
                     .flex_1()
                     .min_w_0()
                     .child(v3_input(&app.sync.git_repo_input, pal.bg_1, true)),
+            )
+            .child(
+                browse_icon_btn("sync-browse-git", "选择本地 Git 仓库目录", pal).on_click(
+                    cx.listener(|_this, _, window, cx| {
+                        ui::pick_directory_for(
+                            "选择私有 Git 仓库目录",
+                            window,
+                            cx,
+                            |this, dir, window, cx| {
+                                let p = dir.display().to_string();
+                                this.sync
+                                    .git_repo_input
+                                    .update(cx, |i, cx| i.set_value(p, window, cx));
+                                this.sync_persist_profile_inputs(cx);
+                                this.sync.status_msg = "已选择并保存 Git 同步仓库路径".into();
+                                cx.notify();
+                            },
+                        );
+                    }),
+                ),
             )
             .child(
                 v3_btn("sync-save-git", "保存路径", None, BtnKind::Secondary, false, pal)
@@ -1685,29 +1725,35 @@ pub fn render_sync_tab(
                                 }),
                         ),
                 )
-                .child(
-                    select_btn(
-                        "sync-auto-int",
-                        match auto_mins {
-                            0 => "手动",
-                            15 => "15 分钟",
-                            30 => "30 分钟",
-                            _ => "60 分钟",
-                        },
+                .child({
+                    let int_opts = [
+                        (0u64, "手动"),
+                        (15, "15 分钟"),
+                        (30, "30 分钟"),
+                        (60, "60 分钟"),
+                    ]
+                    .into_iter()
+                    .map(|(m, lbl)| DropdownItem::new(m, lbl, auto_mins == m))
+                    .collect();
+                    let cur_lbl = match auto_mins {
+                        0 => "手动",
+                        15 => "15 分钟",
+                        30 => "30 分钟",
+                        _ => "60 分钟",
+                    };
+                    ui::v3_select(
+                        "sync-auto-int-dd",
+                        cur_lbl,
+                        int_opts,
                         pal,
+                        cx,
+                        |this, mins, _window, cx| {
+                            this.config.sync.auto_sync_interval_mins = mins;
+                            this.save_config();
+                            cx.notify();
+                        },
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.config.sync.auto_sync_interval_mins =
-                            match this.config.sync.auto_sync_interval_mins {
-                                0 => 15,
-                                15 => 30,
-                                30 => 60,
-                                _ => 0,
-                            };
-                        this.save_config();
-                        cx.notify();
-                    })),
-                ),
+                }),
         )
         .child(
             kv_row_top("加密备份", false, pal).child(
@@ -1727,6 +1773,24 @@ pub fn render_sync_tab(
                                     .child(v3_input(&app.sync.backup_path_input, pal.bg_1, true)),
                             )
                             .child(
+                                browse_icon_btn("sync-browse-bak", "选择已有备份文件用于恢复", pal)
+                                    .on_click(cx.listener(|_this, _, window, cx| {
+                                        ui::pick_file_for(
+                                            "选择加密备份文件",
+                                            window,
+                                            cx,
+                                            |this, path, window, cx| {
+                                                let p = path.display().to_string();
+                                                this.sync
+                                                    .backup_path_input
+                                                    .update(cx, |i, cx| i.set_value(p, window, cx));
+                                                this.sync.pending_restore_confirm = false;
+                                                cx.notify();
+                                            },
+                                        );
+                                    })),
+                            )
+                            .child(
                                 v3_btn(
                                     "sync-backup-export",
                                     "导出备份",
@@ -1735,8 +1799,33 @@ pub fn render_sync_tab(
                                     false,
                                     pal,
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.sync_export_backup(cx);
+                                .tooltip(ui::tip("选择保存位置并导出端到端加密备份"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let cur = std::path::PathBuf::from(
+                                        this.sync.backup_path_input.read(cx).value().trim(),
+                                    );
+                                    let dir = cur
+                                        .parent()
+                                        .filter(|p| p.is_dir())
+                                        .map(|p| p.to_path_buf())
+                                        .unwrap_or_else(|| this.paths.data_dir.clone());
+                                    let suggested = cur
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().to_string())
+                                        .unwrap_or_else(|| "atelier-backup.atb".into());
+                                    ui::pick_save_file_for(
+                                        dir,
+                                        Some(suggested),
+                                        window,
+                                        cx,
+                                        |this, path, window, cx| {
+                                            let p = path.display().to_string();
+                                            this.sync
+                                                .backup_path_input
+                                                .update(cx, |i, cx| i.set_value(p, window, cx));
+                                            this.sync_export_backup(cx);
+                                        },
+                                    );
                                 })),
                             )
                             .child(

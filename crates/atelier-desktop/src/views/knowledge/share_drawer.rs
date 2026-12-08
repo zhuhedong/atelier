@@ -9,7 +9,9 @@
 use crate::app::{AtelierApp, MainSection, SettingsTab};
 use crate::icons::{Icon, icon_14};
 use crate::theme::{AtelierPalette, dim, mono_font_family};
-use crate::ui::{BtnKind, seg_container, seg_item, select_btn, toggle_switch, v3_btn, v3_input};
+use crate::ui::{
+    self, BtnKind, DropdownItem, seg_container, seg_item, toggle_switch, v3_btn, v3_input,
+};
 use crate::views::settings_sync_server::load_server_session_from_vault;
 use atelier_sync::{CreateKnowledgeShareOptions, CreatedShareLink, RemoteSyncClient};
 use atelier_sync_proto::{ShareBundlePayload, ShareHighlight, ShareMode, ShareSummaryDto};
@@ -571,15 +573,29 @@ pub fn render_share_drawer(
                 .items_center()
                 .justify_between()
                 .child(div().text_size(px(12.0)).text_color(pal.text_2).child("有效期"))
-                .child(
-                    select_btn("kn-sh-exp", sh.expiry_label(), pal).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.knowledge.share.expiry_idx =
-                                (this.knowledge.share.expiry_idx + 1) % 5;
+                .child({
+                    let opts = [
+                        (0usize, "1 小时"),
+                        (1, "24 小时"),
+                        (2, "7 天"),
+                        (3, "30 天"),
+                        (4, "永久有效"),
+                    ]
+                    .into_iter()
+                    .map(|(i, lbl)| DropdownItem::new(i, lbl, sh.expiry_idx == i))
+                    .collect();
+                    ui::v3_select(
+                        "kn-sh-exp-dd",
+                        sh.expiry_label(),
+                        opts,
+                        pal,
+                        cx,
+                        |this, idx, _window, cx| {
+                            this.knowledge.share.expiry_idx = idx;
                             cx.notify();
                         },
-                    )),
-                ),
+                    )
+                }),
         )
         .child(
             h_flex()

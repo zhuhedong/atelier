@@ -11,14 +11,17 @@
 //! - Pencil-draft UX (v3 design): SQL dispatched from Knowledge Runbooks or AI SQL Assistant
 //!   appears with a brass draft indicator & provenance label and NEVER auto-executes.
 
-use crate::app::{AtelierApp, MainSection, SettingsTab};
+use crate::app::{
+    AtelierApp, MainSection, RecentActivityItem, RecentActivityTarget, ResizeTarget, SettingsTab,
+};
 use crate::icons::{Icon, icon_12, icon_14, icon_16};
 use crate::theme::{AtelierPalette, dim, format_thousands, mono_font_family};
 use crate::ui::{
-    BtnKind, bare_input_slot, bare_textarea, chip_btn, cycle_project_id, env_badge, icon_btn,
-    kbd_on_pri, pencil_label, prod_tick, seg_container, seg_item, select_btn, sidebar_filter_box,
-    sidebar_project_filter_row, sidebar_row, toggle_switch, toolbar, v3_btn, v3_input, v3_input_sm,
-    v3_textarea,
+    BtnKind, DropdownItem, bare_input_slot, bare_textarea, browse_icon_btn, env_badge,
+    icon_btn_tip, kbd_on_pri, pencil_label, pick_file_for, pick_save_file_for, prod_tick,
+    read_selected_text, resize_divider_h, resize_divider_v, seg_container, seg_item,
+    sidebar_filter_box, sidebar_project_filter_row, sidebar_row, tip, toggle_switch, toolbar,
+    v3_btn, v3_btn_state, v3_input, v3_input_sm, v3_select, v3_textarea, with_context_menu,
 };
 use atelier_ai::RemoteAiClient;
 use atelier_db_proto::{
@@ -33,6 +36,9 @@ use futures_util::future::BoxFuture;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::input::{InputEvent, InputState};
+use gpui_component::menu::PopupMenuItem;
+use gpui_component::notification::NotificationType;
+use gpui_component::scroll::ScrollableElement;
 use gpui_component::{RopeExt as _, h_flex, v_flex};
 use mod_db::ai_sql::{AiSqlAnswer, AiSqlContext, AiSqlOptions, ask as ask_ai_sql, build_chat_request};
 use mod_db::connections::{AiSampleMode, DEMO_CONNECTION_ID, DbConnectionEntry, env_level};
@@ -518,7 +524,9 @@ pub struct DatabaseViewState {
     pub selected_table_name: Option<String>,
     pub selected_table_schema_ns: Option<String>,
     pub collapsed_conns: HashSet<String>,
+    pub expanded_conns: HashSet<String>,
     pub collapsed_schemas: HashSet<(String, String)>,
+    pub expanded_tables: HashSet<(String, String)>,
     pub find_input: Entity<InputState>,
     pub find_hits: Vec<ObjectHit>,
 
@@ -553,6 +561,7 @@ pub struct DatabaseViewState {
     next_query_tab_seq: usize,
     pub show_sql_highlight_preview: bool,
     pub completion_selected_idx: usize,
+    pub completion_dismissed: bool,
     pub sql_input: Entity<InputState>,
     pub sql_draft_source: Option<String>,
     pub current_page: Page,
@@ -574,6 +583,9 @@ pub struct DatabaseViewState {
     // Result grid selection, Row Inspector & Staged Edits
     pub selected_row_idx: Option<usize>,
     pub selected_col_idx: usize,
+    pub grid_focus: FocusHandle,
+    pub grid_scroll: UniformListScrollHandle,
+    pub inline_edit_active: bool,
     pub show_inspector: bool,
     pub inspector_fields: Vec<InspectorField>,
     pub staged_conn_id: Option<String>,
@@ -849,19 +861,77 @@ impl DatabaseViewState {
                     this.database.pending_confirm = None;
                 }
                 this.database.completion_selected_idx = 0;
+                this.database.completion_dismissed = false;
                 cx.notify();
             }
         });
-        let sub_form_enter = cx.subscribe(&form_name_input, |this, _, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change) && this.database.form_error.is_some() {
-                this.database.form_error = None;
-                cx.notify();
+        let sub_form_enter = cx.subscribe_in(&form_name_input, window, |this, _, ev: &InputEvent, window, cx| {
+            match ev {
+                InputEvent::Change if this.database.form_error.is_some() => {
+                    this.database.form_error = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.db_save_new_connection(window, cx);
+                }
+                _ => {}
             }
         });
-        let sub_form_host = cx.subscribe(&form_host_input, |this, _, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change) && this.database.form_error.is_some() {
-                this.database.form_error = None;
-                cx.notify();
+        let sub_form_host = cx.subscribe_in(&form_host_input, window, |this, _, ev: &InputEvent, window, cx| {
+            match ev {
+                InputEvent::Change if this.database.form_error.is_some() => {
+                    this.database.form_error = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.db_save_new_connection(window, cx);
+                }
+                _ => {}
+            }
+        });
+        let sub_form_port = cx.subscribe_in(&form_port_input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.db_save_new_connection(window, cx);
+            }
+        });
+        let sub_form_user = cx.subscribe_in(&form_user_input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.db_save_new_connection(window, cx);
+            }
+        });
+        let sub_form_pass = cx.subscribe_in(&form_pass_input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.db_save_new_connection(window, cx);
+            }
+        });
+        let sub_form_db = cx.subscribe_in(&form_db_input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.db_save_new_connection(window, cx);
+            }
+        });
+        let sub_staged_enter = cx.subscribe_in(&staged_edit_input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.db_stage_cell_edit(window, cx);
+            }
+        });
+        let sub_filter_enter = cx.subscribe_in(&filter_val_input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.db_apply_filter_bar(window, cx);
+            }
+        });
+        let sub_designer_col_enter = cx.subscribe_in(&designer_col_name_input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.db_add_designer_column(window, cx);
+            }
+        });
+        let sub_redis_enter = cx.subscribe(&redis_pattern_input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.db_run_redis_scan(cx);
+            }
+        });
+        let sub_mongo_enter = cx.subscribe(&mongo_collection_input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.db_run_mongo_query(cx);
             }
         });
 
@@ -911,7 +981,9 @@ impl DatabaseViewState {
             selected_table_name: None,
             selected_table_schema_ns: None,
             collapsed_conns: HashSet::new(),
+            expanded_conns: HashSet::from([selected_conn_id.clone()]),
             collapsed_schemas: HashSet::new(),
+            expanded_tables: HashSet::new(),
             find_input,
             find_hits: Vec::new(),
             show_conn_form: false,
@@ -942,6 +1014,7 @@ impl DatabaseViewState {
             next_query_tab_seq: 2,
             show_sql_highlight_preview: false,
             completion_selected_idx: 0,
+            completion_dismissed: false,
             sql_input,
             sql_draft_source: None,
             current_page: Page {
@@ -962,6 +1035,9 @@ impl DatabaseViewState {
             sort_desc: false,
             selected_row_idx: None,
             selected_col_idx: 0,
+            grid_focus: cx.focus_handle(),
+            grid_scroll: UniformListScrollHandle::new(),
+            inline_edit_active: false,
             show_inspector: false,
             inspector_fields: Vec::new(),
             staged_conn_id: None,
@@ -1038,7 +1114,22 @@ impl DatabaseViewState {
             mongo_error: None,
             async_tx,
             async_rx,
-            _subscriptions: vec![sub_find, sub_audit, sub_sql, sub_form_enter, sub_form_host],
+            _subscriptions: vec![
+                sub_find,
+                sub_audit,
+                sub_sql,
+                sub_form_enter,
+                sub_form_host,
+                sub_form_port,
+                sub_form_user,
+                sub_form_pass,
+                sub_form_db,
+                sub_staged_enter,
+                sub_filter_enter,
+                sub_designer_col_enter,
+                sub_redis_enter,
+                sub_mongo_enter,
+            ],
         };
         if demo_located {
             state.spawn_load_schema(state.selected_conn_id.clone(), false);
@@ -1082,6 +1173,7 @@ impl DatabaseViewState {
         self.staged_edit_col = None;
         self.staged_edit_row_idx = None;
         self.staged_edit_pk = None;
+        self.inline_edit_active = false;
         self.staged_edit_input
             .update(cx, |i, cx| i.set_value(String::new(), window, cx));
     }
@@ -2922,16 +3014,110 @@ fn extract_sql_table_aliases(sql: &str, tables: &[TableSchema]) -> (Vec<String>,
     (referenced, aliases)
 }
 
-/// Matches up to `limit` table or `table.column` completion suggestions based on the trailing SQL token.
+/// Common SQL keywords offered alongside schema tables/columns in SQL completion.
+const SQL_COMPLETION_KEYWORDS: &[(&str, &str)] = &[
+    ("SELECT", "关键字"),
+    ("FROM", "关键字"),
+    ("WHERE", "关键字"),
+    ("JOIN", "关键字"),
+    ("LEFT JOIN", "关键字"),
+    ("INNER JOIN", "关键字"),
+    ("GROUP BY", "关键字"),
+    ("ORDER BY", "关键字"),
+    ("HAVING", "关键字"),
+    ("LIMIT", "关键字"),
+    ("OFFSET", "关键字"),
+    ("DISTINCT", "关键字"),
+    ("INSERT INTO", "关键字"),
+    ("VALUES", "关键字"),
+    ("UPDATE", "关键字"),
+    ("SET", "关键字"),
+    ("DELETE FROM", "关键字"),
+    ("CREATE TABLE", "关键字"),
+    ("ALTER TABLE", "关键字"),
+    ("AND", "关键字"),
+    ("OR", "关键字"),
+    ("IN", "关键字"),
+    ("IS NULL", "关键字"),
+    ("IS NOT NULL", "关键字"),
+    ("LIKE", "关键字"),
+    ("BETWEEN", "关键字"),
+    ("CASE WHEN", "关键字"),
+    ("COUNT(", "聚合函数"),
+    ("SUM(", "聚合函数"),
+    ("AVG(", "聚合函数"),
+    ("MAX(", "聚合函数"),
+    ("MIN(", "聚合函数"),
+    ("COALESCE(", "函数"),
+    ("DESC", "排序"),
+    ("ASC", "排序"),
+];
+
+/// Smart default column width (px) for database result grid columns.
+pub fn default_db_col_width(col_name: &str, numeric: bool) -> f32 {
+    let lower = col_name.to_ascii_lowercase();
+    if lower == "id" || lower.ends_with("_id") {
+        92.0
+    } else if numeric {
+        112.0
+    } else if lower.contains("email")
+        || lower.contains("url")
+        || lower.contains("created")
+        || lower.contains("updated")
+        || lower.contains("time")
+    {
+        184.0
+    } else {
+        144.0
+    }
+}
+
+/// Deterministic comparator for sorting `DbValue` cells in-memory without touching custom SQL.
+pub fn compare_db_values(a: &DbValue, b: &DbValue) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (DbValue::Null, DbValue::Null) => Ordering::Equal,
+        (DbValue::Null, _) => Ordering::Greater,
+        (_, DbValue::Null) => Ordering::Less,
+        (DbValue::Int64(x), DbValue::Int64(y)) => x.cmp(y),
+        (DbValue::UInt64(x), DbValue::UInt64(y)) => x.cmp(y),
+        (DbValue::Float64(x), DbValue::Float64(y)) => x.total_cmp(y),
+        (DbValue::Int64(x), DbValue::Float64(y)) => (*x as f64).total_cmp(y),
+        (DbValue::Float64(x), DbValue::Int64(y)) => x.total_cmp(&(*y as f64)),
+        (DbValue::Bool(x), DbValue::Bool(y)) => x.cmp(y),
+        _ => a
+            .to_display_string()
+            .to_ascii_lowercase()
+            .cmp(&b.to_display_string().to_ascii_lowercase()),
+    }
+}
+
+/// Matches up to `limit` table, `table.column`, or SQL keyword completion suggestions based on the trailing SQL token.
 pub fn match_schema_completions(
     sql: &str,
     tables: &[TableSchema],
     limit: usize,
 ) -> Vec<SqlCompletionItem> {
-    if tables.is_empty() || limit == 0 {
+    if limit == 0 {
         return Vec::new();
     }
     let (start, token) = extract_sql_tail_token(sql);
+    if tables.is_empty() {
+        if token.len() < 2 || token.contains('.') {
+            return Vec::new();
+        }
+        let q_up = token.to_ascii_uppercase();
+        return SQL_COMPLETION_KEYWORDS
+            .iter()
+            .filter(|(kw, _)| kw.starts_with(&q_up) && *kw != q_up)
+            .take(limit)
+            .map(|(kw, detail)| SqlCompletionItem {
+                label: (*kw).to_string(),
+                detail: (*detail).to_string(),
+                is_table: false,
+            })
+            .collect();
+    }
     let (ref_tables, aliases) = extract_sql_table_aliases(sql, tables);
 
     // Case 1: Qualified `prefix.col_part` (or trailing `prefix.`)
@@ -3098,6 +3284,22 @@ pub fn match_schema_completions(
                     SqlCompletionItem {
                         label: qual_label,
                         detail: c.data_type.clone(),
+                        is_table: false,
+                    },
+                ));
+            }
+        }
+    }
+
+    if token.len() >= 2 {
+        let q_up = token.to_ascii_uppercase();
+        for &(kw, detail) in SQL_COMPLETION_KEYWORDS {
+            if kw.starts_with(&q_up) && kw != q_up {
+                scored.push((
+                    5,
+                    SqlCompletionItem {
+                        label: kw.to_string(),
+                        detail: detail.to_string(),
                         is_table: false,
                     },
                 ));
@@ -3321,6 +3523,8 @@ impl AtelierApp {
     ) {
         self.database.selected_conn_id = conn_id.clone();
         self.database.collapsed_conns.remove(&conn_id);
+        self.database.expanded_conns.insert(conn_id.clone());
+        self.db_col_widths.clear();
         self.database.selected_table_name = None;
         self.database.selected_table_schema_ns = None;
         self.database.current_result = None;
@@ -3368,6 +3572,14 @@ impl AtelierApp {
         }
 
         if let Some(entry) = self.database.current_connection().cloned() {
+            self.record_recent(RecentActivityItem {
+                key: format!("db:{}", entry.config.id),
+                icon: Icon::Database,
+                title: entry.config.name.clone(),
+                meta: driver_short_label(&entry.config.driver_id).into(),
+                env: Some(entry.config.env.clone()),
+                target: RecentActivityTarget::DbConn(entry.config.id.clone()),
+            });
             let missing = self
                 .database
                 .workbench
@@ -3385,6 +3597,26 @@ impl AtelierApp {
             }
         }
         cx.notify();
+    }
+
+    /// Opens `table_ref`, automatically creating a fresh query tab if the active tab has
+    /// unsaved/customized SQL so user work is never silently overwritten.
+    pub fn db_open_table_safe(
+        &mut self,
+        table_ref: String,
+        force_new_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cur_dirty = self
+            .database
+            .query_tabs
+            .get(self.database.active_query_tab)
+            .is_some_and(|t| t.dirty && !t.sql.trim().is_empty());
+        if force_new_tab || cur_dirty {
+            self.db_new_query_tab(window, cx);
+        }
+        self.db_open_table(table_ref, window, cx);
     }
 
     pub fn db_open_table(
@@ -3416,13 +3648,14 @@ impl AtelierApp {
         self.database.filter_col_idx = 0;
         self.database.pending_confirm = None;
         self.database.last_sql_error = None;
+        self.db_col_widths.clear();
         self.database.cancel_staged_cell_edit(window, cx);
 
         let dialect = self.database.current_dialect();
         let effective_ref = self
             .database
             .selected_table_ref()
-            .unwrap_or(short_name);
+            .unwrap_or_else(|| short_name.clone());
         let sql = build_filter_select_sql(
             dialect,
             &effective_ref,
@@ -3434,6 +3667,7 @@ impl AtelierApp {
             .query_tabs
             .get_mut(self.database.active_query_tab)
         {
+            tab.title = short_name.clone();
             tab.sql = sql.clone();
             tab.draft_source = None;
             tab.dirty = false;
@@ -3458,9 +3692,6 @@ impl AtelierApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(table_ref) = self.database.selected_table_ref() else {
-            return;
-        };
         if self.database.sort_col.as_deref() == Some(col.as_str()) {
             if !self.database.sort_desc {
                 self.database.sort_desc = true;
@@ -3469,10 +3700,119 @@ impl AtelierApp {
                 self.database.sort_desc = false;
             }
         } else {
-            self.database.sort_col = Some(col);
+            self.database.sort_col = Some(col.clone());
             self.database.sort_desc = false;
         }
+
+        // Only rewrite SQL for a clean single-table browse; for custom / modified SQL,
+        // sort the current result page in-memory so the user's SQL is NEVER wiped!
+        let active_dirty = self
+            .database
+            .query_tabs
+            .get(self.database.active_query_tab)
+            .is_some_and(|t| t.dirty);
+        let can_server_sort = !active_dirty
+            && self.database.selected_table_ref().is_some()
+            && self
+                .database
+                .sql_input
+                .read(cx)
+                .value()
+                .trim_start()
+                .to_ascii_uppercase()
+                .starts_with("SELECT * FROM ");
+
+        if can_server_sort
+            && let Some(table_ref) = self.database.selected_table_ref()
+        {
+            let dialect = self.database.current_dialect();
+            let sql = build_filter_select_sql_sorted(
+                dialect,
+                &table_ref,
+                &self.database.active_filters,
+                self.database.sort_col.as_deref(),
+                self.database.sort_desc,
+                self.database.current_page.limit,
+            );
+            if let Some(tab) = self
+                .database
+                .query_tabs
+                .get_mut(self.database.active_query_tab)
+            {
+                tab.sql = sql.clone();
+                tab.dirty = false;
+            }
+            self.database
+                .sql_input
+                .update(cx, |i, cx| i.set_value(sql.clone(), window, cx));
+            let conn_id = self.database.selected_conn_id.clone();
+            self.database.spawn_run_sql(
+                conn_id,
+                sql,
+                Page {
+                    limit: self.database.current_page.limit,
+                    offset: 0,
+                },
+                false,
+            );
+        } else if let Some(page) = self.database.current_result.as_mut()
+            && let Some(sort_name) = self.database.sort_col.as_deref()
+            && let Some(ci) = page
+                .columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(sort_name))
+        {
+            let desc = self.database.sort_desc;
+            page.rows.sort_by(|ra, rb| {
+                let va = ra.get(ci).unwrap_or(&DbValue::Null);
+                let vb = rb.get(ci).unwrap_or(&DbValue::Null);
+                let ord = compare_db_values(va, vb);
+                if desc { ord.reverse() } else { ord }
+            });
+            self.database.status_msg = format!(
+                "已按 {sort_name} {}排列当前页",
+                if desc { "降序" } else { "升序" }
+            );
+            self.database.refresh_inspector();
+        }
+        cx.notify();
+    }
+
+    pub fn db_apply_filter_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(table_ref) = self.database.selected_table_ref() else {
+            self.database.status_msg = "请先在左侧选择数据表".into();
+            cx.notify();
+            return;
+        };
+        let cols: Vec<String> = self
+            .database
+            .current_table_schema()
+            .map(|t| t.columns.iter().map(|c| c.name.clone()).collect())
+            .or_else(|| {
+                self.database
+                    .current_result
+                    .as_ref()
+                    .map(|r| r.columns.iter().map(|c| c.name.clone()).collect())
+            })
+            .unwrap_or_default();
+        let Some(col) = cols.get(self.database.filter_col_idx).cloned() else {
+            return;
+        };
+        let val = self.database.filter_val_input.read(cx).value().to_string();
         let dialect = self.database.current_dialect();
+        let clause = format_filter_clause(dialect, &col, self.database.filter_op, &val);
+        self.db_add_filter_clause(table_ref, clause, window, cx);
+    }
+
+    pub fn db_add_filter_clause(
+        &mut self,
+        table_ref: String,
+        clause: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dialect = self.database.current_dialect();
+        self.database.active_filters.push(clause);
         let sql = build_filter_select_sql_sorted(
             dialect,
             &table_ref,
@@ -3481,12 +3821,20 @@ impl AtelierApp {
             self.database.sort_desc,
             self.database.current_page.limit,
         );
+        if let Some(tab) = self
+            .database
+            .query_tabs
+            .get_mut(self.database.active_query_tab)
+        {
+            tab.sql = sql.clone();
+            tab.dirty = false;
+        }
         self.database
             .sql_input
             .update(cx, |i, cx| i.set_value(sql.clone(), window, cx));
-        let conn_id = self.database.selected_conn_id.clone();
+        let cid = self.database.selected_conn_id.clone();
         self.database.spawn_run_sql(
-            conn_id,
+            cid,
             sql,
             Page {
                 limit: self.database.current_page.limit,
@@ -3494,6 +3842,226 @@ impl AtelierApp {
             },
             false,
         );
+        cx.notify();
+    }
+
+    pub fn db_begin_inline_cell_edit(
+        &mut self,
+        row_idx: usize,
+        col_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.database.is_effective_read_only() {
+            self.push_toast(NotificationType::Warning, "只读模式已锁定，禁止编辑", window, cx);
+            return;
+        }
+        if self.database.effective_masking().enabled || self.database.result_fetched_masked {
+            self.push_toast(
+                NotificationType::Warning,
+                "演示脱敏已开启，编辑已锁定以防回写占位符",
+                window,
+                cx,
+            );
+            return;
+        }
+        let Some(table) = self.database.current_table_schema().cloned() else {
+            self.push_toast(
+                NotificationType::Info,
+                "请先从左侧选择数据表后再编辑单元格",
+                window,
+                cx,
+            );
+            return;
+        };
+        let pks: Vec<String> = table
+            .columns
+            .iter()
+            .filter(|c| c.primary_key)
+            .map(|c| c.name.clone())
+            .collect();
+        if pks.len() != 1 {
+            self.push_toast(
+                NotificationType::Info,
+                "当前表无单列主键，无法安全原地编辑",
+                window,
+                cx,
+            );
+            return;
+        }
+        let pk_col = &pks[0];
+        let Some((col_name, cur_display, pk_val)) =
+            self.database.current_result.as_ref().and_then(|p| {
+                let col_name = p.columns.get(col_idx)?.name.clone();
+                let row = p.rows.get(row_idx)?;
+                let cur_display = row
+                    .get(col_idx)
+                    .map(|v| v.to_display_string())
+                    .unwrap_or_default();
+                let pk_i = p
+                    .columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(pk_col))?;
+                let pk_val = row.get(pk_i)?.clone();
+                Some((col_name, cur_display, pk_val))
+            })
+        else {
+            return;
+        };
+        self.database.selected_row_idx = Some(row_idx);
+        self.database.selected_col_idx = col_idx;
+        self.database.staged_edit_col = Some(col_name);
+        self.database.staged_edit_row_idx = Some(row_idx);
+        self.database.staged_edit_pk = Some(pk_val);
+        self.database.inline_edit_active = true;
+        self.database.staged_edit_input.update(cx, |inp, cx| {
+            inp.set_value(cur_display, window, cx);
+            inp.focus(window, cx);
+        });
+        self.database.refresh_inspector();
+        cx.notify();
+    }
+
+    pub fn db_add_designer_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self
+            .database
+            .designer_col_name_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let ty = self
+            .database
+            .designer_col_type_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        if name.is_empty() {
+            return;
+        }
+        if let Some(tbl) = self.database.designer_table.as_mut() {
+            tbl.columns.push(ColumnDef {
+                name,
+                data_type: if ty.is_empty() { "TEXT".into() } else { ty },
+                nullable: self.database.designer_col_nullable,
+                primary_key: false,
+                default_expr: None,
+                comment: None,
+            });
+            self.database
+                .designer_col_name_input
+                .update(cx, |i, cx| i.set_value(String::new(), window, cx));
+            self.database.rebuild_designer_ddl();
+            cx.notify();
+        }
+    }
+
+    pub fn db_run_redis_scan(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.database.current_connection().cloned() else {
+            return;
+        };
+        let conn_id = entry.config.id.clone();
+        let cfg = entry.config;
+        let pat_raw = self
+            .database
+            .redis_pattern_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let pat = if pat_raw.is_empty() {
+            "*".into()
+        } else {
+            pat_raw
+        };
+        let pattern_changed = pat != self.database.redis_last_pattern;
+        let cursor = if pattern_changed {
+            0
+        } else {
+            self.database.redis_next_cursor
+        };
+        let hub = self.database.workbench.hub().clone();
+        let tx = self.database.async_tx.clone();
+        let wake = self.wake_notify.clone();
+        self.database.begin_op();
+        self.database.runtime.spawn(async move {
+            match hub.scan_keys(&cfg, &pat, cursor, 100).await {
+                Ok((next_cursor, keys)) => {
+                    let _ = tx.send(DbAsyncEvent::RedisScanned {
+                        conn_id,
+                        pattern: pat,
+                        reset: pattern_changed,
+                        keys,
+                        next_cursor,
+                        error: None,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(DbAsyncEvent::RedisScanned {
+                        conn_id,
+                        pattern: pat,
+                        reset: false,
+                        keys: Vec::new(),
+                        next_cursor: 0,
+                        error: Some(e.to_string()),
+                    });
+                }
+            }
+            wake.notify_waiters();
+        });
+        cx.notify();
+    }
+
+    pub fn db_run_mongo_query(&mut self, cx: &mut Context<Self>) {
+        if self.database.is_busy() {
+            return;
+        }
+        let conn_id = self.database.selected_conn_id.clone();
+        let col = self
+            .database
+            .mongo_collection_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let q = self
+            .database
+            .mongo_query_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        if col.is_empty() {
+            self.database.mongo_error = Some("请填写集合名称".into());
+            cx.notify();
+            return;
+        }
+        if q.starts_with('[') && mod_db::doc_tools::contains_write_stage(&q) {
+            let msg = "已拦截：聚合预览不允许包含 $out / $merge 写入阶段".to_string();
+            self.database.mongo_error = Some(msg.clone());
+            self.database.status_msg = msg;
+            cx.notify();
+            return;
+        }
+        self.database.mongo_error = None;
+        let wb = self.database.workbench.clone();
+        let tx = self.database.async_tx.clone();
+        let wake = self.wake_notify.clone();
+        self.database.begin_op();
+        self.database.runtime.spawn(async move {
+            let res = if q.starts_with('[') {
+                wb.aggregate(&conn_id, &col, &q).await
+            } else {
+                wb.find_documents(&conn_id, &col, &q, 50).await
+            }
+            .map_err(|e| e.to_string());
+            let _ = tx.send(DbAsyncEvent::MongoResult {
+                conn_id,
+                result: res,
+            });
+            wake.notify_waiters();
+        });
         cx.notify();
     }
 
@@ -3668,9 +4236,14 @@ impl AtelierApp {
     }
 
     pub fn db_current_completions(&self, cx: &Context<Self>) -> Vec<SqlCompletionItem> {
-        let Some(schema) = self.database.current_schema() else {
+        if self.database.completion_dismissed {
             return Vec::new();
-        };
+        }
+        let tables: &[TableSchema] = self
+            .database
+            .current_schema()
+            .map(|s| s.tables.as_slice())
+            .unwrap_or(&[]);
         let inp = self.database.sql_input.read(cx);
         let raw = inp.value().to_string();
         let mut cursor = inp.cursor().min(raw.len());
@@ -3695,7 +4268,7 @@ impl AtelierApp {
         if tok.is_empty() && !after_clause {
             return Vec::new();
         }
-        match_schema_completions(before, &schema.tables, 6)
+        match_schema_completions(before, tables, 8)
     }
 
     pub fn db_step_completion(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -3782,8 +4355,23 @@ impl AtelierApp {
         cx.notify();
     }
 
-    pub fn db_run_editor_sql(&mut self, first_only: bool, confirmed: bool, cx: &mut Context<Self>) {
-        let raw = self.database.sql_input.read(cx).value().to_string();
+    pub fn db_run_editor_sql(
+        &mut self,
+        first_only: bool,
+        confirmed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.database.completion_dismissed = true;
+        let selected = if !first_only {
+            read_selected_text(&self.database.sql_input, window, cx)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let used_selection = selected.is_some();
+        let raw = selected.unwrap_or_else(|| self.database.sql_input.read(cx).value().to_string());
         if raw.trim().is_empty() {
             self.database.status_msg = "请输入要执行的语句".into();
             cx.notify();
@@ -3799,6 +4387,9 @@ impl AtelierApp {
         } else {
             raw
         };
+        if used_selection {
+            self.database.status_msg = "正在执行选中的 SQL".into();
+        }
         let conn_id = self.database.selected_conn_id.clone();
         let page = Page {
             limit: self.database.current_page.limit,
@@ -5449,10 +6040,10 @@ pub fn render_database_sidebar(
     } else {
         const MAX_TABLES_PER_SCHEMA: usize = 200;
         let mut tbl_global_idx = 0usize;
-        for (i, entry) in visible_conns.into_iter().enumerate() {
+            for (i, entry) in visible_conns.into_iter().enumerate() {
             let id = entry.config.id.clone();
             let is_selected = id == db.selected_conn_id;
-            let expanded = is_selected && !db.collapsed_conns.contains(&id);
+            let expanded = db.expanded_conns.contains(&id);
             let prod = env_level(&entry.config.env) == EnvironmentLevel::Prod;
             let installed = db.workbench.hub().locate(&entry.config.driver_id).is_ok();
             let meta = if installed {
@@ -5468,60 +6059,192 @@ pub fn render_database_sidebar(
             };
             let hover_bg = pal.raise;
             let conn_id_click = id.clone();
-            let conn_row = h_flex()
-                .id(("db-conn", i))
-                .flex_none()
-                .w_full()
-                .min_h(dim::ROW_H)
-                .px(px(8.0))
-                .gap(px(8.0))
-                .items_center()
-                .rounded(dim::RAD_ROW)
-                .bg(if is_active_conn {
-                    pal.raise_2
-                } else {
-                    Hsla::transparent_black()
-                })
-                .text_size(px(13.0))
-                .line_height(px(20.0))
-                .text_color(if is_selected { pal.text_1 } else { pal.text_2 })
-                .cursor_pointer()
-                .hover(move |s| s.bg(conn_hover_bg))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.navigate_to(MainSection::Database, cx);
-                    if this.database.selected_conn_id == conn_id_click {
-                        if !this.database.collapsed_conns.remove(&conn_id_click) {
-                            this.database.collapsed_conns.insert(conn_id_click.clone());
+            let conn_id_chev = id.clone();
+            let conn_id_ctx = id.clone();
+            let can_del_conn = id != DEMO_CONNECTION_ID;
+            let confirming_del = db.confirm_delete_conn_id.as_deref() == Some(id.as_str());
+            let view_handle = cx.entity().clone();
+            let conn_row = with_context_menu(
+                ("db-conn-ctx", i),
+                h_flex()
+                    .id(("db-conn", i))
+                    .flex_none()
+                    .w_full()
+                    .min_h(dim::ROW_H)
+                    .px(px(6.0))
+                    .gap(px(6.0))
+                    .items_center()
+                    .rounded(dim::RAD_ROW)
+                    .bg(if is_active_conn {
+                        pal.raise_2
+                    } else {
+                        Hsla::transparent_black()
+                    })
+                    .text_size(px(13.0))
+                    .line_height(px(20.0))
+                    .text_color(if is_selected { pal.text_1 } else { pal.text_2 })
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(conn_hover_bg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.navigate_to(MainSection::Database, cx);
+                        if this.database.selected_conn_id == conn_id_click {
+                            if !this.database.expanded_conns.remove(&conn_id_click) {
+                                this.database.expanded_conns.insert(conn_id_click.clone());
+                                if !this.database.schema_by_conn.contains_key(&conn_id_click) {
+                                    this.database.spawn_load_schema(conn_id_click.clone(), false);
+                                }
+                            }
+                            cx.notify();
+                        } else {
+                            this.db_select_connection(conn_id_click.clone(), cx);
                         }
-                        cx.notify();
-                    } else {
-                        this.db_select_connection(conn_id_click.clone(), cx);
-                    }
-                }))
-                .child(icon_14(
-                    if expanded {
-                        Icon::ChevronDown
-                    } else {
-                        Icon::ChevronRight
-                    },
-                    pal.text_3,
-                ))
-                .when(prod, |el| el.child(prod_tick(pal)))
-                .child(div().flex_1().min_w_0().truncate().child(entry.config.name.clone()))
-                .child(
-                    div()
-                        .flex_none()
-                        .pl(px(8.0))
-                        .font_family(mono_font_family())
-                        .text_size(px(12.0))
-                        .line_height(px(16.0))
-                        .text_color(pal.text_3)
-                        .child(meta),
-                );
+                    }))
+                    .child(
+                        div()
+                            .id(("db-conn-chev", i))
+                            .flex()
+                            .flex_none()
+                            .size(px(20.0))
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.0))
+                            .hover({
+                                let h = pal.bg_3;
+                                move |s| s.bg(h)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if !this.database.expanded_conns.remove(&conn_id_chev) {
+                                    this.database.expanded_conns.insert(conn_id_chev.clone());
+                                    if !this.database.schema_by_conn.contains_key(&conn_id_chev) {
+                                        this.database.spawn_load_schema(conn_id_chev.clone(), false);
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child(icon_14(
+                                if expanded {
+                                    Icon::ChevronDown
+                                } else {
+                                    Icon::ChevronRight
+                                },
+                                pal.text_3,
+                            )),
+                    )
+                    .when(prod, |el| el.child(prod_tick(pal)))
+                    .child(div().flex_1().min_w_0().truncate().child(entry.config.name.clone()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .pl(px(6.0))
+                            .font_family(mono_font_family())
+                            .text_size(px(12.0))
+                            .line_height(px(16.0))
+                            .text_color(pal.text_3)
+                            .child(meta),
+                    ),
+                move |menu, _window, _cx| {
+                    let v1 = view_handle.clone();
+                    let v2 = view_handle.clone();
+                    let v3 = view_handle.clone();
+                    let v4 = view_handle.clone();
+                    let v5 = view_handle.clone();
+                    let c1 = conn_id_ctx.clone();
+                    let c2 = conn_id_ctx.clone();
+                    let c3 = conn_id_ctx.clone();
+                    let c4 = conn_id_ctx.clone();
+                    let c5 = conn_id_ctx.clone();
+                    menu.item(PopupMenuItem::new("刷新表结构").on_click(move |_, _, cx| {
+                        let c = c1.clone();
+                        v1.update(cx, |this, cx| {
+                            this.database.expanded_conns.insert(c.clone());
+                            this.database.spawn_load_schema(c, true);
+                            cx.notify();
+                        });
+                    }))
+                    .item(PopupMenuItem::new("新建查询标签").on_click(move |_, window, cx| {
+                        let c = c2.clone();
+                        v2.update(cx, |this, cx| {
+                            if this.database.selected_conn_id != c {
+                                this.db_select_connection(c, cx);
+                            }
+                            this.navigate_to(MainSection::Database, cx);
+                            this.database.active_subtab = DbSubTab::Query;
+                            this.db_new_query_tab(window, cx);
+                        });
+                    }))
+                    .separator()
+                    .item(PopupMenuItem::new("测试连接").on_click(move |_, _, cx| {
+                        let c = c3.clone();
+                        v3.update(cx, |this, cx| {
+                            if !this.database.is_busy() {
+                                this.database.spawn_test_connection(c);
+                                cx.notify();
+                            }
+                        });
+                    }))
+                    .item(PopupMenuItem::new("编辑连接").on_click(move |_, window, cx| {
+                        let c = c4.clone();
+                        v4.update(cx, |this, cx| {
+                            this.navigate_to(MainSection::Database, cx);
+                            this.db_open_edit_connection(c, window, cx);
+                        });
+                    }))
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("移除连接")
+                            .disabled(!can_del_conn)
+                            .on_click(move |_, _, cx| {
+                                let c = c5.clone();
+                                v5.update(cx, |this, cx| {
+                                    this.database.confirm_delete_conn_id = Some(c);
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                },
+            );
 
             list = list.child(conn_row);
 
-            // Expanded multi-schema & tables tree directly under active connection (`sides.mjs` `sideDb`)
+            if confirming_del && can_del_conn {
+                let del_id = id.clone();
+                list = list.child(
+                    h_flex()
+                        .flex_none()
+                        .w_full()
+                        .pl(px(24.0))
+                        .pr(px(6.0))
+                        .py(px(4.0))
+                        .gap(px(6.0))
+                        .items_center()
+                        .rounded(dim::RAD_ROW)
+                        .bg(pal.danger_tint)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.0))
+                                .text_color(pal.danger)
+                                .child("确认移除连接？"),
+                        )
+                        .child(
+                            v3_btn(("db-sb-del-ok", i), "移除", None, BtnKind::Danger, false, pal)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.db_delete_connection(del_id.clone(), cx);
+                                })),
+                        )
+                        .child(
+                            v3_btn(("db-sb-del-no", i), "取消", None, BtnKind::Ghost, false, pal)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.database.confirm_delete_conn_id = None;
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+
+            // Expanded multi-schema & tables tree directly under expanded connection (`sides.mjs` `sideDb`)
             if expanded {
                 if let Some(snap) = db.schema_by_conn.get(&entry.config.id) {
                     let is_sqlite = entry.config.driver_id == "drv-sqlite";
@@ -5548,7 +6271,7 @@ pub fn render_database_sidebar(
                         // Level-1 schema row (`pl=24px`): click toggles collapse, right icon reloads schema
                         list = list.child(
                             h_flex()
-                                .id(("db-schema-hdr", si))
+                                .id(("db-schema-hdr", i * 64 + si))
                                 .flex_none()
                                 .w_full()
                                 .min_h(dim::ROW_H)
@@ -5594,7 +6317,7 @@ pub fn render_database_sidebar(
                                 )
                                 .child(
                                     div()
-                                        .id(("db-schema-refresh", si))
+                                        .id(("db-schema-refresh", i * 64 + si))
                                         .flex()
                                         .flex_none()
                                         .size(px(22.0))
@@ -5606,6 +6329,7 @@ pub fn render_database_sidebar(
                                             let h = pal.bg_3;
                                             move |s| s.bg(h)
                                         })
+                                        .tooltip(tip("刷新表结构"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.database
@@ -5620,7 +6344,7 @@ pub fn render_database_sidebar(
                             continue;
                         }
 
-                        // Level-2 table rows (`pl=40px`), capped cleanly so huge schemas never freeze layout
+                        // Level-2 table rows (`pl=32px`), expandable to Level-3 column preview
                         let total_in_schema = tables.len();
                         for t in tables.into_iter().take(MAX_TABLES_PER_SCHEMA) {
                             let ti = tbl_global_idx;
@@ -5630,10 +6354,13 @@ pub fn render_database_sidebar(
                             } else {
                                 format!("{schema_name}.{}", t.name)
                             };
-                            let active_tbl = db
-                                .selected_table_name
-                                .as_deref()
-                                .is_some_and(|n| n.eq_ignore_ascii_case(&t.name))
+                            let tbl_expand_key = (entry.config.id.clone(), qualified_ref.clone());
+                            let tbl_expanded = db.expanded_tables.contains(&tbl_expand_key);
+                            let active_tbl = is_selected
+                                && db
+                                    .selected_table_name
+                                    .as_deref()
+                                    .is_some_and(|n| n.eq_ignore_ascii_case(&t.name))
                                 && db
                                     .selected_table_schema_ns
                                     .as_deref()
@@ -5645,16 +6372,25 @@ pub fn render_database_sidebar(
                                 Hsla::transparent_black()
                             };
                             let t_hover = if active_tbl { pal.raise_2 } else { pal.raise };
+                            let conn_for_tbl = entry.config.id.clone();
+                            let qref_click = qualified_ref.clone();
+                            let qref_ctx = qualified_ref.clone();
+                            let tname_copy = t.name.clone();
+                            let col_names_for_select: Vec<String> =
+                                t.columns.iter().map(|c| c.name.clone()).collect();
+                            let view_tbl = cx.entity().clone();
+                            let conn_ctx_tbl = entry.config.id.clone();
 
-                            list = list.child(
+                            list = list.child(with_context_menu(
+                                ("db-tbl-ctx", ti),
                                 h_flex()
                                     .id(("db-tbl", ti))
                                     .flex_none()
                                     .w_full()
                                     .min_h(dim::ROW_H)
-                                    .pl(px(40.0))
+                                    .pl(px(30.0))
                                     .pr(px(8.0))
-                                    .gap(px(8.0))
+                                    .gap(px(5.0))
                                     .items_center()
                                     .rounded(dim::RAD_ROW)
                                     .bg(t_bg)
@@ -5664,10 +6400,45 @@ pub fn render_database_sidebar(
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(t_hover))
                                     .on_click(cx.listener(move |this, _, window, cx| {
+                                        if this.database.selected_conn_id != conn_for_tbl {
+                                            this.db_select_connection(conn_for_tbl.clone(), cx);
+                                        }
                                         this.navigate_to(MainSection::Database, cx);
-                                        this.db_open_table(qualified_ref.clone(), window, cx);
+                                        this.database.active_subtab = DbSubTab::Query;
+                                        this.db_open_table_safe(qref_click.clone(), false, window, cx);
                                     }))
-                                    .child(icon_16(
+                                    .child(
+                                        div()
+                                            .id(("db-tbl-chev", ti))
+                                            .flex()
+                                            .flex_none()
+                                            .size(px(18.0))
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(4.0))
+                                            .hover({
+                                                let h = pal.bg_3;
+                                                move |s| s.bg(h)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if !this.database.expanded_tables.remove(&tbl_expand_key) {
+                                                    this.database
+                                                        .expanded_tables
+                                                        .insert(tbl_expand_key.clone());
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(icon_12(
+                                                if tbl_expanded {
+                                                    Icon::ChevronDown
+                                                } else {
+                                                    Icon::ChevronRight
+                                                },
+                                                pal.text_3,
+                                            )),
+                                    )
+                                    .child(icon_14(
                                         Icon::Table,
                                         if active_tbl { pal.text_2 } else { pal.text_3 },
                                     ))
@@ -5687,7 +6458,214 @@ pub fn render_database_sidebar(
                                             .text_color(pal.text_3)
                                             .child(meta_s),
                                     ),
-                            );
+                                move |menu, _window, _cx| {
+                                    let v1 = view_tbl.clone();
+                                    let v2 = view_tbl.clone();
+                                    let v3 = view_tbl.clone();
+                                    let v4 = view_tbl.clone();
+                                    let v5 = view_tbl.clone();
+                                    let v6 = view_tbl.clone();
+                                    let c1 = conn_ctx_tbl.clone();
+                                    let c2 = conn_ctx_tbl.clone();
+                                    let c3 = conn_ctx_tbl.clone();
+                                    let c4 = conn_ctx_tbl.clone();
+                                    let c5 = conn_ctx_tbl.clone();
+                                    let q1 = qref_ctx.clone();
+                                    let q2 = qref_ctx.clone();
+                                    let q3 = qref_ctx.clone();
+                                    let q4 = qref_ctx.clone();
+                                    let q5 = qref_ctx.clone();
+                                    let cols = col_names_for_select.clone();
+                                    let tn = tname_copy.clone();
+                                    menu.item(PopupMenuItem::new("浏览数据").on_click(
+                                        move |_, window, cx| {
+                                            let (c, q) = (c1.clone(), q1.clone());
+                                            v1.update(cx, |this, cx| {
+                                                if this.database.selected_conn_id != c {
+                                                    this.db_select_connection(c, cx);
+                                                }
+                                                this.navigate_to(MainSection::Database, cx);
+                                                this.database.active_subtab = DbSubTab::Query;
+                                                this.db_open_table(q, window, cx);
+                                            });
+                                        },
+                                    ))
+                                    .item(PopupMenuItem::new("在新标签中浏览").on_click(
+                                        move |_, window, cx| {
+                                            let (c, q) = (c2.clone(), q2.clone());
+                                            v2.update(cx, |this, cx| {
+                                                if this.database.selected_conn_id != c {
+                                                    this.db_select_connection(c, cx);
+                                                }
+                                                this.navigate_to(MainSection::Database, cx);
+                                                this.database.active_subtab = DbSubTab::Query;
+                                                this.db_open_table_safe(q, true, window, cx);
+                                            });
+                                        },
+                                    ))
+                                    .item(PopupMenuItem::new("生成 SELECT 语句").on_click(
+                                        move |_, window, cx| {
+                                            let (c, q, cols) = (c3.clone(), q3.clone(), cols.clone());
+                                            v3.update(cx, |this, cx| {
+                                                if this.database.selected_conn_id != c {
+                                                    this.db_select_connection(c, cx);
+                                                }
+                                                this.navigate_to(MainSection::Database, cx);
+                                                this.database.active_subtab = DbSubTab::Query;
+                                                let d = this.database.current_dialect();
+                                                let col_list = if cols.is_empty() {
+                                                    "*".to_string()
+                                                } else {
+                                                    cols.iter()
+                                                        .map(|cn| d.quote_ident(cn))
+                                                        .collect::<Vec<_>>()
+                                                        .join(", ")
+                                                };
+                                                let sql = format!(
+                                                    "SELECT {col_list}\nFROM {}\nLIMIT 100;",
+                                                    d.quote_table_ref(&q)
+                                                );
+                                                this.db_new_query_tab(window, cx);
+                                                this.database.sql_input.update(cx, |i, cx| {
+                                                    i.set_value(sql, window, cx);
+                                                    i.focus(window, cx);
+                                                });
+                                                cx.notify();
+                                            });
+                                        },
+                                    ))
+                                    .separator()
+                                    .item(PopupMenuItem::new("打开表设计").on_click(
+                                        move |_, window, cx| {
+                                            let (c, q) = (c4.clone(), q4.clone());
+                                            v4.update(cx, |this, cx| {
+                                                if this.database.selected_conn_id != c {
+                                                    this.db_select_connection(c, cx);
+                                                }
+                                                this.navigate_to(MainSection::Database, cx);
+                                                this.database.selected_table_name = Some(
+                                                    q.rsplit_once('.')
+                                                        .map(|(_, t)| t.to_string())
+                                                        .unwrap_or(q),
+                                                );
+                                                this.database.refresh_table_tools();
+                                                this.db_switch_subtab(DbSubTab::Designer, window, cx);
+                                            });
+                                        },
+                                    ))
+                                    .item(PopupMenuItem::new("生成实体代码").on_click(
+                                        move |_, window, cx| {
+                                            let (c, q) = (c5.clone(), q5.clone());
+                                            v5.update(cx, |this, cx| {
+                                                if this.database.selected_conn_id != c {
+                                                    this.db_select_connection(c, cx);
+                                                }
+                                                this.navigate_to(MainSection::Database, cx);
+                                                this.database.selected_table_name = Some(
+                                                    q.rsplit_once('.')
+                                                        .map(|(_, t)| t.to_string())
+                                                        .unwrap_or(q),
+                                                );
+                                                this.database.refresh_table_tools();
+                                                this.db_switch_subtab(DbSubTab::Codegen, window, cx);
+                                            });
+                                        },
+                                    ))
+                                    .separator()
+                                    .item(PopupMenuItem::new("复制表名").on_click(
+                                        move |_, window, cx| {
+                                            let name = tn.clone();
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                name.clone(),
+                                            ));
+                                            v6.update(cx, |this, cx| {
+                                                this.push_toast(
+                                                    NotificationType::Info,
+                                                    format!("已复制表名 {name}"),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ))
+                                },
+                            ));
+
+                            // Level-3 expanded columns preview
+                            if tbl_expanded {
+                                for (ci, col) in t.columns.iter().take(48).enumerate() {
+                                    let is_fk = t
+                                        .foreign_keys
+                                        .iter()
+                                        .any(|fk| fk.column == col.name);
+                                    let tag = if col.primary_key {
+                                        Some("PK")
+                                    } else if is_fk {
+                                        Some("FK")
+                                    } else {
+                                        None
+                                    };
+                                    let cname_insert = col.name.clone();
+                                    list = list.child(
+                                        h_flex()
+                                            .id(("db-tbl-col", ti * 64 + ci))
+                                            .flex_none()
+                                            .w_full()
+                                            .h(px(24.0))
+                                            .pl(px(54.0))
+                                            .pr(px(8.0))
+                                            .gap(px(6.0))
+                                            .items_center()
+                                            .rounded(px(4.0))
+                                            .font_family(mono_font_family())
+                                            .text_size(px(11.5))
+                                            .text_color(pal.text_3)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    cname_insert.clone(),
+                                                ));
+                                                this.push_toast(
+                                                    NotificationType::Info,
+                                                    format!("已复制列名 {cname_insert}"),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .when_some(tag, |el, tg| {
+                                                el.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .text_size(px(10.0))
+                                                        .text_color(if tg == "PK" {
+                                                            pal.accent_ink
+                                                        } else {
+                                                            pal.text_3
+                                                        })
+                                                        .child(tg),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_color(pal.text_2)
+                                                    .child(col.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .max_w(px(72.0))
+                                                    .truncate()
+                                                    .text_size(px(11.0))
+                                                    .text_color(pal.text_3)
+                                                    .child(col.data_type.clone()),
+                                            ),
+                                    );
+                                }
+                            }
                         }
                         if total_in_schema > MAX_TABLES_PER_SCHEMA {
                             list = list.child(
@@ -5705,9 +6683,10 @@ pub fn render_database_sidebar(
                         }
                     }
                 } else {
+                    let load_cid = entry.config.id.clone();
                     list = list.child(
                         h_flex()
-                            .id("db-load-schema-row")
+                            .id(("db-load-schema-row", i))
                             .flex_none()
                             .w_full()
                             .min_h(dim::ROW_H)
@@ -5720,9 +6699,8 @@ pub fn render_database_sidebar(
                             .text_color(pal.text_3)
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let id = this.database.selected_conn_id.clone();
-                                this.database.spawn_load_schema(id, true);
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.database.spawn_load_schema(load_cid.clone(), true);
                                 cx.notify();
                             }))
                             .child(icon_14(Icon::Sync, pal.text_3))
@@ -5743,7 +6721,7 @@ pub fn render_database_sidebar(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
                 .child(list),
         )
         .into_any_element()
@@ -5804,8 +6782,18 @@ fn render_connection_drawer(
                     .form_port_input
                     .update(cx, |i, cx| i.set_value(default_port.to_owned(), window, cx));
                 if drv_id == "drv-sqlite" {
-                    // Clear any typed password immediately when switching to local SQLite.
+                    // Clear any typed password and default localhost host when switching to local SQLite.
                     this.database.clear_sensitive_inputs(window, cx);
+                    let cur_host = this.database.form_host_input.read(cx).value().trim().to_owned();
+                    if cur_host == "127.0.0.1" || cur_host.eq_ignore_ascii_case("localhost") {
+                        this.database
+                            .form_host_input
+                            .update(cx, |i, cx| i.set_value(String::new(), window, cx));
+                    }
+                } else if this.database.form_host_input.read(cx).value().trim().is_empty() {
+                    this.database
+                        .form_host_input
+                        .update(cx, |i, cx| i.set_value("127.0.0.1".to_owned(), window, cx));
                 }
                 cx.notify();
             })),
@@ -5870,7 +6858,23 @@ fn render_connection_drawer(
                 .child(lbl("加密连接（TLS）"))
                 .child(mode_row)
                 .when(db.form_pg_sslmode != "disable", |el| {
-                    el.child(field(&db.form_tls_ca_input, true))
+                    el.child(
+                        h_flex()
+                            .w_full()
+                            .gap(px(6.0))
+                            .items_center()
+                            .child(div().flex_1().min_w_0().child(field(&db.form_tls_ca_input, true)))
+                            .child(
+                                browse_icon_btn("db-pg-ca-browse", "选择 CA 证书文件", pal)
+                                    .on_click(cx.listener(|_, _, window, cx| {
+                                        pick_file_for("选择 CA 证书文件", window, cx, |this, path, window, cx| {
+                                            this.database.form_tls_ca_input.update(cx, |i, cx| {
+                                                i.set_value(path.to_string_lossy().into_owned(), window, cx);
+                                            });
+                                        });
+                                    })),
+                            ),
+                    )
                 })
                 .into_any_element(),
         )
@@ -5924,7 +6928,23 @@ fn render_connection_drawer(
                                 })),
                             ),
                     )
-                    .child(field(&db.form_tls_ca_input, true))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap(px(6.0))
+                            .items_center()
+                            .child(div().flex_1().min_w_0().child(field(&db.form_tls_ca_input, true)))
+                            .child(
+                                browse_icon_btn("db-redis-ca-browse", "选择 CA 证书文件", pal)
+                                    .on_click(cx.listener(|_, _, window, cx| {
+                                        pick_file_for("选择 CA 证书文件", window, cx, |this, path, window, cx| {
+                                            this.database.form_tls_ca_input.update(cx, |i, cx| {
+                                                i.set_value(path.to_string_lossy().into_owned(), window, cx);
+                                            });
+                                        });
+                                    })),
+                            ),
+                    )
                 })
                 .into_any_element(),
         )
@@ -6109,7 +7129,30 @@ fn render_connection_drawer(
             v_flex()
                 .gap(px(4.0))
                 .child(lbl(if is_sqlite { "文件路径" } else { "主机地址" }))
-                .child(field(&db.form_host_input, true)),
+                .child(if is_sqlite {
+                    h_flex()
+                        .w_full()
+                        .gap(px(6.0))
+                        .items_center()
+                        .child(div().flex_1().min_w_0().child(field(&db.form_host_input, true)))
+                        .child(
+                            browse_icon_btn(
+                                "db-sqlite-browse",
+                                "选择 SQLite 数据库文件",
+                                pal,
+                            )
+                            .on_click(cx.listener(|_, _, window, cx| {
+                                pick_file_for("选择 SQLite 数据库文件", window, cx, |this, path, window, cx| {
+                                    this.database.form_host_input.update(cx, |i, cx| {
+                                        i.set_value(path.to_string_lossy().into_owned(), window, cx);
+                                    });
+                                });
+                            })),
+                        )
+                        .into_any_element()
+                } else {
+                    field(&db.form_host_input, true).into_any_element()
+                }),
         )
         .when(!is_sqlite, |el| {
             el.child(
@@ -6172,23 +7215,33 @@ fn render_connection_drawer(
                 .justify_between()
                 .gap(px(8.0))
                 .child(lbl("所属项目"))
-                .child(
-                    select_btn(
-                        "form-db-proj-cycle",
-                        db.form_project_id
-                            .as_deref()
-                            .map(|pid| app.project_label_for(pid))
-                            .unwrap_or_else(|| "未归属".into()),
+                .child({
+                    let cur_proj = db.form_project_id.clone();
+                    let mut proj_items = vec![DropdownItem::new(None, "未归属", cur_proj.is_none())];
+                    for p in &app.config.projects {
+                        proj_items.push(DropdownItem::new(
+                            Some(p.id.clone()),
+                            p.name.clone(),
+                            cur_proj.as_deref() == Some(p.id.as_str()),
+                        ));
+                    }
+                    let cur_proj_label = db
+                        .form_project_id
+                        .as_deref()
+                        .map(|pid| app.project_label_for(pid))
+                        .unwrap_or_else(|| "未归属".into());
+                    v3_select(
+                        "form-db-proj-sel",
+                        cur_proj_label,
+                        proj_items,
                         pal,
+                        cx,
+                        |this, picked, _, cx| {
+                            this.database.form_project_id = picked;
+                            cx.notify();
+                        },
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.database.form_project_id = cycle_project_id(
-                            this.database.form_project_id.as_deref(),
-                            &this.config.projects,
-                        );
-                        cx.notify();
-                    })),
-                ),
+                }),
         )
         .child(
             h_flex()
@@ -6262,31 +7315,33 @@ fn render_connection_drawer(
                 .justify_between()
                 .gap(px(8.0))
                 .child(lbl("SSH 跳板隧道"))
-                .child(
-                    v3_btn("form-ssh-tun", tunnel_label, Some(Icon::Shield), BtnKind::Secondary, false, pal)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let store = SshAssetStore::load_or_starter(&this.database.ssh_assets_path)
-                                .unwrap_or_else(|_| SshAssetStore::starter_assets());
-                            let ids: Vec<String> = store.hosts.iter().map(|h| h.id.clone()).collect();
-                            if ids.is_empty() {
-                                this.database.form_ssh_tunnel_id = None;
-                            } else {
-                                let next = match &this.database.form_ssh_tunnel_id {
-                                    None => Some(ids[0].clone()),
-                                    Some(cur) => {
-                                        let pos = ids.iter().position(|x| x == cur).unwrap_or(0);
-                                        if pos + 1 < ids.len() {
-                                            Some(ids[pos + 1].clone())
-                                        } else {
-                                            None
-                                        }
-                                    }
-                                };
-                                this.database.form_ssh_tunnel_id = next;
-                            }
+                .child({
+                    let store = SshAssetStore::load_or_starter(&db.ssh_assets_path)
+                        .unwrap_or_else(|_| SshAssetStore::starter_assets());
+                    let cur_tun = db.form_ssh_tunnel_id.clone();
+                    let mut tun_items = vec![DropdownItem::new(None, "直连", cur_tun.is_none())];
+                    for h in &store.hosts {
+                        tun_items.push(
+                            DropdownItem::new(
+                                Some(h.id.clone()),
+                                h.name.clone(),
+                                cur_tun.as_deref() == Some(h.id.as_str()),
+                            )
+                            .meta(format!("{}@{}", h.username, h.hostname)),
+                        );
+                    }
+                    v3_select(
+                        "form-ssh-tun-sel",
+                        tunnel_label,
+                        tun_items,
+                        pal,
+                        cx,
+                        |this, picked, _, cx| {
+                            this.database.form_ssh_tunnel_id = picked;
                             cx.notify();
-                        })),
-                ),
+                        },
+                    )
+                }),
         )
         .when_some(test_feedback, |el, f| el.child(f));
 
@@ -6333,7 +7388,7 @@ fn render_connection_drawer(
                     )
                 })
                 .child(
-                    icon_btn("db-form-close", Icon::X, false, pal).on_click(cx.listener(
+                    icon_btn_tip("db-form-close", Icon::X, false, "关闭", None, pal).on_click(cx.listener(
                         |this, _, window, cx| {
                             this.database.close_conn_form(window, cx);
                             cx.notify();
@@ -6347,7 +7402,7 @@ fn render_connection_drawer(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
                 .child(form_body),
         )
         .child(
@@ -6519,15 +7574,15 @@ pub fn render_database_pane(
                                             .child(format!("未装 {} 驱动", driver_short_label(drv))),
                                     )
                                     .child(
-                                        v3_btn(
+                                        v3_btn_state(
                                             "hot-install-drv",
                                             if installing { "安装中" } else { "安装驱动" },
                                             Some(Icon::Download),
                                             BtnKind::Primary,
                                             false,
+                                            installing,
                                             pal,
                                         )
-                                        .when(installing, |el| el.opacity(0.55))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if !installing {
                                                 this.store_install_module(drv_install.clone(), cx);
@@ -6606,7 +7661,7 @@ pub fn render_database_pane(
                                         })),
                                     )
                                     .child(
-                                        icon_btn("db-driver-crash-close", Icon::X, false, pal)
+                                        icon_btn_tip("db-driver-crash-close", Icon::X, false, "关闭提示", None, pal)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.database.driver_crash_msg = None;
                                                 cx.notify();
@@ -6623,7 +7678,34 @@ pub fn render_database_pane(
                                 .child(body),
                         ),
                 )
-                .when(docked_insp, |el| el.child(render_row_inspector(app, false, pal, cx))),
+                .when(docked_insp, |el| {
+                    el.child(
+                        resize_divider_v(
+                            "db-insp-resize",
+                            app.is_resizing(ResizeTarget::DbRowInspector),
+                            pal,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if e.click_count >= 2 {
+                                    this.db_inspector_width = 312.0;
+                                    cx.notify();
+                                } else {
+                                    this.begin_resize(
+                                        ResizeTarget::DbRowInspector,
+                                        e.position,
+                                        this.db_inspector_width,
+                                        320.0,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        ),
+                    )
+                    .child(render_row_inspector(app, false, pal, cx))
+                }),
         )
         .when(overlay_insp, |el| el.child(render_row_inspector(app, true, pal, cx)))
         .when_some(conn_drawer, |el, d| el.child(d))
@@ -6731,7 +7813,7 @@ fn render_db_toolbar(
             .overflow_hidden()
             .child(tab_strip)
             .child(
-                icon_btn("qtab-add", Icon::Plus, false, pal).on_click(cx.listener(
+                icon_btn_tip("qtab-add", Icon::Plus, false, "新建查询标签", None, pal).on_click(cx.listener(
                     |this, _, window, cx| {
                         this.db_new_query_tab(window, cx);
                     },
@@ -6833,14 +7915,21 @@ fn render_db_toolbar(
             })),
         )
         .child(if compact {
-            icon_btn("db-tools-toggle", Icon::Layers, db.tools_menu_open || !in_query, pal)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.database.tools_menu_open = !this.database.tools_menu_open;
-                    this.database.more_menu_open = false;
-                    this.database.confirm_delete_conn_id = None;
-                    cx.notify();
-                }))
-                .into_any_element()
+            icon_btn_tip(
+                "db-tools-toggle",
+                Icon::Layers,
+                db.tools_menu_open || !in_query,
+                "数据库工具",
+                None,
+                pal,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.database.tools_menu_open = !this.database.tools_menu_open;
+                this.database.more_menu_open = false;
+                this.database.confirm_delete_conn_id = None;
+                cx.notify();
+            }))
+            .into_any_element()
         } else {
             v3_btn(
                 "db-tools-toggle",
@@ -6903,21 +7992,22 @@ fn render_db_toolbar(
                     .child(kbd_on_pri(run_mod_key, pal))
                     .child(kbd_on_pri("⏎", pal));
             }
-            el.child(run_btn.on_click(cx.listener(|this, _, _, cx| {
-                if !this.database.is_busy() {
-                    this.db_run_editor_sql(false, false, cx);
-                }
-            })))
+            el.child(run_btn.tooltip(tip("运行全部 SQL，或先选中部分 SQL 仅运行选中内容")).on_click(
+                cx.listener(|this, _, window, cx| {
+                    if !this.database.is_busy() {
+                        this.db_run_editor_sql(false, false, window, cx);
+                    }
+                }),
+            ))
         })
         .child(
-            icon_btn("db-tb-more", Icon::MoreHorizontal, db.more_menu_open, pal).on_click(
-                cx.listener(|this, _, _, cx| {
+            icon_btn_tip("db-tb-more", Icon::MoreHorizontal, db.more_menu_open, "更多操作", None, pal)
+                .on_click(cx.listener(|this, _, _, cx| {
                     this.database.more_menu_open = !this.database.more_menu_open;
                     this.database.tools_menu_open = false;
                     this.database.confirm_delete_conn_id = None;
                     cx.notify();
-                }),
-            ),
+                })),
         )
         .into_any_element()
 }
@@ -7081,6 +8171,11 @@ fn render_db_more_menu(
             .on_click(cx.listener(|this, _, _, cx| {
                 this.database.more_menu_open = false;
                 this.database.editor_expanded = !this.database.editor_expanded;
+                this.db_editor_height = if this.database.editor_expanded {
+                    288.0
+                } else {
+                    176.0
+                };
                 cx.notify();
             })),
         )
@@ -7337,15 +8432,24 @@ fn render_query_tab(
 
     let ed_height = if compact {
         px(120.0)
-    } else if db.editor_expanded {
-        px(280.0)
     } else {
-        px(168.0)
+        px(app.db_editor_height)
+    };
+    let completions = app.db_current_completions(cx);
+    let has_completions = !completions.is_empty();
+    let sel_comp_idx = if completions.is_empty() {
+        0
+    } else {
+        db.completion_selected_idx % completions.len()
     };
 
     // 1. SQL Editor Area (`.ed`: native synced line numbers via `code_editor("sql")`, brass dashed when draft)
     let editor_frame = div()
-        .key_context("DbSqlEditor")
+        .key_context(if has_completions {
+            "DbSqlEditorCompletion"
+        } else {
+            "DbSqlEditor"
+        })
         .flex_none()
         .w_full()
         .h(ed_height)
@@ -7353,8 +8457,7 @@ fn render_query_tab(
         .py(px(10.0))
         .overflow_hidden()
         .bg(pal.bg_1)
-        .border_b_1()
-        .border_color(pal.line)
+        .when(compact, |el| el.border_b_1().border_color(pal.line))
         .child(
             div()
                 .size_full()
@@ -7369,6 +8472,33 @@ fn render_query_tab(
                 })
                 .child(bare_textarea(&db.sql_input, true)),
         );
+
+    let editor_divider = (!compact).then(|| {
+        resize_divider_h(
+            "db-ed-resize",
+            app.is_resizing(ResizeTarget::DbSqlEditor),
+            pal,
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                if e.click_count >= 2 {
+                    this.db_editor_height = 176.0;
+                    this.database.editor_expanded = false;
+                    cx.notify();
+                } else {
+                    this.begin_resize(
+                        ResizeTarget::DbSqlEditor,
+                        e.position,
+                        this.db_editor_height,
+                        400.0,
+                        cx,
+                    );
+                }
+            }),
+        )
+    });
 
     // 1b. Optional Compact SQL Keyword Syntax Highlighting Preview Strip (OFF by default, toggleable in `⋯`)
     let highlight_bar = if db.show_sql_highlight_preview && !sql_text.trim().is_empty() {
@@ -7423,7 +8553,7 @@ fn render_query_tab(
                         .flex_1()
                         .min_w_0()
                         .max_h(px(64.0))
-                        .overflow_y_scroll()
+                        .overflow_y_scrollbar()
                         .font_family(mono_font_family())
                         .text_size(px(12.0))
                         .line_height(px(18.0))
@@ -7435,67 +8565,103 @@ fn render_query_tab(
         None
     };
 
-    // 1c. Cursor-Aware Schema Autocomplete Suggestion Strip (only shown when actively completing)
-    let completions = app.db_current_completions(cx);
-    let sel_comp_idx = if completions.is_empty() {
-        0
-    } else {
-        db.completion_selected_idx % completions.len()
-    };
-    let completion_bar = if !completions.is_empty() {
-        let mut bar = h_flex()
-            .flex_none()
-            .w_full()
-            .px(px(16.0))
-            .py(px(4.0))
-            .gap(px(6.0))
-            .items_center()
-            .flex_wrap()
-            .bg(pal.bg_1)
-            .border_b_1()
-            .border_color(pal.line)
-            .child(
-                h_flex()
-                    .flex_none()
-                    .gap(px(4.0))
-                    .items_center()
-                    .text_size(px(12.0))
-                    .line_height(px(16.0))
-                    .text_color(pal.text_3)
-                    .child(icon_12(Icon::Zap, pal.text_3))
-                    .child("补全"),
-            );
+    // 1c. Cursor-Anchored Floating SQL Autocomplete Popover (zero layout jump!)
+    let completion_popover = if !completions.is_empty() {
+        let cur_pos = db.sql_input.read(cx).cursor_position();
+        let popup_left = (56.0 + (cur_pos.character as f32) * 7.8).clamp(24.0, 420.0);
+        let max_top = if compact { 116.0 } else { (app.db_editor_height - 16.0).max(40.0) };
+        let popup_top = (36.0 + (cur_pos.line as f32) * 22.0).clamp(36.0, max_top);
+        let mut rows = v_flex().w_full().gap(px(1.0));
         for (ci, item) in completions.into_iter().enumerate() {
             let insert_text = item.label.clone();
             let is_sel = ci == sel_comp_idx;
-            let chip_label = if item.detail.is_empty() {
-                item.label
+            let row_bg = if is_sel {
+                pal.raise_2
             } else {
-                format!("{} · {}", item.label, item.detail)
+                Hsla::transparent_black()
             };
-            bar = bar.child(
-                chip_btn(("sql-comp", ci), chip_label, pal)
-                    .font_family(mono_font_family())
-                    .when(is_sel, |el| {
-                        el.bg(pal.raise_2)
-                            .border_color(pal.accent_border)
-                            .text_color(pal.text_1)
-                    })
+            let row_hover = if is_sel { pal.raise_2 } else { pal.raise };
+            let ic = if item.is_table {
+                Icon::Table
+            } else if item.detail == "关键字" || item.detail == "聚合函数" || item.detail == "函数" || item.detail == "排序" {
+                Icon::Code
+            } else {
+                Icon::Key
+            };
+            rows = rows.child(
+                h_flex()
+                    .id(("sql-comp", ci))
+                    .w_full()
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .gap(px(8.0))
+                    .items_center()
+                    .rounded(px(5.0))
+                    .bg(row_bg)
+                    .when(is_sel, |el| el.border_l_2().border_color(pal.accent))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(row_hover))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.db_apply_completion(&insert_text, window, cx);
-                    })),
+                    }))
+                    .child(icon_12(ic, if is_sel { pal.accent_ink } else { pal.text_3 }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono_font_family())
+                            .text_size(px(12.0))
+                            .text_color(if is_sel { pal.text_1 } else { pal.text_2 })
+                            .child(item.label),
+                    )
+                    .when(!item.detail.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.0))
+                                .text_color(pal.text_3)
+                                .child(item.detail),
+                        )
+                    }),
             );
         }
-        if !compact {
-            bar = bar.child(
-                div()
-                    .ml_auto()
-                    .text_size(px(11.0))
-                    .text_color(pal.text_3)
-                    .child("Alt+↑↓ 切换 · Alt+⏎ 插入"),
-            );
-        }
-        Some(bar)
+        Some(
+            v_flex()
+                .id("db-sql-comp-popover")
+                .absolute()
+                .top(px(popup_top))
+                .left(px(popup_left))
+                .w(px(284.0))
+                .max_w(px(340.0))
+                .p(px(4.0))
+                .gap(px(2.0))
+                .rounded(dim::RAD_CARD)
+                .bg(pal.bg_2)
+                .border_1()
+                .border_color(pal.line_2)
+                .shadow_lg()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(rows)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .mt(px(2.0))
+                        .pt(px(4.0))
+                        .px(px(8.0))
+                        .pb(px(2.0))
+                        .border_t_1()
+                        .border_color(pal.line)
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(10.5))
+                        .text_color(pal.text_3)
+                        .child("↑↓ 选择 · Tab/⏎ 插入")
+                        .child("Esc 关闭"),
+                ),
+        )
     } else {
         None
     };
@@ -7535,9 +8701,9 @@ fn render_query_tab(
             })
             .child(
                 v3_btn("db-run-first", "仅运行首条", None, BtnKind::Ghost, false, pal).on_click(
-                    cx.listener(|this, _, _, cx| {
+                    cx.listener(|this, _, window, cx| {
                         if !this.database.is_busy() {
-                            this.db_run_editor_sql(true, false, cx);
+                            this.db_run_editor_sql(true, false, window, cx);
                         }
                     }),
                 ),
@@ -7573,7 +8739,7 @@ fn render_query_tab(
                     .flex_1()
                     .min_w_0()
                     .max_h(px(72.0))
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .font_family(mono_font_family())
                     .text_size(px(12.0))
                     .line_height(px(18.0))
@@ -7581,21 +8747,20 @@ fn render_query_tab(
                     .child(msg.clone()),
             )
             .child(
-                icon_btn("db-sql-err-copy", Icon::Copy, false, pal).on_click(cx.listener(
-                    move |this, _, _, cx| {
+                icon_btn_tip("db-sql-err-copy", Icon::Copy, false, "复制错误信息", None, pal).on_click(
+                    cx.listener(move |this, _, window, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(msg_copy.clone()));
-                        this.database.status_msg = "已复制错误信息".into();
-                        cx.notify();
-                    },
-                )),
+                        this.push_toast(NotificationType::Info, "已复制错误信息", window, cx);
+                    }),
+                ),
             )
             .child(
-                icon_btn("db-sql-err-close", Icon::X, false, pal).on_click(cx.listener(
-                    |this, _, _, cx| {
+                icon_btn_tip("db-sql-err-close", Icon::X, false, "关闭错误提示", None, pal).on_click(
+                    cx.listener(|this, _, _, cx| {
                         this.database.last_sql_error = None;
                         cx.notify();
-                    },
-                )),
+                    }),
+                ),
             )
     });
 
@@ -7651,15 +8816,15 @@ fn render_query_tab(
                                 })),
                         )
                         .child(
-                            v3_btn(
+                            v3_btn_state(
                                 "db-confirm-run",
                                 if busy { "执行中" } else { "确认执行" },
                                 None,
                                 BtnKind::Danger,
                                 false,
+                                busy,
                                 pal,
                             )
-                            .when(busy, |el| el.opacity(0.5))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this.database.is_busy() {
                                     return;
@@ -7794,8 +8959,8 @@ fn render_query_tab(
                     )),
             )
             .child(
-                icon_btn("pg-prev", Icon::ChevronLeft, false, pal)
-                    .when(prev_disabled, |b| b.opacity(0.35))
+                icon_btn_tip("pg-prev", Icon::ChevronLeft, false, "上一页", None, pal)
+                    .when(prev_disabled, |b| b.opacity(0.35).cursor_default())
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.database.current_page.offset > 0 && !this.database.is_busy() {
                             this.db_page_step(-1, cx);
@@ -7803,8 +8968,8 @@ fn render_query_tab(
                     })),
             )
             .child(
-                icon_btn("pg-next", Icon::ChevronRight, false, pal)
-                    .when(next_disabled, |b| b.opacity(0.35))
+                icon_btn_tip("pg-next", Icon::ChevronRight, false, "下一页", None, pal)
+                    .when(next_disabled, |b| b.opacity(0.35).cursor_default())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if has_more && !this.database.is_busy() {
                             this.db_page_step(1, cx);
@@ -7821,12 +8986,22 @@ fn render_query_tab(
             )
         })
         .child(
-            icon_btn("db-toggle-insp", Icon::PanelRight, db.show_inspector, pal).on_click(
-                cx.listener(|this, _, _, cx| {
-                    this.database.show_inspector = !this.database.show_inspector;
-                    cx.notify();
-                }),
-            ),
+            icon_btn_tip(
+                "db-toggle-insp",
+                Icon::PanelRight,
+                db.show_inspector,
+                if db.show_inspector {
+                    "隐藏右侧行详情"
+                } else {
+                    "显示右侧行详情"
+                },
+                None,
+                pal,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.database.show_inspector = !this.database.show_inspector;
+                cx.notify();
+            })),
         );
 
     // Collapsible Filter Builder strip (actually collapses when `show_filter_bar` is toggled off)
@@ -7927,28 +9102,43 @@ fn render_query_tab(
                         .gap(px(8.0))
                         .items_center()
                         .flex_wrap()
-                        .child(
-                            v3_btn("flt-col", cur_col_label, None, BtnKind::Secondary, false, pal)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !filter_cols.is_empty() {
-                                        this.database.filter_col_idx =
-                                            (this.database.filter_col_idx + 1) % filter_cols.len();
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .child(
-                            v3_btn("flt-op", db.filter_op.label(), None, BtnKind::Secondary, false, pal)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let pos = FilterOp::ALL
-                                        .iter()
-                                        .position(|(o, _)| *o == this.database.filter_op)
-                                        .unwrap_or(0);
-                                    this.database.filter_op =
-                                        FilterOp::ALL[(pos + 1) % FilterOp::ALL.len()].0;
+                        .child({
+                            let col_items: Vec<DropdownItem<usize>> = filter_cols
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, name)| {
+                                    DropdownItem::new(idx, name.clone(), idx == db.filter_col_idx)
+                                })
+                                .collect();
+                            v3_select(
+                                "flt-col-sel",
+                                cur_col_label,
+                                col_items,
+                                pal,
+                                cx,
+                                |this, idx, _, cx| {
+                                    this.database.filter_col_idx = idx;
                                     cx.notify();
-                                })),
-                        )
+                                },
+                            )
+                        })
+                        .child({
+                            let op_items: Vec<DropdownItem<FilterOp>> = FilterOp::ALL
+                                .iter()
+                                .map(|&(op, lbl)| DropdownItem::new(op, lbl, op == db.filter_op))
+                                .collect();
+                            v3_select(
+                                "flt-op-sel",
+                                db.filter_op.label(),
+                                op_items,
+                                pal,
+                                cx,
+                                |this, op, _, cx| {
+                                    this.database.filter_op = op;
+                                    cx.notify();
+                                },
+                            )
+                        })
                         .when(
                             !matches!(db.filter_op, FilterOp::IsNull | FilterOp::IsNotNull),
                             |el| {
@@ -7963,57 +9153,7 @@ fn render_query_tab(
                         .child(
                             v3_btn("flt-apply", "添加", None, BtnKind::Primary, false, pal)
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    let Some(table_ref) = this.database.selected_table_ref() else {
-                                        this.database.status_msg = "请先在左侧选择数据表".into();
-                                        cx.notify();
-                                        return;
-                                    };
-                                    let cols: Vec<String> = this
-                                        .database
-                                        .current_table_schema()
-                                        .map(|t| t.columns.iter().map(|c| c.name.clone()).collect())
-                                        .or_else(|| {
-                                            this.database
-                                                .current_result
-                                                .as_ref()
-                                                .map(|r| r.columns.iter().map(|c| c.name.clone()).collect())
-                                        })
-                                        .unwrap_or_default();
-                                    let Some(col) = cols.get(this.database.filter_col_idx).cloned() else {
-                                        return;
-                                    };
-                                    let val =
-                                        this.database.filter_val_input.read(cx).value().to_string();
-                                    let dialect = this.database.current_dialect();
-                                    let clause = format_filter_clause(
-                                        dialect,
-                                        &col,
-                                        this.database.filter_op,
-                                        &val,
-                                    );
-                                    this.database.active_filters.push(clause);
-                                    let sql = build_filter_select_sql_sorted(
-                                        dialect,
-                                        &table_ref,
-                                        &this.database.active_filters,
-                                        this.database.sort_col.as_deref(),
-                                        this.database.sort_desc,
-                                        this.database.current_page.limit,
-                                    );
-                                    this.database
-                                        .sql_input
-                                        .update(cx, |i, cx| i.set_value(sql.clone(), window, cx));
-                                    let cid = this.database.selected_conn_id.clone();
-                                    this.database.spawn_run_sql(
-                                        cid,
-                                        sql,
-                                        Page {
-                                            limit: this.database.current_page.limit,
-                                            offset: 0,
-                                        },
-                                        false,
-                                    );
-                                    cx.notify();
+                                    this.db_apply_filter_bar(window, cx);
                                 })),
                         )
                         .when(!db.active_filters.is_empty(), |el| {
@@ -8034,21 +9174,28 @@ fn render_query_tab(
         None
     };
 
-    v_flex()
+    div()
+        .relative()
         .size_full()
         .overflow_hidden()
-        .child(editor_frame)
-        .when_some(highlight_bar, |el, b| el.child(b))
-        .when_some(completion_bar, |el, b| el.child(b))
-        .when_some(draft_bar, |el, b| el.child(b))
-        .when_some(error_bar, |el, b| el.child(b))
-        .when_some(confirm_bar, |el, b| el.child(b))
-        .child(res_header)
-        .when_some(filter_bar, |el, b| el.child(b))
-        .when(!db.staged_edits.is_empty(), |el| {
-            el.child(render_staged_bar(app, pal, cx))
-        })
-        .child(render_result_grid(app, pal, cx))
+        .child(
+            v_flex()
+                .size_full()
+                .overflow_hidden()
+                .child(editor_frame)
+                .when_some(editor_divider, |el, d| el.child(d))
+                .when_some(highlight_bar, |el, b| el.child(b))
+                .when_some(draft_bar, |el, b| el.child(b))
+                .when_some(error_bar, |el, b| el.child(b))
+                .when_some(confirm_bar, |el, b| el.child(b))
+                .child(res_header)
+                .when_some(filter_bar, |el, b| el.child(b))
+                .when(!db.staged_edits.is_empty(), |el| {
+                    el.child(render_staged_bar(app, pal, cx))
+                })
+                .child(render_result_grid(app, pal, cx)),
+        )
+        .when_some(completion_popover, |el, p| el.child(p))
         .into_any_element()
 }
 
@@ -8102,7 +9249,7 @@ fn render_staged_bar(
                         })),
                 )
                 .child(
-                    v3_btn(
+                    v3_btn_state(
                         "staged-commit",
                         if app.database.staged_needs_confirm {
                             "确认提交生产"
@@ -8116,9 +9263,9 @@ fn render_staged_bar(
                             BtnKind::Primary
                         },
                         false,
+                        commit_disabled,
                         pal,
                     )
-                    .when(commit_disabled, |el| el.opacity(0.45))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !commit_disabled {
                             let confirm = this.database.staged_needs_confirm;
@@ -8183,7 +9330,6 @@ fn render_result_grid(
     let row_count = page.rows.len();
     let col_count = page.columns.len();
     let offset = app.database.current_page.offset;
-    let can_sort = app.database.selected_table_ref().is_some();
 
     let numeric_cols: Vec<bool> = (0..col_count)
         .map(|ci| {
@@ -8196,8 +9342,20 @@ fn render_result_grid(
         })
         .collect();
 
-    let cell_min_w = if col_count > 6 { 120.0 } else { 96.0 };
-    let min_grid_w = 56.0 + (col_count as f32) * cell_min_w;
+    let col_widths: Vec<f32> = page
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(ci, col)| {
+            let numeric = numeric_cols.get(ci).copied().unwrap_or(false);
+            app.db_col_widths
+                .get(&ci)
+                .copied()
+                .filter(|w| *w >= 64.0)
+                .unwrap_or_else(|| default_db_col_width(&col.name, numeric))
+        })
+        .collect();
+    let min_grid_w: f32 = 56.0 + col_widths.iter().sum::<f32>();
 
     let mut header = h_flex()
         .flex_none()
@@ -8222,6 +9380,7 @@ fn render_result_grid(
     for (ci, col) in page.columns.iter().enumerate() {
         let sel_col = app.database.selected_col_idx == ci;
         let numeric = numeric_cols.get(ci).copied().unwrap_or(false);
+        let col_w = col_widths[ci];
         let is_sorted = app.database.sort_col.as_deref() == Some(col.name.as_str());
         let col_name_sort = col.name.clone();
         let display_col = if is_sorted {
@@ -8235,25 +9394,47 @@ fn render_result_grid(
         };
         let mut cell = div()
             .id(("gcol", ci))
-            .flex_1()
-            .min_w(px(cell_min_w))
+            .flex_none()
+            .w(px(col_w))
+            .h_full()
+            .flex()
+            .items_center()
             .px(px(8.0))
             .truncate()
             .cursor_pointer()
+            .tooltip(tip("点击按此列排序 · 拖动右缘调整列宽"))
             .when(sel_col || is_sorted, |el| el.text_color(pal.text_1))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.database.selected_col_idx = ci;
-                if can_sort && !this.database.is_busy() {
+                if !this.database.is_busy() {
                     this.db_toggle_sort_col(col_name_sort.clone(), window, cx);
                 } else {
                     cx.notify();
                 }
             }))
-            .child(display_col);
+            .child(div().w_full().truncate().child(display_col));
         if numeric {
-            cell = cell.text_right();
+            cell = cell.justify_end().text_right();
         }
-        header = header.child(cell);
+        let col_res = resize_divider_v(
+            ("db-col-res", ci),
+            app.is_resizing(ResizeTarget::DbGridColumn(ci)),
+            pal,
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                if e.click_count >= 2 {
+                    this.db_col_widths.remove(&ci);
+                    cx.notify();
+                } else {
+                    this.db_col_widths.insert(ci, col_w);
+                    this.begin_resize(ResizeTarget::DbGridColumn(ci), e.position, col_w, 400.0, cx);
+                }
+            }),
+        );
+        header = header.child(cell).child(col_res);
     }
 
     if row_count == 0 {
@@ -8262,7 +9443,7 @@ fn render_result_grid(
             .flex_1()
             .min_h_0()
             .w_full()
-            .overflow_x_scroll()
+            .overflow_x_scrollbar()
             .child(
                 v_flex()
                     .flex_1()
@@ -8292,6 +9473,15 @@ fn render_result_grid(
 
     let pal_copy = *pal;
     let numeric_cols_arc = Arc::new(numeric_cols);
+    let col_widths_arc = Arc::new(col_widths);
+    let can_edit_table = !app.database.is_effective_read_only()
+        && !app.database.effective_masking().enabled
+        && !app.database.result_fetched_masked
+        && app
+            .database
+            .current_table_schema()
+            .is_some_and(|t| t.columns.iter().filter(|c| c.primary_key).count() == 1);
+
     let list = uniform_list(
         "db-result-grid",
         row_count,
@@ -8300,7 +9490,13 @@ fn render_result_grid(
                 return Vec::new();
             };
             let selected = this.database.selected_row_idx;
+            let sel_col = this.database.selected_col_idx;
             let masking = this.database.effective_masking();
+            let inline_editing = this.database.inline_edit_active;
+            let edit_row = this.database.staged_edit_row_idx;
+            let edit_col_name = this.database.staged_edit_col.clone();
+            let view_handle = cx.entity().clone();
+
             range
                 .map(|ri| {
                     let row = &p.rows[ri];
@@ -8328,24 +9524,29 @@ fn render_result_grid(
                         .font_family(mono_font_family())
                         .text_size(px(12.0))
                         .text_color(pal_copy.text_1)
-                        .cursor_pointer()
                         .hover(move |s| s.bg(row_hover))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if this.database.selected_row_idx != Some(ri) {
-                                this.database.cancel_staged_cell_edit(window, cx);
-                            }
-                            this.database.selected_row_idx = Some(ri);
-                            this.database.refresh_inspector();
-                            this.database.show_inspector = true;
-                            cx.notify();
-                        }))
                         .child(
                             div()
+                                .id(("dgrow-idx", ri))
                                 .flex_none()
                                 .w(px(48.0))
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .justify_end()
                                 .px(px(8.0))
-                                .text_right()
                                 .text_color(pal_copy.text_3)
+                                .cursor_pointer()
+                                .tooltip(tip("点击查看右侧行详情"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if this.database.selected_row_idx != Some(ri) {
+                                        this.database.cancel_staged_cell_edit(window, cx);
+                                    }
+                                    this.database.selected_row_idx = Some(ri);
+                                    this.database.refresh_inspector();
+                                    this.database.show_inspector = true;
+                                    cx.notify();
+                                }))
                                 .child(format!("{}", offset + ri + 1)),
                         );
 
@@ -8365,31 +9566,353 @@ fn render_result_grid(
                         let is_null = matches!(display_val, DbValue::Null);
                         let numeric = numeric_cols_arc.get(ci).copied().unwrap_or(false)
                             || is_numeric_value(&display_val);
-                        let mut cell = div()
-                            .flex_1()
-                            .min_w(px(cell_min_w))
-                            .px(px(8.0))
-                            .truncate()
-                            .when(is_null, |el| el.text_color(pal_copy.text_3))
-                            .child(txt);
-                        if numeric {
-                            cell = cell.text_right();
+                        let col_w = col_widths_arc.get(ci).copied().unwrap_or(144.0);
+                        let is_active_cell = is_sel && sel_col == ci;
+                        let is_editing_cell = inline_editing
+                            && edit_row == Some(ri)
+                            && edit_col_name.as_deref() == Some(col_name);
+
+                        if is_editing_cell {
+                            r = r.child(
+                                div()
+                                    .flex_none()
+                                    .w(px(col_w))
+                                    .px(px(2.0))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .child(v3_input_sm(
+                                        &this.database.staged_edit_input,
+                                        pal_copy.bg_0,
+                                        true,
+                                    )),
+                            );
+                            continue;
                         }
-                        r = r.child(cell);
+
+                        let cell_txt_copy = txt.clone();
+                        let col_name_owned = col_name.to_string();
+                        let raw_val_for_filter = raw_val.clone();
+                        let view_ctx = view_handle.clone();
+
+                        let mut cell = div()
+                            .id(("dgcell", ri * 256 + ci))
+                            .flex_none()
+                            .w(px(col_w))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .px(px(8.0))
+                            .cursor_pointer()
+                            .when(is_active_cell, |el| {
+                                el.bg(pal_copy.accent_selection)
+                                    .border_1()
+                                    .border_color(pal_copy.accent)
+                            })
+                            .when(is_null, |el| el.text_color(pal_copy.text_3))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    let row_changed = this.database.selected_row_idx != Some(ri);
+                                    if row_changed || this.database.selected_col_idx != ci {
+                                        this.database.cancel_staged_cell_edit(window, cx);
+                                    }
+                                    this.database.selected_row_idx = Some(ri);
+                                    this.database.selected_col_idx = ci;
+                                    this.database.refresh_inspector();
+                                    if e.click_count >= 2 {
+                                        this.db_begin_inline_cell_edit(ri, ci, window, cx);
+                                    } else {
+                                        window.focus(&this.database.grid_focus);
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(div().w_full().truncate().child(txt));
+                        if numeric {
+                            cell = cell.justify_end().text_right();
+                        }
+
+                        r = r.child(with_context_menu(
+                            ("dg-cell-ctx", ri * 256 + ci),
+                            cell,
+                            move |menu, _window, _cx| {
+                                let v1 = view_ctx.clone();
+                                let v2 = view_ctx.clone();
+                                let v3 = view_ctx.clone();
+                                let v4 = view_ctx.clone();
+                                let v5 = view_ctx.clone();
+                                let v6 = view_ctx.clone();
+                                let v7 = view_ctx.clone();
+                                let copy_s = cell_txt_copy.clone();
+                                let col_f = col_name_owned.clone();
+                                let val_f = raw_val_for_filter.clone();
+                                menu.item(PopupMenuItem::new("复制单元格值").on_click(
+                                    move |_, window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_s.clone(),
+                                        ));
+                                        v1.update(cx, |this, cx| {
+                                            this.push_toast(
+                                                NotificationType::Info,
+                                                "已复制单元格值",
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                ))
+                                .item(PopupMenuItem::new("复制整行为 JSON").on_click(
+                                    move |_, window, cx| {
+                                        v2.update(cx, |this, cx| {
+                                            if let Some(p) = &this.database.current_result
+                                                && let Some(rw) = p.rows.get(ri)
+                                            {
+                                                let mask = this.database.effective_masking();
+                                                let mut obj = serde_json::Map::new();
+                                                for (k, c) in p.columns.iter().enumerate() {
+                                                    let v = rw.get(k).unwrap_or(&DbValue::Null);
+                                                    let dv = if mask.enabled {
+                                                        mask.mask_for_display(&c.name, v)
+                                                    } else {
+                                                        v.clone()
+                                                    };
+                                                    let jv = match dv {
+                                                        DbValue::Null => serde_json::Value::Null,
+                                                        DbValue::Bool(b) => serde_json::Value::Bool(b),
+                                                        DbValue::Int64(n) => serde_json::json!(n),
+                                                        DbValue::UInt64(n) => serde_json::json!(n),
+                                                        DbValue::Float64(f) => serde_json::json!(f),
+                                                        other => serde_json::Value::String(
+                                                            other.to_display_string(),
+                                                        ),
+                                                    };
+                                                    obj.insert(c.name.clone(), jv);
+                                                }
+                                                if let Ok(json_s) = serde_json::to_string_pretty(
+                                                    &serde_json::Value::Object(obj),
+                                                ) {
+                                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                                        json_s,
+                                                    ));
+                                                    this.push_toast(
+                                                        NotificationType::Info,
+                                                        "已复制整行为 JSON",
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            }
+                                        });
+                                    },
+                                ))
+                                .item(PopupMenuItem::new("复制整行为 INSERT").on_click(
+                                    move |_, window, cx| {
+                                        v3.update(cx, |this, cx| {
+                                            if let Some(p) = &this.database.current_result
+                                                && let Some(rw) = p.rows.get(ri)
+                                            {
+                                                let mask = this.database.effective_masking();
+                                                let cols: Vec<String> = p
+                                                    .columns
+                                                    .iter()
+                                                    .map(|c| c.name.clone())
+                                                    .collect();
+                                                let row_vals: Vec<DbValue> = rw
+                                                    .iter()
+                                                    .enumerate()
+                                                    .map(|(k, v)| {
+                                                        let cn = cols
+                                                            .get(k)
+                                                            .map(|s| s.as_str())
+                                                            .unwrap_or("");
+                                                        if mask.enabled {
+                                                            mask.mask_for_display(cn, v)
+                                                        } else {
+                                                            v.clone()
+                                                        }
+                                                    })
+                                                    .collect();
+                                                let tbl = this
+                                                    .database
+                                                    .selected_table_ref()
+                                                    .unwrap_or_else(|| "table_name".into());
+                                                let sql = copy_as_insert(
+                                                    this.database.current_dialect(),
+                                                    &tbl,
+                                                    &cols,
+                                                    &[row_vals],
+                                                );
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    sql,
+                                                ));
+                                                this.push_toast(
+                                                    NotificationType::Info,
+                                                    "已复制整行为 INSERT 语句",
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        });
+                                    },
+                                ))
+                                .item(PopupMenuItem::new("按此值筛选").on_click(
+                                    move |_, window, cx| {
+                                        let (c, v) = (col_f.clone(), val_f.clone());
+                                        v4.update(cx, |this, cx| {
+                                            let Some(tref) = this.database.selected_table_ref() else {
+                                                this.push_toast(
+                                                    NotificationType::Info,
+                                                    "请先从左侧选择数据表后再筛选",
+                                                    window,
+                                                    cx,
+                                                );
+                                                return;
+                                            };
+                                            let d = this.database.current_dialect();
+                                            let clause = if matches!(v, DbValue::Null) {
+                                                format!("{} IS NULL", d.quote_ident(&c))
+                                            } else {
+                                                format!("{} = {}", d.quote_ident(&c), d.literal(&v))
+                                            };
+                                            this.database.show_filter_bar = true;
+                                            this.db_add_filter_clause(tref, clause, window, cx);
+                                        });
+                                    },
+                                ))
+                                .separator()
+                                .item(
+                                    PopupMenuItem::new("编辑单元格")
+                                        .disabled(!can_edit_table)
+                                        .on_click(move |_, window, cx| {
+                                            v5.update(cx, |this, cx| {
+                                                this.db_begin_inline_cell_edit(ri, ci, window, cx);
+                                            });
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new("设为 NULL")
+                                        .disabled(!can_edit_table)
+                                        .on_click(move |_, window, cx| {
+                                            v6.update(cx, |this, cx| {
+                                                this.db_begin_inline_cell_edit(ri, ci, window, cx);
+                                                if this.database.staged_edit_col.is_some() {
+                                                    this.database.staged_edit_input.update(
+                                                        cx,
+                                                        |i, cx| i.set_value("NULL", window, cx),
+                                                    );
+                                                    this.db_stage_cell_edit(window, cx);
+                                                }
+                                            });
+                                        }),
+                                )
+                                .separator()
+                                .item(PopupMenuItem::new("在右侧查看行详情").on_click(
+                                    move |_, _, cx| {
+                                        v7.update(cx, |this, cx| {
+                                            this.database.selected_row_idx = Some(ri);
+                                            this.database.selected_col_idx = ci;
+                                            this.database.refresh_inspector();
+                                            this.database.show_inspector = true;
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                            },
+                        ));
                     }
                     r
                 })
                 .collect::<Vec<_>>()
         }),
     )
+    .track_scroll(app.database.grid_scroll.clone())
     .size_full();
 
     h_flex()
         .id("db-grid-hscroll")
+        .track_focus(&app.database.grid_focus)
+        .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
+            let Some(p) = &this.database.current_result else {
+                return;
+            };
+            let rc = p.rows.len();
+            let cc = p.columns.len();
+            if rc == 0 || cc == 0 {
+                return;
+            }
+            let key = e.keystroke.key.as_str();
+            let cmd = e.keystroke.modifiers.platform || e.keystroke.modifiers.control;
+            if cmd && key.eq_ignore_ascii_case("c") {
+                if let Some(ri) = this.database.selected_row_idx
+                    && let Some(row) = p.rows.get(ri)
+                {
+                    let ci = this.database.selected_col_idx.min(cc.saturating_sub(1));
+                    let raw = row.get(ci).unwrap_or(&DbValue::Null);
+                    let cname = p.columns.get(ci).map(|c| c.name.as_str()).unwrap_or("");
+                    let mask = this.database.effective_masking();
+                    let dv = if mask.enabled {
+                        mask.mask_for_display(cname, raw)
+                    } else {
+                        raw.clone()
+                    };
+                    cx.write_to_clipboard(ClipboardItem::new_string(dv.to_display_string()));
+                    this.push_toast(NotificationType::Info, "已复制单元格值", window, cx);
+                    cx.stop_propagation();
+                }
+                return;
+            }
+            match key {
+                "up" => {
+                    let cur = this.database.selected_row_idx.unwrap_or(0);
+                    let next = cur.saturating_sub(1);
+                    this.database.selected_row_idx = Some(next);
+                    this.database.grid_scroll.scroll_to_item(next, ScrollStrategy::Center);
+                    this.database.refresh_inspector();
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "down" => {
+                    let cur = this.database.selected_row_idx.unwrap_or(0);
+                    let next = (cur + 1).min(rc - 1);
+                    this.database.selected_row_idx = Some(next);
+                    this.database.grid_scroll.scroll_to_item(next, ScrollStrategy::Center);
+                    this.database.refresh_inspector();
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "left" => {
+                    this.database.selected_col_idx =
+                        this.database.selected_col_idx.saturating_sub(1);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "right" => {
+                    this.database.selected_col_idx =
+                        (this.database.selected_col_idx + 1).min(cc - 1);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "enter" | "f2" => {
+                    if let Some(ri) = this.database.selected_row_idx {
+                        let ci = this.database.selected_col_idx.min(cc - 1);
+                        this.db_begin_inline_cell_edit(ri, ci, window, cx);
+                        cx.stop_propagation();
+                    }
+                }
+                "escape" if this.database.inline_edit_active => {
+                    this.database.cancel_staged_cell_edit(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                _ => {}
+            }
+        }))
         .flex_1()
         .min_h_0()
         .w_full()
-        .overflow_x_scroll()
+        .overflow_x_scrollbar()
         .child(
             v_flex()
                 .flex_1()
@@ -8397,7 +9920,16 @@ fn render_result_grid(
                 .h_full()
                 .overflow_hidden()
                 .child(header)
-                .child(v_flex().flex_1().min_h_0().w_full().overflow_hidden().child(list)),
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(list)
+                        .vertical_scrollbar(&app.database.grid_scroll),
+                ),
         )
         .into_any_element()
 }
@@ -8531,40 +10063,51 @@ fn render_row_inspector(
                             )
                         })
                         .child(
-                            icon_btn(("copy-cell", i), Icon::Copy, false, pal).on_click(
-                                cx.listener(move |this, _, _, cx| {
+                            icon_btn_tip(("copy-cell", i), Icon::Copy, false, "复制字段值", None, pal)
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         copy_val.clone(),
                                     ));
-                                    this.database.status_msg = "已复制字段值".into();
-                                    cx.notify();
-                                }),
-                            ),
+                                    this.push_toast(
+                                        NotificationType::Info,
+                                        "已复制字段值",
+                                        window,
+                                        cx,
+                                    );
+                                })),
                         )
                         .when(edit_allowed, |el| {
                             el.child(
-                                icon_btn(("edit-cell", i), Icon::Pencil, editing_this, pal)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        let Some(row_idx) = this.database.selected_row_idx else {
-                                            return;
-                                        };
-                                        let pk_val = pk_name_cl.as_deref().and_then(|pk_col| {
-                                            let p = this.database.current_result.as_ref()?;
-                                            let pk_i = p
-                                                .columns
-                                                .iter()
-                                                .position(|c| c.name.eq_ignore_ascii_case(pk_col))?;
-                                            p.rows.get(row_idx)?.get(pk_i).cloned()
-                                        });
-                                        this.database.staged_edit_col = Some(col_for_edit.clone());
-                                        this.database.staged_edit_row_idx = Some(row_idx);
-                                        this.database.staged_edit_pk = pk_val;
-                                        this.database.staged_edit_input.update(cx, |inp, cx| {
-                                            inp.set_value(cur_val_for_edit.clone(), window, cx);
-                                            inp.focus(window, cx);
-                                        });
-                                        cx.notify();
-                                    })),
+                                icon_btn_tip(
+                                    ("edit-cell", i),
+                                    Icon::Pencil,
+                                    editing_this,
+                                    "编辑字段值",
+                                    None,
+                                    pal,
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let Some(row_idx) = this.database.selected_row_idx else {
+                                        return;
+                                    };
+                                    let pk_val = pk_name_cl.as_deref().and_then(|pk_col| {
+                                        let p = this.database.current_result.as_ref()?;
+                                        let pk_i = p
+                                            .columns
+                                            .iter()
+                                            .position(|c| c.name.eq_ignore_ascii_case(pk_col))?;
+                                        p.rows.get(row_idx)?.get(pk_i).cloned()
+                                    });
+                                    this.database.staged_edit_col = Some(col_for_edit.clone());
+                                    this.database.staged_edit_row_idx = Some(row_idx);
+                                    this.database.staged_edit_pk = pk_val;
+                                    this.database.inline_edit_active = false;
+                                    this.database.staged_edit_input.update(cx, |inp, cx| {
+                                        inp.set_value(cur_val_for_edit.clone(), window, cx);
+                                        inp.focus(window, cx);
+                                    });
+                                    cx.notify();
+                                })),
                             )
                         }),
                 );
@@ -8745,12 +10288,11 @@ fn render_row_inspector(
                                 })),
                         )
                         .child(
-                            icon_btn(("stage-cancel", i), Icon::X, false, pal).on_click(
-                                cx.listener(|this, _, window, cx| {
+                            icon_btn_tip(("stage-cancel", i), Icon::X, false, "取消编辑", None, pal)
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.database.cancel_staged_cell_edit(window, cx);
                                     cx.notify();
-                                }),
-                            ),
+                                })),
                         ),
                 );
             }
@@ -8761,10 +10303,13 @@ fn render_row_inspector(
 
     let mut panel = v_flex()
         .flex_none()
-        .w(dim::INSPECTOR_W)
+        .w(if overlay {
+            dim::INSPECTOR_W
+        } else {
+            px(app.db_inspector_width)
+        })
         .max_w_full()
-        .border_l_1()
-        .border_color(pal.line)
+        .when(overlay, |el| el.border_l_1().border_color(pal.line))
         .overflow_hidden();
     if overlay {
         panel = panel
@@ -8816,12 +10361,12 @@ fn render_row_inspector(
                     el.child(div().flex_1())
                 })
                 .child(
-                    icon_btn("insp-close", Icon::X, false, pal).on_click(cx.listener(
-                        |this, _, _, cx| {
+                    icon_btn_tip("insp-close", Icon::X, false, "关闭行详情", None, pal).on_click(
+                        cx.listener(|this, _, _, cx| {
                             this.database.show_inspector = false;
                             cx.notify();
-                        },
-                    )),
+                        }),
+                    ),
                 ),
         )
         .child(
@@ -8830,7 +10375,7 @@ fn render_row_inspector(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
                 .child(body),
         );
 
@@ -8945,7 +10490,8 @@ fn render_designer_tab(
                     })),
                 )
                 .child(
-                    icon_btn(("des-del", i), Icon::Trash, false, pal).on_click(cx.listener(
+                    icon_btn_tip(("des-del", i), Icon::Trash, false, "移除此列", None, pal)
+                        .on_click(cx.listener(
                         move |this, _, _, cx| {
                             if let Some(t) = &mut this.database.designer_table
                                 && t.columns.len() > 1
@@ -9096,7 +10642,7 @@ fn render_designer_tab(
                         .bg(pal.bg_2)
                         .border_1()
                         .border_color(pal.line)
-                        .overflow_y_scroll()
+                        .overflow_y_scrollbar()
                         .child(cols_list),
                 )
                 .child(
@@ -9266,47 +10812,61 @@ fn render_diff_tab(
                 .gap(px(8.0))
                 .items_center()
                 .flex_wrap()
-                .child(
-                    v3_btn("diff-src", src_label, None, BtnKind::Secondary, false, pal).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            let ids: Vec<String> = this
-                                .database
-                                .connections
-                                .iter()
-                                .map(|c| c.config.id.clone())
-                                .collect();
-                            if !ids.is_empty() {
-                                let cur = this.database.diff_source_conn_id.as_deref().unwrap_or("");
-                                let pos = ids.iter().position(|x| x == cur).unwrap_or(0);
-                                this.database.diff_source_conn_id =
-                                    Some(ids[(pos + 1) % ids.len()].clone());
-                                this.database.recompute_structure_diff();
-                                cx.notify();
-                            }
-                        }),
-                    ),
-                )
+                .child({
+                    let cur_src = db.diff_source_conn_id.clone().unwrap_or_default();
+                    let conn_items: Vec<DropdownItem<String>> = db
+                        .connections
+                        .iter()
+                        .map(|c| {
+                            DropdownItem::new(
+                                c.config.id.clone(),
+                                c.config.name.clone(),
+                                c.config.id == cur_src,
+                            )
+                            .meta(driver_short_label(&c.config.driver_id))
+                        })
+                        .collect();
+                    v3_select(
+                        "diff-src-sel",
+                        src_label,
+                        conn_items,
+                        pal,
+                        cx,
+                        |this, picked, _, cx| {
+                            this.database.diff_source_conn_id = Some(picked);
+                            this.database.recompute_structure_diff();
+                            cx.notify();
+                        },
+                    )
+                })
                 .child(icon_14(Icon::ArrowRight, pal.text_3))
-                .child(
-                    v3_btn("diff-tgt", tgt_label, None, BtnKind::Secondary, false, pal).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            let ids: Vec<String> = this
-                                .database
-                                .connections
-                                .iter()
-                                .map(|c| c.config.id.clone())
-                                .collect();
-                            if !ids.is_empty() {
-                                let cur = this.database.diff_target_conn_id.as_deref().unwrap_or("");
-                                let pos = ids.iter().position(|x| x == cur).unwrap_or(0);
-                                this.database.diff_target_conn_id =
-                                    Some(ids[(pos + 1) % ids.len()].clone());
-                                this.database.recompute_structure_diff();
-                                cx.notify();
-                            }
-                        }),
-                    ),
-                )
+                .child({
+                    let cur_tgt = db.diff_target_conn_id.clone().unwrap_or_default();
+                    let conn_items: Vec<DropdownItem<String>> = db
+                        .connections
+                        .iter()
+                        .map(|c| {
+                            DropdownItem::new(
+                                c.config.id.clone(),
+                                c.config.name.clone(),
+                                c.config.id == cur_tgt,
+                            )
+                            .meta(driver_short_label(&c.config.driver_id))
+                        })
+                        .collect();
+                    v3_select(
+                        "diff-tgt-sel",
+                        tgt_label,
+                        conn_items,
+                        pal,
+                        cx,
+                        |this, picked, _, cx| {
+                            this.database.diff_target_conn_id = Some(picked);
+                            this.database.recompute_structure_diff();
+                            cx.notify();
+                        },
+                    )
+                })
                 .when_some(env_badge(tgt_env, pal), |el, b| el.child(b))
                 .child(
                     v3_btn("diff-run", "对比", None, BtnKind::Primary, false, pal).on_click(
@@ -9419,7 +10979,7 @@ fn render_diff_tab(
                 .bg(pal.bg_2)
                 .border_1()
                 .border_color(pal.line)
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
                 .child(summary),
         )
         .child(
@@ -9672,119 +11232,123 @@ fn render_data_diff_tab(
                 .gap(px(8.0))
                 .items_center()
                 .flex_wrap()
-                .child(
-                    v3_btn("ddiff-src", src_label, None, BtnKind::Secondary, false, pal).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            let ids: Vec<String> = this
-                                .database
-                                .connections
-                                .iter()
-                                .map(|c| c.config.id.clone())
-                                .collect();
-                            if !ids.is_empty() {
-                                let cur = this
-                                    .database
-                                    .data_diff_source_conn_id
-                                    .as_deref()
-                                    .unwrap_or("");
-                                let pos = ids.iter().position(|x| x == cur).unwrap_or(0);
-                                this.database.data_diff_source_conn_id =
-                                    Some(ids[(pos + 1) % ids.len()].clone());
-                                cx.notify();
-                            }
-                        }),
-                    ),
-                )
-                .child(table_input(&db.data_diff_source_table_input))
-                .when(!src_tables.is_empty(), |el| {
-                    let tbls = src_tables.clone();
-                    el.child(
-                        icon_btn("ddiff-src-tbl-pick", Icon::Table, false, pal).on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                let cur = this
-                                    .database
-                                    .data_diff_source_table_input
-                                    .read(cx)
-                                    .value()
-                                    .trim()
-                                    .to_owned();
-                                let pos = tbls
-                                    .iter()
-                                    .position(|t| t.eq_ignore_ascii_case(&cur))
-                                    .map(|p| (p + 1) % tbls.len())
-                                    .unwrap_or(0);
-                                let next = tbls[pos].clone();
-                                this.database
-                                    .data_diff_source_table_input
-                                    .update(cx, |i, cx| i.set_value(next.clone(), window, cx));
-                                if this
-                                    .database
-                                    .data_diff_target_table_input
-                                    .read(cx)
-                                    .value()
-                                    .trim()
-                                    .is_empty()
-                                {
-                                    this.database
-                                        .data_diff_target_table_input
-                                        .update(cx, |i, cx| i.set_value(next, window, cx));
-                                }
-                                cx.notify();
-                            }),
-                        ),
+                .child({
+                    let cur = db.data_diff_source_conn_id.clone().unwrap_or_default();
+                    let conn_items: Vec<DropdownItem<String>> = db
+                        .connections
+                        .iter()
+                        .map(|c| {
+                            DropdownItem::new(
+                                c.config.id.clone(),
+                                c.config.name.clone(),
+                                c.config.id == cur,
+                            )
+                            .meta(driver_short_label(&c.config.driver_id))
+                        })
+                        .collect();
+                    v3_select(
+                        "ddiff-src-sel",
+                        src_label,
+                        conn_items,
+                        pal,
+                        cx,
+                        |this, picked, _, cx| {
+                            this.database.data_diff_source_conn_id = Some(picked);
+                            cx.notify();
+                        },
                     )
                 })
-                .child(icon_14(Icon::ArrowRight, pal.text_3))
-                .child(
-                    v3_btn("ddiff-tgt", tgt_label, None, BtnKind::Secondary, false, pal).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            let ids: Vec<String> = this
+                .child(table_input(&db.data_diff_source_table_input))
+                .when(!src_tables.is_empty(), |el| {
+                    let cur_t = db
+                        .data_diff_source_table_input
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .to_owned();
+                    let tbl_items: Vec<DropdownItem<String>> = src_tables
+                        .iter()
+                        .map(|t| DropdownItem::new(t.clone(), t.clone(), t.eq_ignore_ascii_case(&cur_t)))
+                        .collect();
+                    el.child(v3_select(
+                        "ddiff-src-tbl-sel",
+                        "选表",
+                        tbl_items,
+                        pal,
+                        cx,
+                        |this, next, window, cx| {
+                            this.database
+                                .data_diff_source_table_input
+                                .update(cx, |i, cx| i.set_value(next.clone(), window, cx));
+                            if this
                                 .database
-                                .connections
-                                .iter()
-                                .map(|c| c.config.id.clone())
-                                .collect();
-                            if !ids.is_empty() {
-                                let cur = this
-                                    .database
-                                    .data_diff_target_conn_id
-                                    .as_deref()
-                                    .unwrap_or("");
-                                let pos = ids.iter().position(|x| x == cur).unwrap_or(0);
-                                this.database.data_diff_target_conn_id =
-                                    Some(ids[(pos + 1) % ids.len()].clone());
-                                cx.notify();
-                            }
-                        }),
-                    ),
-                )
-                .when_some(env_badge(data_diff_tgt_env, pal), |el, b| el.child(b))
-                .child(table_input(&db.data_diff_target_table_input))
-                .when(!tgt_tables.is_empty(), |el| {
-                    let tbls = tgt_tables.clone();
-                    el.child(
-                        icon_btn("ddiff-tgt-tbl-pick", Icon::Table, false, pal).on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                let cur = this
-                                    .database
-                                    .data_diff_target_table_input
-                                    .read(cx)
-                                    .value()
-                                    .trim()
-                                    .to_owned();
-                                let pos = tbls
-                                    .iter()
-                                    .position(|t| t.eq_ignore_ascii_case(&cur))
-                                    .map(|p| (p + 1) % tbls.len())
-                                    .unwrap_or(0);
-                                let next = tbls[pos].clone();
+                                .data_diff_target_table_input
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .is_empty()
+                            {
                                 this.database
                                     .data_diff_target_table_input
                                     .update(cx, |i, cx| i.set_value(next, window, cx));
-                                cx.notify();
-                            }),
-                        ),
+                            }
+                            cx.notify();
+                        },
+                    ))
+                })
+                .child(icon_14(Icon::ArrowRight, pal.text_3))
+                .child({
+                    let cur = db.data_diff_target_conn_id.clone().unwrap_or_default();
+                    let conn_items: Vec<DropdownItem<String>> = db
+                        .connections
+                        .iter()
+                        .map(|c| {
+                            DropdownItem::new(
+                                c.config.id.clone(),
+                                c.config.name.clone(),
+                                c.config.id == cur,
+                            )
+                            .meta(driver_short_label(&c.config.driver_id))
+                        })
+                        .collect();
+                    v3_select(
+                        "ddiff-tgt-sel",
+                        tgt_label,
+                        conn_items,
+                        pal,
+                        cx,
+                        |this, picked, _, cx| {
+                            this.database.data_diff_target_conn_id = Some(picked);
+                            cx.notify();
+                        },
                     )
+                })
+                .when_some(env_badge(data_diff_tgt_env, pal), |el, b| el.child(b))
+                .child(table_input(&db.data_diff_target_table_input))
+                .when(!tgt_tables.is_empty(), |el| {
+                    let cur_t = db
+                        .data_diff_target_table_input
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .to_owned();
+                    let tbl_items: Vec<DropdownItem<String>> = tgt_tables
+                        .iter()
+                        .map(|t| DropdownItem::new(t.clone(), t.clone(), t.eq_ignore_ascii_case(&cur_t)))
+                        .collect();
+                    el.child(v3_select(
+                        "ddiff-tgt-tbl-sel",
+                        "选表",
+                        tbl_items,
+                        pal,
+                        cx,
+                        |this, next, window, cx| {
+                            this.database
+                                .data_diff_target_table_input
+                                .update(cx, |i, cx| i.set_value(next, window, cx));
+                            cx.notify();
+                        },
+                    ))
                 })
                 .child(
                     v3_btn(
@@ -10166,7 +11730,7 @@ fn render_data_transfer_tab(
         .id("db-transfer-scroll")
         .size_full()
         .min_h_0()
-        .overflow_y_scroll()
+        .overflow_y_scrollbar()
         .child(
             v_flex()
                 .w_full()
@@ -10212,68 +11776,75 @@ fn render_data_transfer_tab(
                                 .text_color(pal.text_3)
                                 .child("来源"),
                         )
-                        .child(
-                            v3_btn("xfer-src-conn", src_label, Some(Icon::Database), BtnKind::Secondary, false, pal)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let ids: Vec<String> = this
-                                        .database
-                                        .connections
-                                        .iter()
-                                        .map(|c| c.config.id.clone())
-                                        .collect();
-                                    if !ids.is_empty() {
-                                        let cur = this
-                                            .database
-                                            .transfer_source_conn_id
-                                            .as_deref()
-                                            .unwrap_or("");
-                                        let pos = ids.iter().position(|x| x == cur).unwrap_or(0);
-                                        this.database.transfer_source_conn_id =
-                                            Some(ids[(pos + 1) % ids.len()].clone());
-                                        cx.notify();
-                                    }
-                                })),
-                        )
+                        .child({
+                            let cur = db.transfer_source_conn_id.clone().unwrap_or_default();
+                            let conn_items: Vec<DropdownItem<String>> = db
+                                .connections
+                                .iter()
+                                .map(|c| {
+                                    DropdownItem::new(
+                                        c.config.id.clone(),
+                                        c.config.name.clone(),
+                                        c.config.id == cur,
+                                    )
+                                    .meta(driver_short_label(&c.config.driver_id))
+                                })
+                                .collect();
+                            v3_select(
+                                "xfer-src-conn-sel",
+                                src_label,
+                                conn_items,
+                                pal,
+                                cx,
+                                |this, picked, _, cx| {
+                                    this.database.transfer_source_conn_id = Some(picked);
+                                    cx.notify();
+                                },
+                            )
+                        })
                         .child(table_input(&db.transfer_source_table_input))
                         .when(!src_tables.is_empty(), |el| {
-                            let tbls = src_tables.clone();
-                            el.child(
-                                icon_btn("xfer-src-tbl-pick", Icon::Table, false, pal).on_click(
-                                    cx.listener(move |this, _, window, cx| {
-                                        let cur = this
-                                            .database
-                                            .transfer_source_table_input
-                                            .read(cx)
-                                            .value()
-                                            .trim()
-                                            .to_owned();
-                                        let pos = tbls
-                                            .iter()
-                                            .position(|t| t.eq_ignore_ascii_case(&cur))
-                                            .map(|p| (p + 1) % tbls.len())
-                                            .unwrap_or(0);
-                                        let next = tbls[pos].clone();
+                            let cur_t = db
+                                .transfer_source_table_input
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .to_owned();
+                            let tbl_items: Vec<DropdownItem<String>> = src_tables
+                                .iter()
+                                .map(|t| {
+                                    DropdownItem::new(
+                                        t.clone(),
+                                        t.clone(),
+                                        t.eq_ignore_ascii_case(&cur_t),
+                                    )
+                                })
+                                .collect();
+                            el.child(v3_select(
+                                "xfer-src-tbl-sel",
+                                "选表",
+                                tbl_items,
+                                pal,
+                                cx,
+                                |this, next, window, cx| {
+                                    this.database
+                                        .transfer_source_table_input
+                                        .update(cx, |i, cx| i.set_value(next.clone(), window, cx));
+                                    if this
+                                        .database
+                                        .transfer_target_table_input
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .is_empty()
+                                    {
                                         this.database
-                                            .transfer_source_table_input
-                                            .update(cx, |i, cx| {
-                                                i.set_value(next.clone(), window, cx)
-                                            });
-                                        if this
-                                            .database
                                             .transfer_target_table_input
-                                            .read(cx)
-                                            .value()
-                                            .trim()
-                                            .is_empty()
-                                        {
-                                            this.database
-                                                .transfer_target_table_input
-                                                .update(cx, |i, cx| i.set_value(next, window, cx));
-                                        }
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
+                                            .update(cx, |i, cx| i.set_value(next, window, cx));
+                                    }
+                                    cx.notify();
+                                },
+                            ))
                         }),
                 )
                 .child(
@@ -10288,56 +11859,65 @@ fn render_data_transfer_tab(
                                 .text_color(pal.text_3)
                                 .child("目标"),
                         )
-                        .child(
-                            v3_btn("xfer-tgt-conn", tgt_label, Some(Icon::Database), BtnKind::Secondary, false, pal)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let ids: Vec<String> = this
-                                        .database
-                                        .connections
-                                        .iter()
-                                        .map(|c| c.config.id.clone())
-                                        .collect();
-                                    if !ids.is_empty() {
-                                        let cur = this
-                                            .database
-                                            .transfer_target_conn_id
-                                            .as_deref()
-                                            .unwrap_or("");
-                                        let pos = ids.iter().position(|x| x == cur).unwrap_or(0);
-                                        this.database.transfer_target_conn_id =
-                                            Some(ids[(pos + 1) % ids.len()].clone());
-                                        this.database.transfer_needs_confirm = false;
-                                        cx.notify();
-                                    }
-                                })),
-                        )
+                        .child({
+                            let cur = db.transfer_target_conn_id.clone().unwrap_or_default();
+                            let conn_items: Vec<DropdownItem<String>> = db
+                                .connections
+                                .iter()
+                                .map(|c| {
+                                    DropdownItem::new(
+                                        c.config.id.clone(),
+                                        c.config.name.clone(),
+                                        c.config.id == cur,
+                                    )
+                                    .meta(driver_short_label(&c.config.driver_id))
+                                })
+                                .collect();
+                            v3_select(
+                                "xfer-tgt-conn-sel",
+                                tgt_label,
+                                conn_items,
+                                pal,
+                                cx,
+                                |this, picked, _, cx| {
+                                    this.database.transfer_target_conn_id = Some(picked);
+                                    this.database.transfer_needs_confirm = false;
+                                    cx.notify();
+                                },
+                            )
+                        })
                         .when_some(env_badge(tgt_env, pal), |el, badge| el.child(badge))
                         .child(table_input(&db.transfer_target_table_input))
                         .when(!tgt_tables.is_empty(), |el| {
-                            let tbls = tgt_tables.clone();
-                            el.child(
-                                icon_btn("xfer-tgt-tbl-pick", Icon::Table, false, pal).on_click(
-                                    cx.listener(move |this, _, window, cx| {
-                                        let cur = this
-                                            .database
-                                            .transfer_target_table_input
-                                            .read(cx)
-                                            .value()
-                                            .trim()
-                                            .to_owned();
-                                        let pos = tbls
-                                            .iter()
-                                            .position(|t| t.eq_ignore_ascii_case(&cur))
-                                            .map(|p| (p + 1) % tbls.len())
-                                            .unwrap_or(0);
-                                        let next = tbls[pos].clone();
-                                        this.database
-                                            .transfer_target_table_input
-                                            .update(cx, |i, cx| i.set_value(next, window, cx));
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
+                            let cur_t = db
+                                .transfer_target_table_input
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .to_owned();
+                            let tbl_items: Vec<DropdownItem<String>> = tgt_tables
+                                .iter()
+                                .map(|t| {
+                                    DropdownItem::new(
+                                        t.clone(),
+                                        t.clone(),
+                                        t.eq_ignore_ascii_case(&cur_t),
+                                    )
+                                })
+                                .collect();
+                            el.child(v3_select(
+                                "xfer-tgt-tbl-sel",
+                                "选表",
+                                tbl_items,
+                                pal,
+                                cx,
+                                |this, next, window, cx| {
+                                    this.database
+                                        .transfer_target_table_input
+                                        .update(cx, |i, cx| i.set_value(next, window, cx));
+                                    cx.notify();
+                                },
+                            ))
                         }),
                 )
                 .child(
@@ -10641,7 +12221,7 @@ fn render_er_tab(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
                 .child(nodes),
         )
         .when(!graph.edges.is_empty(), |el| {
@@ -10670,7 +12250,7 @@ fn render_er_tab(
                             .flex_1()
                             .min_h_0()
                             .w_full()
-                            .overflow_y_scroll()
+                            .overflow_y_scrollbar()
                             .child(edges),
                     ),
             )
@@ -10843,49 +12423,52 @@ fn render_faker_export_tab(
                                 .child("测试数据生成"),
                         )
                         .child(div().flex_1())
-                        .child(
-                            v3_btn(
-                                "fk-rows",
+                        .child({
+                            let row_items = vec![
+                                DropdownItem::new(10usize, "10 行", db.faker_rows == 10),
+                                DropdownItem::new(50usize, "50 行", db.faker_rows == 50),
+                                DropdownItem::new(100usize, "100 行", db.faker_rows == 100),
+                                DropdownItem::new(500usize, "500 行", db.faker_rows == 500),
+                            ];
+                            v3_select(
+                                "fk-rows-sel",
                                 format!("{} 行", db.faker_rows),
-                                None,
-                                BtnKind::Secondary,
-                                false,
+                                row_items,
                                 pal,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.database.faker_rows = match this.database.faker_rows {
-                                    10 => 50,
-                                    50 => 100,
-                                    _ => 10,
-                                };
-                                this.database.generate_faker_preview();
-                                cx.notify();
-                            })),
-                        )
-                        .child(
-                            v3_btn(
-                                "fk-loc",
-                                if db.faker_locale == FakerLocale::ZhCn {
-                                    "中文"
-                                } else {
-                                    "英文"
+                                cx,
+                                |this, n, _, cx| {
+                                    this.database.faker_rows = n;
+                                    this.database.generate_faker_preview();
+                                    cx.notify();
                                 },
-                                None,
-                                BtnKind::Secondary,
-                                false,
-                                pal,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.database.faker_locale =
-                                    if this.database.faker_locale == FakerLocale::ZhCn {
-                                        FakerLocale::EnUs
-                                    } else {
-                                        FakerLocale::ZhCn
-                                    };
-                                this.database.generate_faker_preview();
-                                cx.notify();
-                            })),
-                        )
+                        })
+                        .child({
+                            let loc_items = vec![
+                                DropdownItem::new(
+                                    FakerLocale::ZhCn,
+                                    "中文",
+                                    db.faker_locale == FakerLocale::ZhCn,
+                                ),
+                                DropdownItem::new(
+                                    FakerLocale::EnUs,
+                                    "英文",
+                                    db.faker_locale == FakerLocale::EnUs,
+                                ),
+                            ];
+                            v3_select(
+                                "fk-loc-sel",
+                                if db.faker_locale == FakerLocale::ZhCn { "中文" } else { "英文" },
+                                loc_items,
+                                pal,
+                                cx,
+                                |this, loc, _, cx| {
+                                    this.database.faker_locale = loc;
+                                    this.database.generate_faker_preview();
+                                    cx.notify();
+                                },
+                            )
+                        })
                         .child(
                             v3_btn("fk-gen", "生成", None, BtnKind::Secondary, false, pal).on_click(
                                 cx.listener(|this, _, _, cx| {
@@ -11001,6 +12584,37 @@ fn render_faker_export_tab(
                                     true,
                                 )),
                         )
+                        .child({
+                            let default_dir = app.paths.data_dir.join("db");
+                            let ext = match db.export_format {
+                                ExportFormatChoice::Csv => "csv",
+                                ExportFormatChoice::Json => "json",
+                                ExportFormatChoice::Jsonl => "jsonl",
+                                ExportFormatChoice::SqlInsert => "sql",
+                                ExportFormatChoice::Markdown => "md",
+                            };
+                            let default_name = format!("export.{ext}");
+                            browse_icon_btn(
+                                "exp-path-browse",
+                                "选择导出保存位置",
+                                pal,
+                            )
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                pick_save_file_for(
+                                    default_dir.clone(),
+                                    Some(default_name.clone()),
+                                    window,
+                                    cx,
+                                    |this, path, window, cx| {
+                                        this.database.export_path_input.update(cx, |i, cx| {
+                                            i.set_value(path.to_string_lossy().into_owned(), window, cx);
+                                        });
+                                        this.database.export_overwrite_confirm_path = None;
+                                        cx.notify();
+                                    },
+                                );
+                            }))
+                        })
                         .child(
                             v3_btn("exp-save", "导出当前页", Some(Icon::Download), BtnKind::Secondary, false, pal)
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -11009,7 +12623,7 @@ fn render_faker_export_tab(
                         )
                         .when(can_stream_all, |el| {
                             el.child(
-                                v3_btn(
+                                v3_btn_state(
                                     "exp-save-all",
                                     if db.export_full_busy {
                                         "流式导出中"
@@ -11019,9 +12633,9 @@ fn render_faker_export_tab(
                                     Some(Icon::Download),
                                     BtnKind::Primary,
                                     false,
+                                    db.export_full_busy,
                                     pal,
                                 )
-                                .when(db.export_full_busy, |b| b.opacity(0.5))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.db_export_full_streaming(false, cx);
                                 })),
@@ -11256,7 +12870,7 @@ fn render_audit_tab(
                 .bg(pal.bg_2)
                 .border_1()
                 .border_color(pal.line)
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
                 .child(rows),
         )
         .into_any_element()
@@ -11468,7 +13082,7 @@ fn render_ai_sql_tab(
         .id("db-ai-scroll")
         .size_full()
         .min_h_0()
-        .overflow_y_scroll()
+        .overflow_y_scrollbar()
         .child(
             v_flex()
                 .w_full()
@@ -11812,7 +13426,7 @@ fn render_sessions_kv_tab(
                             .bg(pal.bg_2)
                             .border_1()
                             .border_color(pal.line)
-                            .overflow_y_scroll()
+                            .overflow_y_scrollbar()
                             .child(tree_el),
                     )
                     .child(
@@ -12237,7 +13851,7 @@ fn render_sessions_kv_tab(
                 .bg(pal.bg_2)
                 .border_1()
                 .border_color(pal.line)
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
                 .child(rows),
         )
         .into_any_element()
@@ -12654,5 +14268,29 @@ mod tests {
             apply_port_to_url(&mh, "mongodb", "27019", "27017"),
             "mongodb://127.0.0.1:27019/app"
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn in_memory_sort_and_keyword_completions_and_col_widths() {
+        use std::cmp::Ordering;
+
+        // Null sorts last; numbers compare numerically; strings case-insensitively.
+        assert_eq!(compare_db_values(&DbValue::Int64(2), &DbValue::Int64(10)), Ordering::Less);
+        assert_eq!(compare_db_values(&DbValue::Null, &DbValue::Int64(1)), Ordering::Greater);
+        assert_eq!(compare_db_values(&DbValue::Int64(1), &DbValue::Null), Ordering::Less);
+        assert_eq!(
+            compare_db_values(&DbValue::Text("alpha".into()), &DbValue::Text("Beta".into())),
+            Ordering::Less
+        );
+
+        // SQL keyword completion works even when no schema is cached yet.
+        let kw_hits = match_schema_completions("SEL", &[], 6);
+        assert!(kw_hits.iter().any(|it| it.label == "SELECT"));
+        let ord_hits = match_schema_completions("SELECT * FROM t ORD", &[], 6);
+        assert!(ord_hits.iter().any(|it| it.label == "ORDER BY"));
+
+        // Smart default column widths stay within comfortable readable bounds.
+        assert!(default_db_col_width("id", true) < default_db_col_width("created_at", false));
+        assert!(default_db_col_width("email", false) >= 180.0);
     }
 }
