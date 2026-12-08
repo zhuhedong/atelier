@@ -882,4 +882,103 @@ Host prod-api-01
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn local_pty_always_sets_xterm_256color_and_invokes_wake() {
+        let (prog, args, cmd): (&str, &[&str], &str) = if cfg!(windows) {
+            (
+                "cmd.exe",
+                &[],
+                "echo TERM=%TERM% COLORTERM=%COLORTERM%\r\n",
+            )
+        } else {
+            (
+                "/bin/sh",
+                &[],
+                "printf 'TERM=%s COLORTERM=%s\\n' \"$TERM\" \"$COLORTERM\"\r\n",
+            )
+        };
+        let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakes_cb = wakes.clone();
+        let sess = LocalTerminalSession::spawn_command_with_wake(
+            prog,
+            args,
+            "Env PTY",
+            80,
+            16,
+            Some(std::sync::Arc::new(move || {
+                wakes_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            })),
+        )
+        .unwrap();
+        sess.write_input(cmd).unwrap();
+        let mut found = false;
+        for _ in 0..40 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let snap = sess.snapshot();
+            if snap
+                .lines
+                .iter()
+                .any(|l| l.contains("TERM=xterm-256color COLORTERM=truecolor"))
+            {
+                found = true;
+                break;
+            }
+        }
+        sess.kill();
+        assert!(
+            found,
+            "expected TERM=xterm-256color and COLORTERM=truecolor in local PTY"
+        );
+        assert!(
+            wakes.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "expected on_output wake callback to fire on PTY output"
+        );
+    }
+
+    #[test]
+    fn terminal_emulator_handles_zle_ls_redraw_modes_dsr_and_styled_cursor() {
+        let mut emu = TerminalEmulator::new(80, 10);
+        // Simulate Powerline prompt + DECCKM (`?1h`) + Bracketed Paste (`?2004h`).
+        emu.feed_bytes(
+            b"\x1b[44m\x1b[30m rust/atelier \x1b[49m\x1b[39m \x1b[?1h\x1b[?2004h",
+        );
+        // Type 'l' with zsh-syntax-highlighting (green 'l') + zsh-autosuggestions (gray 's').
+        emu.feed_bytes(b"l\x08\x1b[32ml\x1b[39m\x08\x1b[32ml\x1b[39m\x1b[90ms\x1b[39m\x08");
+
+        let snap_after_l = emu.snapshot();
+        assert!(snap_after_l.app_cursor);
+        assert!(snap_after_l.bracketed_paste);
+        assert!(snap_after_l.show_cursor);
+        let cur_line = &snap_after_l.lines[snap_after_l.cursor_row];
+        assert_eq!(cur_line, " rust/atelier  ls");
+        let (bs, be) = (
+            snap_after_l.cursor_byte_start.unwrap(),
+            snap_after_l.cursor_byte_end.unwrap(),
+        );
+        assert_eq!(&cur_line[bs..be], "s");
+        let spans = &snap_after_l.styled_lines[snap_after_l.cursor_row];
+        assert!(spans.iter().any(|s| {
+            s.text == " rust/atelier " && s.fg == TermColor::Black && s.bg == TermColor::Blue
+        }));
+        assert!(spans.iter().any(|s| s.text == "l" && s.fg == TermColor::Green));
+        assert!(spans.iter().any(|s| s.text == "s" && s.fg == TermColor::BrightBlack));
+
+        // Type 's': redraws cleanly as "ls" (NEVER "llsls"!).
+        emu.feed_bytes(b"\x08\x1b[32ml\x1b[32ms\x1b[39m");
+        let snap_after_s = emu.snapshot();
+        assert_eq!(
+            snap_after_s.lines[snap_after_s.cursor_row],
+            " rust/atelier  ls"
+        );
+        assert_eq!(snap_after_s.cursor_byte_start, None);
+        assert_eq!(snap_after_s.cursor_pad_spaces, 0);
+
+        // DSR cursor position query (`ESC[6n`) must return actual 1-based row;col via drain_pty_writes.
+        emu.feed_bytes(b"\x1b[3;5H\x1b[6n\x1b[?25l");
+        let replies = emu.drain_pty_writes();
+        assert_eq!(replies, vec!["\x1b[3;5R".to_string()]);
+        assert!(emu.drain_pty_writes().is_empty());
+        assert!(!emu.snapshot().show_cursor);
+    }
 }

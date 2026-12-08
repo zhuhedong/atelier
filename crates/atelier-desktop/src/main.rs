@@ -12,8 +12,8 @@ mod views;
 use app::{
     AtelierApp, CloseOverlay, DbCompletionApply, DbCompletionNext, DbCompletionPrev, DbRunSql,
     OpenSettings, PaletteMoveDown, PaletteMoveUp, RdpCanvasShiftTab, RdpCanvasTab, SaveDocument,
-    SshComposeSend, SshHistoryNext, SshHistoryPrev, SshSearch, ToggleCommandPalette, ToggleSidebar,
-    ToggleSplit,
+    SshCanvasShiftTab, SshCanvasTab, SshComposeSend, SshHistoryNext, SshHistoryPrev, SshSearch,
+    ToggleCommandPalette, ToggleSidebar, ToggleSplit,
 };
 use atelier_host_core::{AppPaths, HostConfig, HostEngine};
 use gpui::*;
@@ -73,6 +73,8 @@ fn main() {
                 KeyBinding::new("down", PaletteMoveDown, Some("CommandPalette > Input")),
                 KeyBinding::new("up", PaletteMoveUp, Some("CommandPalette")),
                 KeyBinding::new("down", PaletteMoveDown, Some("CommandPalette")),
+                KeyBinding::new("tab", SshCanvasTab, Some("SshTerminalCanvas")),
+                KeyBinding::new("shift-tab", SshCanvasShiftTab, Some("SshTerminalCanvas")),
                 KeyBinding::new("tab", RdpCanvasTab, Some("RdpCanvas")),
                 KeyBinding::new("shift-tab", RdpCanvasShiftTab, Some("RdpCanvas")),
                 KeyBinding::new("escape", CloseOverlay, None),

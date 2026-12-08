@@ -15,7 +15,7 @@
 //! - SFTP Sidebar (OSC 7 follow) / Dual-Pane switcher (`SftpRemoteClient` `list_dir`, `< 5 MiB` remote
 //!   config editor with `mtime` optimistic lock, `TransferQueue`) + Zmodem (`rz`/`sz`) banner.
 
-use crate::app::AtelierApp;
+use crate::app::{AtelierApp, SshCanvasShiftTab, SshCanvasTab};
 use crate::icons::{Icon, icon_14, icon_16};
 use crate::theme::{AtelierPalette, dim, mono_font_family};
 use crate::ui::{
@@ -217,7 +217,33 @@ impl TerminalTab {
                     styled_lines: Vec::new(),
                     history_lines: 0,
                     last_zmodem: None,
+                    app_cursor: false,
+                    bracketed_paste: false,
+                    show_cursor: true,
+                    cursor_byte_start: None,
+                    cursor_byte_end: None,
+                    cursor_pad_spaces: 0,
                 }),
+        }
+    }
+
+    pub fn app_cursor_mode(&self) -> bool {
+        match &self.backend {
+            TerminalBackend::Local(sess) => sess.app_cursor_mode(),
+            TerminalBackend::Remote { emu, .. } => emu
+                .lock()
+                .map(|e| e.app_cursor_mode())
+                .unwrap_or(false),
+        }
+    }
+
+    pub fn bracketed_paste_mode(&self) -> bool {
+        match &self.backend {
+            TerminalBackend::Local(sess) => sess.bracketed_paste_mode(),
+            TerminalBackend::Remote { emu, .. } => emu
+                .lock()
+                .map(|e| e.bracketed_paste_mode())
+                .unwrap_or(false),
         }
     }
 
@@ -508,12 +534,18 @@ pub struct SshViewState {
     // Live PTY polling coordination (zero idle wakeups)
     pub last_local_bytes: usize,
     pub async_events: Arc<Mutex<Vec<SshAsyncEvent>>>,
+    pub wake_notify: Arc<Notify>,
     pub boot_local_spawned: bool,
     _subscriptions: Vec<Subscription>,
 }
 
 impl SshViewState {
-    pub fn new(paths: &AppPaths, window: &mut Window, cx: &mut Context<AtelierApp>) -> Self {
+    pub fn new(
+        paths: &AppPaths,
+        wake_notify: Arc<Notify>,
+        window: &mut Window,
+        cx: &mut Context<AtelierApp>,
+    ) -> Self {
         let assets_path = paths.data_dir.join("ssh_assets.toml");
         let known_hosts_path = paths.data_dir.join("ssh_known_hosts.json");
         let log_dir = paths.data_dir.join("ssh_logs");
@@ -917,6 +949,7 @@ impl SshViewState {
             diagnose_rx,
             last_local_bytes: 0,
             async_events: Arc::new(Mutex::new(Vec::new())),
+            wake_notify,
             boot_local_spawned: false,
             _subscriptions: vec![
                 sub_filter,
@@ -954,8 +987,9 @@ impl SshViewState {
         };
         let char_w = (font_px * 0.62).max(6.5);
         let line_h = (font_px * 1.68).round().max(18.0);
+        let row_stride = line_h + 2.0;
         let cols = (((pane_w - 40.0).max(260.0)) / char_w).floor() as u16;
-        let rows = (((avail_h - 32.0).max(180.0)) / line_h).floor() as u16;
+        let rows = (((avail_h - 32.0).max(180.0)) / row_stride).floor() as u16;
         let cols = cols.clamp(40, 240);
         let rows = rows.clamp(10, 80);
         self.preferred_pty_size = (cols, rows);
@@ -1156,7 +1190,11 @@ impl SshViewState {
 
     pub fn spawn_local_terminal(&mut self) {
         let (cols, rows) = self.preferred_pty_size;
-        match LocalTerminalSession::spawn_default(cols, rows) {
+        let wake = self.wake_notify.clone();
+        let on_output: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            wake.notify_waiters();
+        });
+        match LocalTerminalSession::spawn_default_with_wake(cols, rows, Some(on_output)) {
             Ok(sess) => {
                 let id = sess.id.clone();
                 let count = self
@@ -2084,8 +2122,14 @@ impl SshViewState {
                                             continue;
                                         }
 
-                                        if let Ok(mut g) = emu.lock() {
+                                        let pty_replies = if let Ok(mut g) = emu.lock() {
                                             g.feed_bytes(slice);
+                                            g.drain_pty_writes()
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        for reply in pty_replies {
+                                            let _ = channel.data(reply.as_bytes()).await;
                                         }
                                         bytes_received.fetch_add(slice.len(), Ordering::Relaxed);
                                         // Reassemble multi-byte UTF-8 characters split across TCP frames!
@@ -2852,15 +2896,29 @@ impl SshViewState {
             }
         }
 
-        let Some(seq) = keystroke_to_pty_sequence(ks) else {
+        let Some(tab) = self.active_tab() else {
             return false;
         };
-        let Some(tab) = self.active_tab() else {
+        let app_cursor = tab.app_cursor_mode();
+        let Some(seq) = keystroke_to_pty_sequence_with_mode(ks, app_cursor) else {
             return false;
         };
         let prompt_line = tab.cursor_line_text();
         let mask_log = looks_like_password_prompt(&prompt_line);
         let _ = tab.send_raw(&seq, mask_log);
+        if let Some(t) = self.active_tab_mut() {
+            t.scroll_to_bottom();
+        }
+        true
+    }
+
+    pub fn send_canvas_sequence(&mut self, seq: &str) -> bool {
+        let Some(tab) = self.active_tab() else {
+            return false;
+        };
+        let prompt_line = tab.cursor_line_text();
+        let mask_log = looks_like_password_prompt(&prompt_line);
+        let _ = tab.send_raw(seq, mask_log);
         if let Some(t) = self.active_tab_mut() {
             t.scroll_to_bottom();
         }
@@ -2892,6 +2950,11 @@ impl SshViewState {
         if is_multiline || is_risky || self.broadcast.is_enabled() {
             self.fill_compose_bar(text, "剪贴板粘贴", window, cx);
             self.compose_input.update(cx, |i, cx| i.focus(window, cx));
+        } else if tab.bracketed_paste_mode() {
+            // Strip any embedded bracketed-paste end sequence to prevent escape injection.
+            let sanitized = text.replace("\x1b[201~", "");
+            let wrapped = format!("\x1b[200~{sanitized}\x1b[201~");
+            let _ = tab.send_raw(&wrapped, false);
         } else {
             let _ = tab.send_raw(text, false);
         }
@@ -4818,11 +4881,43 @@ fn highlight_color_for_theme(color: HighlightColor, pal: &AtelierPalette) -> Hsl
     }
 }
 
-fn term_color_for_theme(color: TermColor, pal: &AtelierPalette) -> Option<Hsla> {
+fn term_color_for_theme(color: TermColor, has_bg: bool, pal: &AtelierPalette) -> Option<Hsla> {
     match color {
         TermColor::Default => None,
-        TermColor::Black => Some(pal.text_3),
+        TermColor::Black => {
+            if has_bg {
+                // Keep black text crisp on colored ANSI backgrounds (e.g. Powerline `\x1b[44m\x1b[30m`).
+                Some(rgb(0x161615).into())
+            } else {
+                Some(pal.text_3)
+            }
+        }
         TermColor::BrightBlack => Some(pal.text_3),
+        TermColor::Red | TermColor::BrightRed => Some(pal.ansi_red),
+        TermColor::Green | TermColor::BrightGreen => Some(pal.ansi_green),
+        TermColor::Yellow | TermColor::BrightYellow => Some(pal.ansi_yellow),
+        TermColor::Blue | TermColor::BrightBlue => Some(pal.ansi_blue),
+        TermColor::Magenta | TermColor::BrightMagenta => Some(pal.ansi_magenta),
+        TermColor::Cyan | TermColor::BrightCyan => Some(pal.ansi_cyan),
+        TermColor::White | TermColor::BrightWhite => Some(if has_bg {
+            rgb(0xFDFCFA).into()
+        } else {
+            pal.text_1
+        }),
+        TermColor::Rgb(r, g, b) => Some(Hsla::from(Rgba {
+            r: f32::from(r) / 255.0,
+            g: f32::from(g) / 255.0,
+            b: f32::from(b) / 255.0,
+            a: 1.0,
+        })),
+    }
+}
+
+fn term_bg_color_for_theme(color: TermColor, pal: &AtelierPalette) -> Option<Hsla> {
+    match color {
+        TermColor::Default => None,
+        TermColor::Black => Some(pal.bg_0),
+        TermColor::BrightBlack => Some(pal.bg_3),
         TermColor::Red | TermColor::BrightRed => Some(pal.ansi_red),
         TermColor::Green | TermColor::BrightGreen => Some(pal.ansi_green),
         TermColor::Yellow | TermColor::BrightYellow => Some(pal.ansi_yellow),
@@ -4839,8 +4934,120 @@ fn term_color_for_theme(color: TermColor, pal: &AtelierPalette) -> Option<Hsla> 
     }
 }
 
-/// Converts a GPUI `Keystroke` into an xterm-256color escape sequence / control byte for live PTY input.
+fn xterm_modifier_param(mods: &Modifiers) -> Option<u8> {
+    let mut code = 1u8;
+    if mods.shift {
+        code += 1;
+    }
+    if mods.alt {
+        code += 2;
+    }
+    if mods.control {
+        code += 4;
+    }
+    (code > 1).then_some(code)
+}
+
+/// Converts a GPUI `Keystroke` into an xterm-256color escape sequence / control byte (normal cursor mode).
+#[cfg(test)]
 pub fn keystroke_to_pty_sequence(ks: &Keystroke) -> Option<String> {
+    keystroke_to_pty_sequence_with_mode(ks, false)
+}
+
+/// Converts a GPUI `Keystroke` into an xterm-256color escape sequence / control byte,
+/// honoring DECCKM (`app_cursor`) and xterm modifier encodings (`Ctrl`/`Alt`/`Shift`).
+pub fn keystroke_to_pty_sequence_with_mode(ks: &Keystroke, app_cursor: bool) -> Option<String> {
+    let mod_param = xterm_modifier_param(&ks.modifiers);
+
+    // Cursor / navigation / function keys (handled before generic control/alt fallbacks so
+    // Ctrl+Arrows, Alt+Arrows, Alt+Backspace, and DECCKM AppCursor work accurately).
+    match ks.key.as_str() {
+        "up" | "down" | "right" | "left" | "home" | "end" => {
+            let final_ch = match ks.key.as_str() {
+                "up" => 'A',
+                "down" => 'B',
+                "right" => 'C',
+                "left" => 'D',
+                "home" => 'H',
+                _ => 'F',
+            };
+            if let Some(m) = mod_param {
+                return Some(format!("\x1b[1;{m}{final_ch}"));
+            }
+            return Some(if app_cursor {
+                format!("\x1bO{final_ch}")
+            } else {
+                format!("\x1b[{final_ch}")
+            });
+        }
+        "insert" | "delete" | "pageup" | "pagedown" => {
+            let num = match ks.key.as_str() {
+                "insert" => 2,
+                "delete" => 3,
+                "pageup" => 5,
+                _ => 6,
+            };
+            return Some(if let Some(m) = mod_param {
+                format!("\x1b[{num};{m}~")
+            } else {
+                format!("\x1b[{num}~")
+            });
+        }
+        "f1" | "f2" | "f3" | "f4" => {
+            let ch = match ks.key.as_str() {
+                "f1" => 'P',
+                "f2" => 'Q',
+                "f3" => 'R',
+                _ => 'S',
+            };
+            return Some(if let Some(m) = mod_param {
+                format!("\x1b[1;{m}{ch}")
+            } else {
+                format!("\x1bO{ch}")
+            });
+        }
+        "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12" => {
+            let num = match ks.key.as_str() {
+                "f5" => 15,
+                "f6" => 17,
+                "f7" => 18,
+                "f8" => 19,
+                "f9" => 20,
+                "f10" => 21,
+                "f11" => 23,
+                _ => 24,
+            };
+            return Some(if let Some(m) = mod_param {
+                format!("\x1b[{num};{m}~")
+            } else {
+                format!("\x1b[{num}~")
+            });
+        }
+        "enter" => return Some(if ks.modifiers.alt { "\x1b\r" } else { "\r" }.into()),
+        "backspace" => {
+            return Some(if ks.modifiers.alt {
+                "\x1b\x7f"
+            } else if ks.modifiers.control {
+                "\x08"
+            } else {
+                "\x7f"
+            }
+            .into());
+        }
+        "tab" => return Some(if ks.modifiers.shift { "\x1b[Z" } else { "\t" }.into()),
+        "escape" => return Some("\x1b".into()),
+        "space" => {
+            if ks.modifiers.control {
+                return Some("\x00".into());
+            }
+            if ks.modifiers.alt {
+                return Some("\x1b ".into());
+            }
+            return Some(" ".into());
+        }
+        _ => {}
+    }
+
     if ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
         let key_lower = ks.key.to_ascii_lowercase();
         if key_lower.len() == 1 {
@@ -4854,40 +5061,41 @@ pub fn keystroke_to_pty_sequence(ks: &Keystroke) -> Option<String> {
             "[" | "escape" => Some("\x1b".into()),
             "\\" => Some("\x1c".into()),
             "]" => Some("\x1d".into()),
-            "space" | " " | "@" => Some("\x00".into()),
+            "6" | "^" => Some("\x1e".into()),
+            "-" | "_" | "/" => Some("\x1f".into()),
+            "2" | "space" | " " | "@" => Some("\x00".into()),
             _ => None,
         };
     }
 
-    match ks.key.as_str() {
-        "enter" => Some("\r".into()),
-        "backspace" => Some("\x7f".into()),
-        "tab" => Some(if ks.modifiers.shift { "\x1b[Z" } else { "\t" }.into()),
-        "escape" => Some("\x1b".into()),
-        "up" => Some("\x1b[A".into()),
-        "down" => Some("\x1b[B".into()),
-        "right" => Some("\x1b[C".into()),
-        "left" => Some("\x1b[D".into()),
-        "home" => Some("\x1b[H".into()),
-        "end" => Some("\x1b[F".into()),
-        "delete" => Some("\x1b[3~".into()),
-        "pageup" => Some("\x1b[5~".into()),
-        "pagedown" => Some("\x1b[6~".into()),
-        "space" => Some(" ".into()),
-        _ => {
-            if let Some(ch) = &ks.key_char
-                && !ch.is_empty()
-                && !ks.modifiers.control
-                && !ks.modifiers.platform
-            {
-                if ks.modifiers.alt {
-                    return Some(format!("\x1b{ch}"));
-                }
-                return Some(ch.clone());
-            }
-            None
+    if ks.modifiers.alt && !ks.modifiers.control && !ks.modifiers.platform {
+        // On macOS, Option+b/f/d produces `∫`/`ƒ`/`∂` in `key_char`; prefer the ASCII base key
+        // so standard Meta readline/zsh word editing (`\x1bb`, `\x1bf`, `\x1bd`) works cleanly.
+        if ks.key.len() == 1 && ks.key.is_ascii() {
+            let b = ks.key.as_bytes()[0];
+            let ch = if ks.modifiers.shift && b.is_ascii_lowercase() {
+                (b as char).to_ascii_uppercase()
+            } else {
+                b as char
+            };
+            return Some(format!("\x1b{ch}"));
         }
+        if let Some(ch) = &ks.key_char
+            && !ch.is_empty()
+        {
+            return Some(format!("\x1b{ch}"));
+        }
+        return None;
     }
+
+    if let Some(ch) = &ks.key_char
+        && !ch.is_empty()
+        && !ks.modifiers.control
+        && !ks.modifiers.platform
+    {
+        return Some(ch.clone());
+    }
+    None
 }
 
 /// Approximate terminal visual cell width for accurate cursor placement on CJK/ASCII lines.
@@ -4937,6 +5145,44 @@ fn split_line_at_visual_col(line: &str, target_col: usize) -> (String, Option<St
     (line.to_string(), None, String::new(), target_col.saturating_sub(col))
 }
 
+/// Slices `TermSpan` entries covering `range` (in UTF-8 byte offsets of the full line)
+/// so the cursor row preserves ANSI colors on both prefix and suffix segments.
+fn slice_term_spans(spans: &[TermSpan], range: std::ops::Range<usize>) -> Vec<TermSpan> {
+    if range.start >= range.end {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    for sp in spans {
+        let sp_start = offset;
+        let sp_end = offset + sp.text.len();
+        offset = sp_end;
+        if sp_end <= range.start {
+            continue;
+        }
+        if sp_start >= range.end {
+            break;
+        }
+        let local_start = range.start.saturating_sub(sp_start);
+        let local_end = (range.end - sp_start).min(sp.text.len());
+        if local_start < local_end
+            && sp.text.is_char_boundary(local_start)
+            && sp.text.is_char_boundary(local_end)
+        {
+            out.push(TermSpan {
+                text: sp.text[local_start..local_end].to_string(),
+                fg: sp.fg,
+                bg: sp.bg,
+                bold: sp.bold,
+                dim: sp.dim,
+                inverse: sp.inverse,
+                underline: sp.underline,
+            });
+        }
+    }
+    out
+}
+
 /// Builds GPUI `StyledText` highlight runs by combining native ANSI `TermSpan` colors with optional regex `HighlightSet`.
 fn build_combined_terminal_runs(
     line: &str,
@@ -4949,16 +5195,39 @@ fn build_combined_terminal_runs(
         let mut offset = 0usize;
         for sp in spans {
             let end = (offset + sp.text.len()).min(line.len());
+            let has_style = sp.fg != TermColor::Default
+                || sp.bg != TermColor::Default
+                || sp.bold
+                || sp.dim
+                || sp.inverse
+                || sp.underline;
             if end > offset
                 && line.is_char_boundary(offset)
                 && line.is_char_boundary(end)
-                && (sp.fg != TermColor::Default || sp.bold)
+                && has_style
             {
+                let (fg_color, bg_color) = if sp.inverse {
+                    (
+                        Some(term_bg_color_for_theme(sp.bg, pal).unwrap_or(pal.term_bg)),
+                        Some(term_color_for_theme(sp.fg, false, pal).unwrap_or(pal.text_1)),
+                    )
+                } else {
+                    let bg = term_bg_color_for_theme(sp.bg, pal);
+                    let fg = term_color_for_theme(sp.fg, bg.is_some(), pal);
+                    (fg, bg)
+                };
                 runs.push((
                     offset..end,
                     HighlightStyle {
-                        color: term_color_for_theme(sp.fg, pal),
+                        color: fg_color,
+                        background_color: bg_color,
                         font_weight: sp.bold.then_some(FontWeight::MEDIUM),
+                        underline: sp.underline.then_some(UnderlineStyle {
+                            thickness: px(1.0),
+                            color: fg_color,
+                            wavy: false,
+                        }),
+                        fade_out: sp.dim.then_some(0.45),
                         ..Default::default()
                     },
                 ));
@@ -6916,11 +7185,48 @@ fn render_single_terminal_pane(
         }
 
         if is_cursor_row {
-            // Render cursor accurately at `snap.cursor_col` (respecting CJK double-width columns!).
-            let (prefix, under_cursor, suffix, pad_spaces) =
-                split_line_at_visual_col(line, snap.cursor_col);
+            // Render cursor accurately using alacritty_terminal's exact byte offsets while preserving
+            // full ANSI colors (Powerline prompts, syntax highlighting, dim gray autosuggestions).
+            let (prefix, under_cursor, suffix, pad_spaces, cur_start, cur_end) =
+                if let (Some(bs), Some(be)) = (snap.cursor_byte_start, snap.cursor_byte_end)
+                    && bs < be
+                    && be <= line.len()
+                    && line.is_char_boundary(bs)
+                    && line.is_char_boundary(be)
+                {
+                    (
+                        line[..bs].to_string(),
+                        Some(line[bs..be].to_string()),
+                        line[be..].to_string(),
+                        0usize,
+                        bs,
+                        be,
+                    )
+                } else if snap.cursor_byte_start.is_none() {
+                    let len = line.len();
+                    (
+                        line.clone(),
+                        None,
+                        String::new(),
+                        snap.cursor_pad_spaces,
+                        len,
+                        len,
+                    )
+                } else {
+                    let (p, u, s, pad) = split_line_at_visual_col(line, snap.cursor_col);
+                    let ps = p.len();
+                    let pe = ps + u.as_ref().map_or(0, String::len);
+                    (p, u, s, pad, ps, pe)
+                };
+
             if !prefix.is_empty() {
-                let runs = build_combined_terminal_runs(&prefix, None, active_set, pal);
+                let prefix_spans = ansi_spans.map(|s| slice_term_spans(s, 0..cur_start));
+                let runs = build_combined_terminal_runs(
+                    &prefix,
+                    prefix_spans.as_deref(),
+                    active_set,
+                    pal,
+                );
                 if runs.is_empty() {
                     row = row.child(div().flex_none().whitespace_nowrap().child(prefix));
                 } else {
@@ -6941,15 +7247,35 @@ fn render_single_terminal_pane(
                 );
             }
             if let Some(ch_str) = under_cursor {
-                row = row.child(
-                    div()
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .bg(pal.accent)
-                        .text_color(pal.bg_0)
-                        .child(ch_str),
-                );
-            } else {
+                if snap.show_cursor {
+                    row = row.child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .bg(pal.accent)
+                            .text_color(pal.on_accent)
+                            .child(ch_str),
+                    );
+                } else {
+                    let under_spans = ansi_spans.map(|s| slice_term_spans(s, cur_start..cur_end));
+                    let runs = build_combined_terminal_runs(
+                        &ch_str,
+                        under_spans.as_deref(),
+                        active_set,
+                        pal,
+                    );
+                    if runs.is_empty() {
+                        row = row.child(div().flex_none().whitespace_nowrap().child(ch_str));
+                    } else {
+                        row = row.child(
+                            div()
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .child(StyledText::new(ch_str).with_highlights(runs)),
+                        );
+                    }
+                }
+            } else if snap.show_cursor {
                 row = row.child(
                     div()
                         .flex_none()
@@ -6959,7 +7285,13 @@ fn render_single_terminal_pane(
                 );
             }
             if !suffix.is_empty() {
-                let runs = build_combined_terminal_runs(&suffix, None, active_set, pal);
+                let suffix_spans = ansi_spans.map(|s| slice_term_spans(s, cur_end..line.len()));
+                let runs = build_combined_terminal_runs(
+                    &suffix,
+                    suffix_spans.as_deref(),
+                    active_set,
+                    pal,
+                );
                 if runs.is_empty() {
                     row = row.child(div().flex_none().whitespace_nowrap().child(suffix));
                 } else {
@@ -7016,7 +7348,21 @@ fn render_single_terminal_pane(
     if let Some(fh) = opts.canvas_focus.clone() {
         let fh_click = fh.clone();
         canvas = canvas
+            .key_context("SshTerminalCanvas")
             .track_focus(&fh)
+            // Intercept `Tab` and `Shift+Tab` BEFORE `gpui_component::Root`'s focus-cycling action!
+            .on_action(cx.listener(|this, _: &SshCanvasTab, _, cx| {
+                if this.ssh.send_canvas_sequence("\t") {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SshCanvasShiftTab, _, cx| {
+                if this.ssh.send_canvas_sequence("\x1b[Z") {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |_this, _, window, cx| {
@@ -10295,9 +10641,100 @@ Host app-staging-01
         assert_eq!(keystroke_to_pty_sequence(&ctrl_c).as_deref(), Some("\x03"));
         let up = Keystroke::parse("up").unwrap();
         assert_eq!(keystroke_to_pty_sequence(&up).as_deref(), Some("\x1b[A"));
+        assert_eq!(
+            keystroke_to_pty_sequence_with_mode(&up, true).as_deref(),
+            Some("\x1bOA")
+        );
+        let home = Keystroke::parse("home").unwrap();
+        assert_eq!(
+            keystroke_to_pty_sequence_with_mode(&home, true).as_deref(),
+            Some("\x1bOH")
+        );
+        let ctrl_left = Keystroke::parse("ctrl-left").unwrap();
+        assert_eq!(
+            keystroke_to_pty_sequence_with_mode(&ctrl_left, true).as_deref(),
+            Some("\x1b[1;5D")
+        );
+        let alt_right = Keystroke::parse("alt-right").unwrap();
+        assert_eq!(
+            keystroke_to_pty_sequence_with_mode(&alt_right, false).as_deref(),
+            Some("\x1b[1;3C")
+        );
+        let alt_bs = Keystroke::parse("alt-backspace").unwrap();
+        assert_eq!(
+            keystroke_to_pty_sequence(&alt_bs).as_deref(),
+            Some("\x1b\x7f")
+        );
+        // macOS Option+b produces `∫` in key_char; Meta encoding must send `\x1bb`.
+        let mac_opt_b = Keystroke {
+            modifiers: Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+            key: "b".into(),
+            key_char: Some("∫".into()),
+        };
+        assert_eq!(
+            keystroke_to_pty_sequence(&mac_opt_b).as_deref(),
+            Some("\x1bb")
+        );
         let enter = Keystroke::parse("enter").unwrap();
         assert_eq!(keystroke_to_pty_sequence(&enter).as_deref(), Some("\r"));
         let bs = Keystroke::parse("backspace").unwrap();
         assert_eq!(keystroke_to_pty_sequence(&bs).as_deref(), Some("\x7f"));
+        let tab = Keystroke::parse("tab").unwrap();
+        assert_eq!(keystroke_to_pty_sequence(&tab).as_deref(), Some("\t"));
+        let shift_tab = Keystroke::parse("shift-tab").unwrap();
+        assert_eq!(
+            keystroke_to_pty_sequence(&shift_tab).as_deref(),
+            Some("\x1b[Z")
+        );
+        let f1 = Keystroke::parse("f1").unwrap();
+        assert_eq!(keystroke_to_pty_sequence(&f1).as_deref(), Some("\x1bOP"));
+        let f5 = Keystroke::parse("f5").unwrap();
+        assert_eq!(keystroke_to_pty_sequence(&f5).as_deref(), Some("\x1b[15~"));
+
+        // Verify ANSI span slicing across cursor byte offsets (including CJK boundaries).
+        let spans = vec![
+            TermSpan {
+                text: "中文 ".into(),
+                fg: TermColor::Blue,
+                bg: TermColor::Default,
+                bold: true,
+                dim: false,
+                inverse: false,
+                underline: false,
+            },
+            TermSpan {
+                text: "ls".into(),
+                fg: TermColor::Green,
+                bg: TermColor::Default,
+                bold: false,
+                dim: false,
+                inverse: false,
+                underline: false,
+            },
+            TermSpan {
+                text: " -la".into(),
+                fg: TermColor::BrightBlack,
+                bg: TermColor::Default,
+                bold: false,
+                dim: true,
+                inverse: false,
+                underline: false,
+            },
+        ];
+        // "中文 " is 7 bytes, "ls" is 2 bytes (7..9), " -la" is 4 bytes (9..13).
+        let prefix = slice_term_spans(&spans, 0..8);
+        assert_eq!(prefix.len(), 2);
+        assert_eq!(prefix[0].text, "中文 ");
+        assert_eq!(prefix[1].text, "l");
+        assert_eq!(prefix[1].fg, TermColor::Green);
+
+        let suffix = slice_term_spans(&spans, 9..13);
+        assert_eq!(suffix.len(), 1);
+        assert_eq!(suffix[0].text, " -la");
+        assert_eq!(suffix[0].fg, TermColor::BrightBlack);
+        assert!(suffix[0].dim);
     }
 }

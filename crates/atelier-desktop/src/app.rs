@@ -27,6 +27,8 @@ actions!(
         OpenSettings,
         SaveDocument,
         SshComposeSend,
+        SshCanvasTab,
+        SshCanvasShiftTab,
         SshHistoryPrev,
         SshHistoryNext,
         SshSearch,
@@ -451,7 +453,7 @@ impl AtelierApp {
         .unwrap_or_default();
 
         let knowledge = views::knowledge::KnowledgeViewState::new(&paths, window, cx);
-        let ssh = views::ssh::SshViewState::new(&paths, window, cx);
+        let ssh = views::ssh::SshViewState::new(&paths, wake_notify.clone(), window, cx);
         let database = views::database::DatabaseViewState::new(
             &paths,
             config.modman.clone(),
@@ -3175,7 +3177,6 @@ impl Render for AtelierApp {
                 .load_sql_draft(&sql, format!("来自 Runbook「{title}」"), window, cx);
         }
         if matches!(self.active_section, MainSection::SshSlot | MainSection::Split) {
-            self.ssh.ensure_default_local_session();
             let avail_w = if self.active_section == MainSection::Split {
                 let left_ratio =
                     (f32::from(self.config.window_layout.split_ratio_pct.clamp(25, 75))) / 100.0;
@@ -3191,6 +3192,7 @@ impl Render for AtelierApp {
                 avail_h,
                 self.config.terminal_font_size,
             );
+            self.ssh.ensure_default_local_session();
         }
 
         let metrics = self.engine.metrics();

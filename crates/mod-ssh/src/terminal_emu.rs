@@ -3,7 +3,7 @@ use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags as CellFlags;
-use alacritty_terminal::term::{Config as TermConfig, Term};
+use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Processor};
 use anyhow::{Context, Result};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -32,14 +32,30 @@ impl Dimensions for TermDimensions {
 #[derive(Default, Clone)]
 struct AtelierTermListener {
     title: Arc<Mutex<String>>,
+    pty_writes: Arc<Mutex<Vec<String>>>,
 }
 
 impl EventListener for AtelierTermListener {
     fn send_event(&self, event: Event) {
-        if let Event::Title(t) = event
-            && let Ok(mut guard) = self.title.lock()
-        {
-            *guard = t;
+        match event {
+            Event::Title(t) => {
+                if let Ok(mut guard) = self.title.lock() {
+                    *guard = t;
+                }
+            }
+            Event::ResetTitle => {
+                if let Ok(mut guard) = self.title.lock() {
+                    guard.clear();
+                }
+            }
+            Event::PtyWrite(text) => {
+                if !text.is_empty()
+                    && let Ok(mut guard) = self.pty_writes.lock()
+                {
+                    guard.push(text);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -125,13 +141,25 @@ impl TermColor {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TermSpan {
     pub text: String,
     #[serde(default)]
     pub fg: TermColor,
     #[serde(default)]
+    pub bg: TermColor,
+    #[serde(default)]
     pub bold: bool,
+    #[serde(default)]
+    pub dim: bool,
+    #[serde(default)]
+    pub inverse: bool,
+    #[serde(default)]
+    pub underline: bool,
 }
 
 /// Heuristic detector for interactive password / passphrase / OTP prompts on the active terminal line,
@@ -181,6 +209,23 @@ pub struct TerminalSnapshot {
     #[serde(default)]
     pub history_lines: usize,
     pub last_zmodem: Option<ZmodemTrigger>,
+    /// True when DECCKM (`ESC[?1h`) Application Cursor Keys mode is active.
+    #[serde(default)]
+    pub app_cursor: bool,
+    /// True when Bracketed Paste Mode (`ESC[?2004h`) is active.
+    #[serde(default)]
+    pub bracketed_paste: bool,
+    /// True when DECTCEM (`ESC[?25h`) cursor visibility is enabled.
+    #[serde(default = "default_true")]
+    pub show_cursor: bool,
+    /// Exact UTF-8 byte start/end of the character under the cursor within `lines[cursor_row]`, if any.
+    #[serde(default)]
+    pub cursor_byte_start: Option<usize>,
+    #[serde(default)]
+    pub cursor_byte_end: Option<usize>,
+    /// Exact visual spaces to pad after the trimmed `lines[cursor_row]` before drawing the cursor block.
+    #[serde(default)]
+    pub cursor_pad_spaces: usize,
 }
 
 /// Real VT100/xterm-256color terminal emulator powered by `alacritty_terminal`.
@@ -260,6 +305,24 @@ impl TerminalEmulator {
         self.last_zmodem.take()
     }
 
+    /// Drains any pending terminal-to-PTY query responses emitted by `alacritty_terminal`
+    /// (such as DSR cursor position `ESC[row;colR` or DA `ESC[?6c`).
+    pub fn drain_pty_writes(&mut self) -> Vec<String> {
+        self.listener
+            .pty_writes
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
+    }
+
+    pub fn app_cursor_mode(&self) -> bool {
+        self.term.mode().contains(TermMode::APP_CURSOR)
+    }
+
+    pub fn bracketed_paste_mode(&self) -> bool {
+        self.term.mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
     pub fn snapshot(&self) -> TerminalSnapshot {
         self.snapshot_with_history(0)
     }
@@ -268,17 +331,28 @@ impl TerminalEmulator {
     /// followed by the active viewport rows, skipping CJK wide-char spacer cells and preserving ANSI colors.
     pub fn snapshot_with_history(&self, max_history: usize) -> TerminalSnapshot {
         let grid = self.term.grid();
+        let cursor = grid.cursor.point;
+        let mode = *self.term.mode();
         let avail_history = grid.history_size().min(max_history);
         let total_rows = avail_history + self.rows;
         let mut lines = Vec::with_capacity(total_rows);
         let mut styled_lines = Vec::with_capacity(total_rows);
+        let mut cursor_byte_start: Option<usize> = None;
+        let mut cursor_byte_end: Option<usize> = None;
+        let mut cursor_pad_spaces: usize = 0;
 
         let start_line = -(avail_history as i32);
         let end_line = self.rows as i32;
         for row_idx in start_line..end_line {
             let row = &grid[Line(row_idx)];
+            let is_cursor_line = row_idx == cursor.line.0;
             let mut plain = String::with_capacity(self.cols);
             let mut spans: Vec<TermSpan> = Vec::new();
+            let mut last_visible_byte = 0usize;
+            let mut last_visible_end_col = 0usize;
+            let mut cur_bs: Option<usize> = None;
+            let mut cur_be: Option<usize> = None;
+
             for c in 0..self.cols {
                 let cell = &row[Column(c)];
                 // Skip CJK / emoji trailing wide-char spacer cells so "中文" renders as "中文" (not "中 文 ").
@@ -288,24 +362,71 @@ impl TerminalEmulator {
                     continue;
                 }
                 let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                let byte_start = plain.len();
                 plain.push(ch);
+                let byte_end = plain.len();
+
                 let fg = TermColor::from_ansi(cell.fg);
+                let bg = TermColor::from_ansi(cell.bg);
                 let bold = cell.flags.contains(CellFlags::BOLD);
+                let dim = cell.flags.contains(CellFlags::DIM)
+                    || matches!(
+                        cell.fg,
+                        AnsiColor::Named(
+                            NamedColor::DimBlack
+                                | NamedColor::DimRed
+                                | NamedColor::DimGreen
+                                | NamedColor::DimYellow
+                                | NamedColor::DimBlue
+                                | NamedColor::DimMagenta
+                                | NamedColor::DimCyan
+                                | NamedColor::DimWhite
+                                | NamedColor::DimForeground
+                        )
+                    );
+                let inverse = cell.flags.contains(CellFlags::INVERSE);
+                let underline = cell.flags.intersects(CellFlags::ALL_UNDERLINES);
+                let cell_w = if cell.flags.contains(CellFlags::WIDE_CHAR) {
+                    2
+                } else {
+                    1
+                };
+                if ch != ' ' || bg != TermColor::Default || inverse || underline {
+                    last_visible_byte = byte_end;
+                    last_visible_end_col = c + cell_w;
+                }
+                if is_cursor_line && (c == cursor.column.0 || (cell_w == 2 && c + 1 == cursor.column.0)) {
+                    cur_bs = Some(byte_start);
+                    cur_be = Some(byte_end);
+                }
+
                 if let Some(last) = spans.last_mut()
                     && last.fg == fg
+                    && last.bg == bg
                     && last.bold == bold
+                    && last.dim == dim
+                    && last.inverse == inverse
+                    && last.underline == underline
                 {
                     last.text.push(ch);
                 } else {
                     let mut s = String::with_capacity(16);
                     s.push(ch);
-                    spans.push(TermSpan { text: s, fg, bold });
+                    spans.push(TermSpan {
+                        text: s,
+                        fg,
+                        bg,
+                        bold,
+                        dim,
+                        inverse,
+                        underline,
+                    });
                 }
             }
-            // Trim trailing spaces cleanly from both plain line and styled spans.
-            let trimmed_len = plain.trim_end().len();
-            plain.truncate(trimmed_len);
-            let mut remaining_bytes = trimmed_len;
+
+            // Trim invisible trailing spaces cleanly while preserving styled background/inverse fills.
+            plain.truncate(last_visible_byte);
+            let mut remaining_bytes = last_visible_byte;
             let mut trimmed_spans: Vec<TermSpan> = Vec::new();
             for mut span in spans {
                 if remaining_bytes == 0 {
@@ -326,11 +447,23 @@ impl TerminalEmulator {
                     break;
                 }
             }
+            if is_cursor_line {
+                if let (Some(bs), Some(be)) = (cur_bs, cur_be)
+                    && be <= last_visible_byte
+                {
+                    cursor_byte_start = Some(bs);
+                    cursor_byte_end = Some(be);
+                    cursor_pad_spaces = 0;
+                } else {
+                    cursor_byte_start = None;
+                    cursor_byte_end = None;
+                    cursor_pad_spaces = cursor.column.0.saturating_sub(last_visible_end_col);
+                }
+            }
             lines.push(plain);
             styled_lines.push(trimmed_spans);
         }
 
-        let cursor = grid.cursor.point;
         let title = self
             .listener
             .title
@@ -348,6 +481,12 @@ impl TerminalEmulator {
             styled_lines,
             history_lines: avail_history,
             last_zmodem: self.last_zmodem,
+            app_cursor: mode.contains(TermMode::APP_CURSOR),
+            bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
+            show_cursor: mode.contains(TermMode::SHOW_CURSOR),
+            cursor_byte_start,
+            cursor_byte_end,
+            cursor_pad_spaces,
         }
     }
 }
@@ -367,17 +506,40 @@ pub struct LocalTerminalSession {
 
 impl LocalTerminalSession {
     pub fn spawn_default(cols: u16, rows: u16) -> Result<Self> {
-        let (program, args, title): (&str, Vec<&str>, &str) = if cfg!(windows) {
-            ("powershell.exe", vec!["-NoLogo"], "Local PowerShell (ConPTY)")
+        Self::spawn_default_with_wake(cols, rows, None)
+    }
+
+    pub fn spawn_default_with_wake(
+        cols: u16,
+        rows: u16,
+        on_output: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self> {
+        let (program, args, title): (String, Vec<&str>, String) = if cfg!(windows) {
+            (
+                "powershell.exe".into(),
+                vec!["-NoLogo"],
+                "Local PowerShell (ConPTY)".into(),
+            )
         } else {
             let sh = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-            if sh.ends_with("bash") {
-                ("/bin/bash", vec!["-i"], "Local Bash")
+            let resolved = if std::path::Path::new(&sh).exists() {
+                sh
+            } else if std::path::Path::new("/bin/zsh").exists() {
+                "/bin/zsh".into()
             } else {
-                ("/bin/zsh", vec!["-i"], "Local Zsh")
+                "/bin/sh".into()
+            };
+            if resolved.ends_with("bash") {
+                (resolved, vec!["-i"], "Local Bash".into())
+            } else if resolved.ends_with("zsh") {
+                (resolved, vec!["-i"], "Local Zsh".into())
+            } else if resolved.ends_with("fish") {
+                (resolved, vec!["-i"], "Local Fish".into())
+            } else {
+                (resolved, vec!["-i"], "Local Shell".into())
             }
         };
-        Self::spawn_command(program, &args, title, cols, rows)
+        Self::spawn_command_with_wake(&program, &args, &title, cols, rows, on_output)
     }
 
     pub fn spawn_command(
@@ -386,6 +548,17 @@ impl LocalTerminalSession {
         title: &str,
         cols: u16,
         rows: u16,
+    ) -> Result<Self> {
+        Self::spawn_command_with_wake(program, args, title, cols, rows, None)
+    }
+
+    pub fn spawn_command_with_wake(
+        program: &str,
+        args: &[&str],
+        title: &str,
+        cols: u16,
+        rows: u16,
+        on_output: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self> {
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -401,6 +574,27 @@ impl LocalTerminalSession {
         for arg in args {
             cmd.arg(arg);
         }
+        // Always advertise xterm-256color/truecolor so interactive shells (zsh ZLE +
+        // zsh-syntax-highlighting + zsh-autosuggestions, bash readline, vim, tmux, etc.)
+        // emit cursor-movement escapes even when Atelier is launched from macOS Finder/GUI
+        // with no inherited `TERM` (otherwise missing `cub1` causes `ls` -> `llsls`!).
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        cmd.env("TERM_PROGRAM", "Atelier");
+        #[cfg(unix)]
+        {
+            let has_utf8_locale = ["LC_ALL", "LC_CTYPE", "LANG"].iter().any(|k| {
+                std::env::var(k)
+                    .map(|v| {
+                        let up = v.to_ascii_uppercase();
+                        up.contains("UTF-8") || up.contains("UTF8")
+                    })
+                    .unwrap_or(false)
+            });
+            if !has_utf8_locale {
+                cmd.env("LANG", "en_US.UTF-8");
+            }
+        }
         if let Ok(cwd) = std::env::current_dir() {
             cmd.cwd(cwd);
         }
@@ -409,8 +603,8 @@ impl LocalTerminalSession {
             .slave
             .spawn_command(cmd)
             .with_context(|| format!("spawn local shell: {program}"))?;
-        // On Unix, closing slave in parent avoids EOF hang; on Windows ConPTY keeping or dropping slave is fine after spawn,
-        // wait: keeping slave handle alive on Windows prevents premature pipe teardown in some ConPTY builds.
+        // On Unix, closing slave in parent avoids EOF hang; on Windows ConPTY keeping slave handle
+        // alive prevents premature pipe teardown in some ConPTY builds.
         let kept_slave = if cfg!(windows) {
             Some(pair.slave)
         } else {
@@ -446,22 +640,33 @@ impl LocalTerminalSession {
                         Ok(n) => {
                             let chunk = &buf[..n];
                             bytes_bg.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-                            // Respond to ConPTY / terminal DSR cursor position query (`ESC[6n`)
-                            // so Windows ConPTY never stalls waiting for terminal cursor report!
-                            if chunk.windows(4).any(|w| w == b"\x1b[6n")
+                            let pty_replies = if let Ok(mut guard) = emu_bg.lock() {
+                                guard.feed_bytes(chunk);
+                                guard.drain_pty_writes()
+                            } else {
+                                Vec::new()
+                            };
+                            // Write real alacritty_terminal query replies (e.g. DSR `ESC[row;colR`,
+                            // DA `ESC[?6c`) back to the PTY without holding `emu_bg`.
+                            if !pty_replies.is_empty()
                                 && let Ok(mut w) = writer_bg.lock()
                             {
-                                let _ = w.write_all(b"\x1b[1;1R");
+                                for reply in pty_replies {
+                                    let _ = w.write_all(reply.as_bytes());
+                                }
                                 let _ = w.flush();
                             }
-                            if let Ok(mut guard) = emu_bg.lock() {
-                                guard.feed_bytes(chunk);
+                            if let Some(cb) = &on_output {
+                                cb();
                             }
                         }
                         Err(_) => break,
                     }
                 }
                 alive_bg.store(false, std::sync::atomic::Ordering::Relaxed);
+                if let Some(cb) = &on_output {
+                    cb();
+                }
             })
             .context("spawn PTY reader thread")?;
 
@@ -476,6 +681,20 @@ impl LocalTerminalSession {
             child: Arc::new(Mutex::new(child)),
             _slave: kept_slave,
         })
+    }
+
+    pub fn app_cursor_mode(&self) -> bool {
+        self.emu
+            .lock()
+            .map(|e| e.app_cursor_mode())
+            .unwrap_or(false)
+    }
+
+    pub fn bracketed_paste_mode(&self) -> bool {
+        self.emu
+            .lock()
+            .map(|e| e.bracketed_paste_mode())
+            .unwrap_or(false)
     }
 
     pub fn write_input(&self, text: &str) -> Result<()> {
@@ -522,6 +741,12 @@ impl LocalTerminalSession {
                 styled_lines: Vec::new(),
                 history_lines: 0,
                 last_zmodem: None,
+                app_cursor: false,
+                bracketed_paste: false,
+                show_cursor: true,
+                cursor_byte_start: None,
+                cursor_byte_end: None,
+                cursor_pad_spaces: 0,
             })
     }
 
