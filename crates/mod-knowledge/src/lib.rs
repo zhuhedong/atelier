@@ -10,7 +10,10 @@ pub mod rag;
 pub use index::{KnowledgeIndex, WorkspaceChangeWatcher};
 pub use markdown::{MarkdownChunk, TocHeading, chunk_markdown, extract_toc};
 pub use mcp::{KnowledgeMcpConfig, KnowledgeMcpServer, KnowledgeMcpStats, handle_mcp_jsonrpc};
-pub use model::{DiskSyncReport, GraphEdge, GraphNode, IndexedDocSummary, KnowledgeGraph};
+pub use model::{
+    DiskSyncReport, GraphEdge, GraphNode, IndexedDocSummary, KnowledgeGraph, LocalSpaceMounts,
+    LogicalSpaceMeta, SyncedDocReadState, SyncedItemState,
+};
 pub use rag::{EmbeddingIndexReport, ask_document_rag, index_space_embeddings};
 
 use anyhow::Result;
@@ -1318,5 +1321,79 @@ mod tests {
         assert!(auths.iter().all(|h| h == "Bearer ghp_test_token_12345"));
 
         srv.abort();
+    }
+
+    #[test]
+    fn rfc07_non_derived_state_export_merge_and_local_mounts_decoupling() {
+        let root = std::env::temp_dir().join(format!(
+            "atelier-kn-sync-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let data_a = root.join("device_mac");
+        let data_b = root.join("device_win");
+        let space_a_dir = data_a.join("my-custom-mac-notes");
+        let space_a = SpaceConfig::default_at(space_a_dir.clone(), "研发知识库");
+        let logical = LogicalSpaceMeta::from_space_config(&space_a);
+        assert!(!serde_json::to_string(&logical).unwrap().contains("my-custom-mac-notes"));
+
+        let mut idx_a = KnowledgeIndex::open(space_a.clone(), data_a.join("cache.db")).unwrap();
+        let fm = model::Frontmatter::new_note("零知识架构笔记", "atelier");
+        let doc_id = fm.id.clone();
+        idx_a
+            .write_document(
+                "notes/zk-arch.md",
+                &fm,
+                "# 正文\n\n重要段落用于五色划线同步测试",
+            )
+            .unwrap();
+        std::fs::write(space_a_dir.join("assets").join("arch.png"), b"PNG-DATA").unwrap();
+        let now = chrono::Utc::now();
+        let hl = model::Highlight {
+            id: "hl_sync_1".into(),
+            doc_id: doc_id.clone(),
+            quote: "重要段落".into(),
+            prefix: "# 正文\n\n".into(),
+            suffix: "用于五色划线".into(),
+            start_offset: 10,
+            color: model::HighlightColor::Yellow,
+            note: "关键结论".into(),
+            revision: 1,
+            created_at: now,
+            updated_at: now,
+        };
+        idx_a.upsert_highlight(&hl).unwrap();
+        idx_a.mark_doc_read(&doc_id, true).unwrap();
+
+        let exported_hls = idx_a.export_all_highlights().unwrap();
+        let exported_states = idx_a.export_all_item_states().unwrap();
+        let exported_reads = idx_a.export_all_read_states().unwrap();
+        let (docs, assets) = idx_a.list_syncable_docs_and_assets().unwrap();
+        assert_eq!(exported_hls.len(), 1);
+        assert_eq!(exported_reads.len(), 1);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].0, "assets/arch.png");
+
+        // On Device B, resolve_or_assign creates an independent local mount path
+        let mut mounts_b = LocalSpaceMounts::load(&data_b);
+        let space_b_dir = mounts_b.resolve_or_assign(&data_b, &logical).unwrap();
+        assert_ne!(space_b_dir, space_a_dir);
+        let space_b = logical.to_space_config(space_b_dir);
+        let idx_b = KnowledgeIndex::open(space_b, data_b.join("cache.db")).unwrap();
+        for h in &exported_hls {
+            assert!(idx_b.upsert_synced_highlight(h).unwrap());
+        }
+        for s in &exported_states {
+            idx_b.upsert_synced_item_state(s).unwrap();
+        }
+        for r in &exported_reads {
+            assert!(idx_b.upsert_synced_read_state(r).unwrap());
+        }
+        assert_eq!(idx_b.export_all_highlights().unwrap()[0].id, hl.id);
+        assert!(idx_b.export_all_read_states().unwrap()[0].is_read);
+        assert!(idx_b.delete_synced_highlight(&hl.id).unwrap());
+        assert!(idx_b.export_all_highlights().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

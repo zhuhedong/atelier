@@ -373,3 +373,107 @@ pub struct MarkdownChunk {
     pub text: String,
     pub content_hash: String,
 }
+
+/// Cross-platform logical Knowledge Space metadata synced via RFC-07 `ns = "kb_space"`.
+/// Strictly omits OS-specific absolute `root_dir` paths so macOS and Windows interoperate cleanly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogicalSpaceMeta {
+    pub id: String,
+    pub name: String,
+    pub default_ai_exclude: bool,
+    pub auto_embed_feeds: bool,
+    pub localize_images: bool,
+}
+
+impl LogicalSpaceMeta {
+    pub fn from_space_config(cfg: &SpaceConfig) -> Self {
+        Self {
+            id: cfg.id.clone(),
+            name: cfg.name.clone(),
+            default_ai_exclude: cfg.default_ai_exclude,
+            auto_embed_feeds: cfg.auto_embed_feeds,
+            localize_images: cfg.localize_images,
+        }
+    }
+
+    pub fn to_space_config(&self, local_root_dir: PathBuf) -> SpaceConfig {
+        SpaceConfig {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            root_dir: local_root_dir,
+            default_ai_exclude: self.default_ai_exclude,
+            auto_embed_feeds: self.auto_embed_feeds,
+            localize_images: self.localize_images,
+        }
+    }
+}
+
+/// Device-private mapping `space_id -> local_root_dir` persisted at
+/// `<data_dir>/knowledge/local_mounts.json` (L4: strictly NEVER uploaded to sync server).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalSpaceMounts {
+    #[serde(default)]
+    pub mounts: BTreeMap<String, PathBuf>,
+}
+
+impl LocalSpaceMounts {
+    pub fn file_path(data_dir: &std::path::Path) -> PathBuf {
+        data_dir.join("knowledge").join("local_mounts.json")
+    }
+
+    pub fn load(data_dir: &std::path::Path) -> Self {
+        let path = Self::file_path(data_dir);
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, data_dir: &std::path::Path) -> std::io::Result<()> {
+        let path = Self::file_path(data_dir);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        std::fs::rename(&tmp, &path)
+    }
+
+    /// Resolves an existing local directory for `meta.id`, or assigns & creates a deterministic
+    /// cross-platform default directory under `<data_dir>/knowledge/spaces/<id>`.
+    pub fn resolve_or_assign(
+        &mut self,
+        data_dir: &std::path::Path,
+        meta: &LogicalSpaceMeta,
+    ) -> std::io::Result<PathBuf> {
+        if let Some(existing) = self.mounts.get(&meta.id) {
+            return Ok(existing.clone());
+        }
+        let safe_id: String = meta
+            .id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .take(48)
+            .collect();
+        let assigned = data_dir.join("knowledge").join("spaces").join(safe_id);
+        std::fs::create_dir_all(&assigned)?;
+        self.mounts.insert(meta.id.clone(), assigned.clone());
+        self.save(data_dir)?;
+        Ok(assigned)
+    }
+}
+
+/// Portable non-derived reading/collection state synced via RFC-07 `ns = "kb_item_state"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncedItemState {
+    pub doc_id: String,
+    pub state: ItemState,
+}
+
+/// Portable read/unread marker synced via RFC-07 `ns = "kb_read_state"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncedDocReadState {
+    pub doc_id: String,
+    pub is_read: bool,
+    pub updated_at: DateTime<Utc>,
+}

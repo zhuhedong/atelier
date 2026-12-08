@@ -53,6 +53,7 @@ pub fn render_drawer(
             }
         }
         KnowledgeDrawer::Graph => "双链关系",
+        KnowledgeDrawer::Share => "安全分享",
         KnowledgeDrawer::None => "",
     };
 
@@ -64,6 +65,7 @@ pub fn render_drawer(
         KnowledgeDrawer::RssFeeds => render_rss_drawer(ks, pal, cx),
         KnowledgeDrawer::RagChat => render_rag_drawer(app, pal, cx),
         KnowledgeDrawer::Graph => render_graph_drawer(ks, pal, cx),
+        KnowledgeDrawer::Share => super::share_drawer::render_share_drawer(app, pal, cx),
         KnowledgeDrawer::None => div().into_any_element(),
     };
 

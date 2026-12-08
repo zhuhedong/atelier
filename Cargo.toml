@@ -24,6 +24,8 @@ members = [
     "crates/drivers/drv-clickhouse",
     "crates/drivers/drv-redis",
     "crates/drivers/drv-mongodb",
+    "crates/atelier-sync-proto",
+    "crates/atelier-sync-server",
 ]
 
 [workspace.package]
@@ -55,6 +57,12 @@ smallvec = "1"
 argon2 = "0.5"
 chacha20poly1305 = "0.10"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+hkdf = "0.12"
+pbkdf2 = { version = "0.12", features = ["hmac"] }
+blake3 = "1"
+subtle = "2"
+flate2 = "1"
 keyring = { version = "3", features = ["apple-native", "windows-native"] }
 zeroize = { version = "1.8", features = ["derive"] }
 sha2 = "0.10"
@@ -114,6 +122,12 @@ notify = "7"
 # Internal crates (Track A)
 mod-db = { path = "crates/mod-db" }
 drv-common = { path = "crates/drivers/drv-common" }
+
+# Phase 3: Zero-Knowledge Multi-User Sync & Retention Service (Track G/H)
+atelier-sync-proto = { path = "crates/atelier-sync-proto" }
+axum = { version = "0.8", features = ["ws"] }
+tower-http = { version = "0.6", features = ["cors", "limit", "trace", "set-header"] }
+rust-embed = "8"
 
 [profile.release]
 lto = "thin"

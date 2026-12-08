@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex, nofollow, noarchive" />
+  <meta name="referrer" content="no-referrer" />
+  <title>Atelier 零知识加密分享</title>
+  <link rel="stylesheet" href="/s/assets/viewer.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="mark" aria-hidden="true">A</span>
+      <span class="name">Atelier</span>
+      <span class="sep">·</span>
+      <span class="sub">端到端加密只读分享</span>
+    </div>
+    <div id="status-badge" class="badge">正在本地解密…</div>
+  </header>
+
+  <main class="shell">
+    <section id="gate" class="card hidden">
+      <h1 id="gate-title">输入访问提取码</h1>
+      <p id="gate-desc" class="muted">解密密钥仅留在当前浏览器 URL 片段中，服务端无法读取或搜索文档内容。</p>
+      <form id="code-form" class="code-form">
+        <input id="code-input" type="password" autocomplete="off" placeholder="请输入提取码" required />
+        <button id="code-submit" type="submit">本地解密并查看</button>
+      </form>
+      <p id="gate-error" class="err hidden"></p>
+    </section>
+
+    <article id="doc-card" class="doc hidden">
+      <div class="doc-head">
+        <h1 id="doc-title"></h1>
+        <div id="doc-meta" class="meta"></div>
+        <div id="doc-tags" class="tags"></div>
+      </div>
+      <div id="doc-body" class="markdown"></div>
+      <section id="doc-highlights" class="highlights hidden">
+        <h2>附带划线与批注</h2>
+        <div id="highlights-list"></div>
+      </section>
+      <section id="doc-assets" class="assets hidden">
+        <h2>附件</h2>
+        <div id="assets-list"></div>
+      </section>
+    </article>
+
+    <section id="error-card" class="card hidden">
+      <h1 id="error-title">分享链接不可用</h1>
+      <p id="error-msg" class="muted"></p>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <span>所有解密均在浏览器内存中完成 · 服务端零知识存储</span>
+  </footer>
+
+  <script src="/s/assets/viewer.js"></script>
+</body>
+</html>

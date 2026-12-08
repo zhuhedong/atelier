@@ -1,9 +1,9 @@
 # Atelier 完整开发计划与多智能体协同任务书 (`PLAN.md`)
 
 > **仓库地址**：`https://github.com/zhuhedong/atelier`
-> **最后更新**：2026-12-07
+> **最后更新**：2026-12-08
 > **目标**：打造 **macOS + Windows 双端原生 Rust 微内核个人工作台**（基于 **GPUI**），通过统一主壳聚合可按需动态下载的 Sidecar 应用（知识聚合 / SSH & 4A 终端 / 数据库工作室 + 6 大动态驱动 / RDP 远程桌面），保持零重型依赖膨胀、离线可用与企业级安全隐私边界。
-> **状态**：✅ **Phase 1（Tracks A–F）+ Phase 2（2.1 生产闭环 · 2.2 主力体验 · 2.3 分发与微内核强化）全部完成**（23 个 Crate 全量通过 `cargo test --workspace --locked` **494 passed / 0 failed / 10 ignored**、`cargo clippy --workspace --all-targets --locked -- -D warnings` **0 警告**、依赖树红线 100% CLEAN、`scripts/package_module.py` 10/10 通过）。
+> **状态**：✅ **Phase 1（Tracks A–F）+ Phase 2（2.1–2.3）+ Phase 3（Tracks G–J：多人零知识服务端数据保留、增量同步与安全分享链接）全部完成**（25 个 Crate 全量通过 `cargo test --workspace --locked` **539 passed / 0 failed / 10 ignored**、`cargo clippy --workspace --all-targets --locked -- -D warnings` **0 警告**、依赖树红线 100% CLEAN、`scripts/package_module.py` 10/10 通过、`atelier-sync-server` Release 单二进制 9.2 MiB）。
 
 ---
 
@@ -47,7 +47,7 @@
 
 ---
 
-## 3. 当前已完成进度总览（23 个 Crate 已构建并全绿通过）
+## 3. 当前已完成进度总览（25 个 Crate 已构建并全绿通过）
 
 | 状态 | Crate 路径 | 职责与核心已实现能力 | 测试状态 |
 | :---: | :--- | :--- | :---: |
@@ -56,7 +56,9 @@
 | ✅ | `crates/atelier-vault` | OS Keyring + Argon2id + ChaCha20-Poly1305 原子 `vault.enc`、`zeroize`、空闲自动锁定、`SecretScope` 隔离 | 已通过 |
 | ✅ | `crates/atelier-ai` | 统一远程 AI 网关（OpenAI 兼容 / Claude / Gemini Chat + Embeddings）、代理与私有 CA、`ai_exclude` 硬阻断 | 已通过 |
 | ✅ | `crates/atelier-modman` | GitHub Public Releases (`zhuhedong/atelier`) `registry.json`、镜像前缀改写、`semver` 兼容检查、依赖解析、SHA-256 + Ed25519 验签、防 Zip-Slip `.tar.zst` 原子安装与回滚、10 模块全平台预览目录 | 已通过 |
-| ✅ | `crates/atelier-sync` | Mac ↔ Windows 端到端加密同步信封（Argon2id + zstd + ChaCha20-Poly1305）、全量桌面资产采集（`config.json`/`vault.enc`/`ssh_assets.toml`/`rdp_assets.toml`/`db/connections.json`/`knowledge/spaces.toml`）、本地目录冲突备份同步、WebDAV 推拉、一键加密备份与恢复 | 已通过 |
+| ✅ | `crates/atelier-sync-proto` | RFC-07 零知识同步与分享共享协议底座：Argon2id + HKDF-SHA256 密钥派生链、`UserIdentityMaterial` + `RecoveryKey` 包装、`ScopeKey` X25519 分发与 Ed25519 签名、`EncryptedEnvelopeV2`（zstd + ChaCha20-Poly1305 + 强制结构化 AAD）、4 MiB 域内 CAS 去重、`ShareBundle`（URL Fragment `#k=` / PBKDF2-SHA256 提取码 / Runbook 内网脱敏）与全量 REST/WS DTO | 已通过 (7/7) |
+| ✅ | `crates/atelier-sync-server` | RFC-07 多人零知识数据保留服务端与内嵌静态 Web Viewer（`rust-embed`）：SQLite WAL + PostgreSQL 16 双引擎（含 18 表迁移与 RLS）、本地与纯 Rust AWS SigV4 S3/R2/MinIO 块存储、RBAC / 设备吊销 / `rotate-key` 世代轮换、乐观锁 `409` + 误删 `428` 熔断、GFS 版本压缩 + 30 天回收站 + 延迟物理 GC、L3 审计链、SSE/WS 实时通知（Redis Pub/Sub 可选）、零依赖浏览器本地解密安全分享 Viewer（强 CSP / `no-referrer` / `noindex` / 5 次锁定 / 原子阅后即焚 / `410 Gone`）与多阶段 `Dockerfile` | 已通过 (4 单测 + 1 全链路含 Node Viewer 验解 E2E) |
+| ✅ | `crates/atelier-sync` | Mac ↔ Windows 端到端加密同步引擎：兼容网盘目录 / WebDAV / 私有 Git 目录 / 离线灾备快照，并新增 RFC-07 `RemoteSyncClient` + 本地 SQLite Outbox（L1 逐条目零知识增量同步、L2 4 MiB CAS 分块、L3 SQL/SSH 加密审计链、SSE 实时通知、回收站/版本管理与安全分享打包/更新/吊销） | 已通过 (3 单测 + 1 双设备 Client-Server E2E) |
 | ✅ | `crates/atelier-host-core` | `HostEngine`（Sidecar 托管与 IPC 调度）、Stage-1 10k 模糊搜索（`/` `@` `#` `>`）、进程 RSS 指标、Project/Env 词表、`NetworkProfile` (`NO_PROXY`)、`SyncProfile`（零明文持久化）、任务中心、场景预设、本地开发微工具（JSON/时间戳/JWT/Base64/UUID） | 已通过 |
 | ✅ | `crates/atelier-db-proto` | RFC-04 统一动态驱动协议：`DriverCapabilities`、无损 `DbValue`、`TableSchema`/`StagedRowEdit`/`SessionProcessInfo`/`KvEntryDetail`、`DbDriverRequest`/`DbDriverResponse` 帧编解码（Track A：`Sessions` 改为结构体变体 `Sessions { sessions }`，全部 13 个请求 + 10 个响应变体帧往返测试） | 已通过 |
 | ✅ | `crates/mod-knowledge` | 多 Space 文件优先 `.md` + 内嵌 `rusqlite` FTS5 CJK 一元/二元分词索引 + 字段加权 + RRF 混合检索、5 色 Text-Quote 划线、`atelier:ssh`/`atelier:db` Runbook 解析、SSRF 防护网页采集（微信/GitHub API/通用正文）、`roxmltree` RSS/OPML 与 `primed` 防洪峰、RAG、本地 MCP、Sidecar 入口 | 已通过 |
@@ -263,49 +265,55 @@
 
 ---
 
-### Phase 3：多人零知识服务端数据保留、增量同步与安全分享链接（Tracks G–J） — 📋 规划中（依据 [`docs/architecture/rfc_07_sync_service.md`](docs/architecture/rfc_07_sync_service.md)）
+### Phase 3：多人零知识服务端数据保留、增量同步与安全分享链接（Tracks G–J） — ✅ 已完成（2026-12-08，依据 [`docs/architecture/rfc_07_sync_service.md`](docs/architecture/rfc_07_sync_service.md)）
 
-> **并行原则**：Track G 冻结协议与密码学原语后，**Track H（服务端）** 与 **Track I（客户端同步引擎前置改造）** 可完全并行开发；Track J 在 Track I 稳定后收口桌面端 UI。全程严守仓库红线：`atelier-desktop` 与 `mod-db` 绝不依赖 `atelier-sync-server` 或重型 DB 驱动，全工作区保持 0 `openssl-sys`、非 RDP 0 `aws-lc-rs`。
+> **并行原则**：Track G 冻结协议与密码学原语后，**Track H（服务端）** 与 **Track I（客户端同步引擎前置改造）** 独立解耦实现，Track J 收口桌面端 UI。全程严守仓库红线：`atelier-desktop` 与 `mod-db` 绝不依赖 `atelier-sync-server` 或重型 DB 驱动，全工作区保持 0 `openssl-sys`、非 RDP 0 `aws-lc-rs`。
 
-#### Track G：共享协议与零知识密码学底座 (`atelier-sync-proto`)
+#### Track G：共享协议与零知识密码学底座 (`atelier-sync-proto`) — ✅ 已完成
 - **独占目录**：`crates/atelier-sync-proto/**`
-- **共享文件改动**：根 `Cargo.toml` 追加成员与 `x25519-dalek`、`hkdf`、`blake3` 纯 Rust 依赖。
+- **共享文件改动**：根 `Cargo.toml` 追加成员与 `x25519-dalek`、`hkdf`、`pbkdf2`、`blake3`、`subtle`、`flate2`、`axum`、`tower-http`、`rust-embed` 纯 Rust 依赖。
 - **核心任务清单**：
-  - [ ] 密钥派生链：`Argon2id` + `HKDF-SHA256` 域分离派生 `AuthKey` / `KEK` / `ItemKey` / `ScopeDedupKey`，`UserRootKey` + `Ed25519`/`X25519` 密钥包与 `RecoveryKey` 容灾包装；
-  - [ ] 团队密钥分发与轮换：`ScopeKey[epoch]` X25519 非对称包装与 Admin Ed25519 签名验证；
-  - [ ] 统一密文信封 `EncryptedEnvelopeV2`（zstd + ChaCha20-Poly1305 + 强制结构化 AAD 绑定）与域内 4 MiB CAS `chunk_id` 计算；
-  - [ ] `ShareBundle` 编解码、Fragment `#k=...` 密钥解析、提取码 `ContentKey` 联合派生与 `access_code_proof`、全部 REST/WS DTO 类型；
-  - [ ] 密码学测试向量与负向测试（篡改 AAD / 错口令 / 错 `key_epoch` / 伪造 `grant_sig` 必须拒绝）。
+  - [x] 密钥派生链：`Argon2id` + `HKDF-SHA256` 域分离派生 `AuthKey` / `KEK` / `ItemKey` / `ScopeDedupKey`，`UserIdentityMaterial`（`UserRootKey` + `Ed25519`/`X25519` 密钥包）与 `RecoveryKey` 容灾包装；
+  - [x] 团队密钥分发与轮换：`ScopeKey[epoch]` X25519 非对称包装与 Admin Ed25519 签名验证（`ScopeKeyGrantCrypto`）；
+  - [x] 统一密文信封 `EncryptedEnvelopeV2`（zstd + ChaCha20-Poly1305 + 强制结构化 AAD 绑定）与域内 4 MiB CAS `chunk_id` 计算；
+  - [x] `ShareBundle` 编解码、Fragment `#k=...` 密钥解析、提取码 `ContentKey`（浏览器原生零依赖 `PBKDF2-HMAC-SHA256`）与 `access_code_proof`、Runbook 内网 IP/域名/敏感字面量自动脱敏、全部 REST/WS DTO 类型；
+  - [x] 密码学测试向量与负向测试（篡改 AAD / 错口令 / 错 `key_epoch` / 伪造 `grant_sig` 全部拒绝，7/7 通过）。
 
-#### Track H：多人服务端与零知识 Web Viewer (`atelier-sync-server`)
+#### Track H：多人服务端与零知识 Web Viewer (`atelier-sync-server`) — ✅ 已完成
 - **依赖**：Track G (`atelier-sync-proto`)
 - **独占目录**：`crates/atelier-sync-server/**`（含 `migrations/`、`viewer/`、`Dockerfile`）
 - **核心任务清单**：
-  - [ ] PostgreSQL 16 迁移脚本（RFC-07 §7 全部表结构、索引与 RLS 隔离策略）与纯 Rust `sqlx`（`tls-rustls-ring`）仓储层；
-  - [ ] 认证与多租户接口：登录防枚举 `kdf-params`、注册/登录/Refresh、设备列表与一键远程吊销、Org 与 Scope RBAC 鉴权、成员管理与 `rotate-key`；
-  - [ ] 增量同步账本与实时推送：`GET /v1/scopes/{id}/changes`、`POST /v1/scopes/{id}/push`（乐观锁 `409`、旧世代拒写、批量误删 `428` 熔断、幂等键）、`GET /v1/ws`（支持 Redis Pub/Sub 与单机 PG `LISTEN/NOTIFY` 双模）；
-  - [ ] CAS 块存储与 L3 审计接口：`object_store` 统一适配 S3/R2/MinIO 与本地目录，Pre-signed URL 直传下载、配额校验、L3 `audit_segments` `prev_hash` 链校验与 S3 Object Lock 兼容；
-  - [ ] 后台 `RetentionWorker`（PG Advisory Lock）：软删除回收站过期清理、GFS 阶梯版本压缩（保留 `pinned`）、两阶段延迟物理 GC；
-  - [ ] 零知识安全分享接口与 `rust-embed` 内嵌静态只读 Web Viewer（`/s/{id}` 强 CSP / `no-referrer` / `noindex` / `no-store`、WASM/JS 浏览器本地解密渲染与 DOMPurify 净化、提取码 5 次错误锁定限流、`max_views` 原子自增与 `410 Gone` 吊销）；
-  - [ ] 端到端集成测试（零知识落库检查、多人密钥轮换前向隔离、冲突/熔断/回收站/回滚、并发阅后即焚与安全响应头校验）。
+  - [x] PostgreSQL 16 迁移脚本（`0001_init.sql` 全量 18 表 + `0002_rls.sql` RLS 隔离策略）与双后端 `Store`（生产 PostgreSQL 16 经纯 Rust `tokio-postgres` + `tokio-rustls` ring-only，及单机/测试 SQLite WAL）；
+  - [x] 认证与多租户接口：登录防枚举 `kdf-params`、注册/登录/Refresh、设备列表与一键远程吊销、Org 与 Scope RBAC 鉴权、成员管理与 `rotate-key`；
+  - [x] 增量同步账本与实时推送：`GET /v1/scopes/{id}/changes`、`POST /v1/scopes/{id}/push`（乐观锁 `409`、旧世代拒写、批量误删 `428` 熔断、幂等键）、`GET /v1/events` SSE 与 `GET /v1/ws` WebSocket（支持内存单机与 Redis Pub/Sub 多副本双模）；
+  - [x] CAS 块存储与 L3 审计接口：统一 `BlobStore` 适配本地目录与纯 Rust AWS SigV4 S3/R2/MinIO（附 AWS 官方测试向量单测）、Pre-signed / 中转上传下载、配额校验、L3 `audit_segments` `prev_hash` 链校验与 S3 Object Lock 兼容；
+  - [x] 后台 `RetentionWorker`（PG `pg_try_advisory_xact_lock`）：软删除回收站过期清理、GFS 阶梯版本压缩（保留 `pinned`）、两阶段延迟物理 GC 与 Prometheus `/metrics`；
+  - [x] 零知识安全分享接口与 `rust-embed` 内嵌静态只读 Web Viewer（`/s/{id}` 强 CSP / `no-referrer` / `noindex` / `no-store`、纯 JS RFC 8439 ChaCha20-Poly1305 + PBKDF2-SHA256 + gzip 浏览器本地解密与白名单 XSS 净化 Markdown 渲染、提取码 5 次 IP 锁定 + 30 次自动暂停、`max_views` 原子自增与 `410 Gone` 吊销）；
+  - [x] 端到端集成测试（`tests/e2e_server.rs`：零知识落库检查、多人密钥轮换前向隔离、冲突/428 熔断/回收站/回滚/GFS 保留、并发阅后即焚、安全响应头校验，以及真实 Node.js 运行 `viewer/viewer.js` 跨语言解密与 XSS 防御校验）。
 
-#### Track I：客户端引擎与前置改造 (`atelier-vault` / `mod-knowledge` / `atelier-sync`)
+#### Track I：客户端引擎与前置改造 (`atelier-vault` / `mod-knowledge` / `atelier-sync`) — ✅ 已完成
 - **依赖**：Track G (`atelier-sync-proto`)
 - **主要改动目录**：`crates/atelier-vault/**`、`crates/mod-knowledge/**`、`crates/atelier-sync/**`、`crates/atelier-host-core/src/platform.rs`
 - **核心任务清单**：
-  - [ ] `atelier-vault` 升级：引入 `KEK/DEK` 两层密钥包装与 `RecoveryKey` 导出，保持本机 OS Keyring 免密体验，提供按 `vault_secret` 条目导出/合并接口；
-  - [ ] `mod-knowledge` 剥离非派生状态：`highlights` / `item_state` / `doc_read_state` / `feed_entries` 变更导出与合并接口，拆分逻辑 `kb_space` 与本机私有 `<data_dir>/knowledge/local_mounts.json`；
-  - [ ] `atelier-sync` 新增 `RemoteService` 后端：本地 SQLite Outbox 离线队列、L1 全对象同步、L2 4 MiB 分块 CAS 上传下载、409 冲突合并与 `.conflict-*.md` 保底副本、L3 SQL/SSH 审计分段加密上传、WS 断线重连；
-  - [ ] 分享打包器：安全预检（硬禁 Vault、拦截 `ai_exclude`、Runbook 内网脱敏预览）、生成 `public_snapshot` / `public_live` / `internal` 密文包与本地 `share_registry` 管理；
-  - [ ] `HostConfig::sync` 扩展服务端绑定配置（零明文凭据，Token 与 RootKey 仅入 Vault / OS Keyring）。
+  - [x] `atelier-vault` 升级：新增 `unlock_or_init_with_raw_key`、`rekey_with_raw_key`、`SyncedSecretRecord` 与逐条目 `export_syncable_secrets` / `merge_synced_secret` / `delete_synced_secret_if_present`，保持本机 OS Keyring 免密体验（4/4 单测通过）；
+  - [x] `mod-knowledge` 剥离非派生状态：新增 `LogicalSpaceMeta`、`LocalSpaceMounts`（`<data_dir>/knowledge/local_mounts.json` 解耦各机绝对路径）、`SyncedItemState`、`SyncedDocReadState` 及划线/状态/文档资产导出合并接口（14/14 单测通过）；
+  - [x] `atelier-sync` 新增 `RemoteSyncClient` 与 `SyncStateStore`（本地 SQLite Outbox、同步游标与审计水位）：L1 全对象同步、L2 4 MiB 分块 CAS 上传下载、409 冲突合并与 `.conflict-*.md` 保底副本、L3 SQL/SSH 审计分段加密上传与解密、SSE 实时通知订阅；
+  - [x] 分享打包器：安全预检（硬禁 Vault、拦截 `ai_exclude`、Runbook 内网脱敏）、生成 `public_snapshot` / `public_live` / `internal` 密文包与本地更新/吊销管理（双设备 Client-Server E2E `tests/e2e_client_server.rs` 通过）；
+  - [x] `HostConfig::sync` 扩展服务端绑定配置（`is_server_bound()`，零明文凭据，会话 Token 与 RootKey 仅入 Vault `SecretScope::Sync`）。
 
-#### Track J：桌面端 UI 闭环 (`atelier-desktop`)
+#### Track J：桌面端 UI 闭环 (`atelier-desktop`) — ✅ 已完成
 - **依赖**：Track I
-- **主要改动文件**：`crates/atelier-desktop/src/views/settings_sync.rs`、`crates/atelier-desktop/src/views/knowledge/{drawers.rs,tasks.rs,mod.rs}`、`crates/atelier-desktop/src/app.rs`
+- **主要改动文件**：`crates/atelier-desktop/src/views/settings_sync_server.rs`、`crates/atelier-desktop/src/views/settings_sync.rs`、`crates/atelier-desktop/src/views/knowledge/{share_drawer.rs,drawers.rs,reader_editor.rs,mod.rs}`、`crates/atelier-desktop/src/app.rs`
 - **核心任务清单**：
-  - [ ] 「设置 → 同步」新增「Atelier 服务端」面板：账号登录/注册、Recovery Key 导出提示、个人/团队 Scope 列表与成员密钥分发、设备列表与远程吊销、保留策略配置、回收站一键恢复、对象历史版本对比回滚与 `428` 误删熔断红色确认弹窗；
-  - [ ] 「知识聚合」在绑定服务端后解锁「安全分享」抽屉：支持选择静态快照 / 跟随更新 / 组织定向分享、提取码、有效期、阅后即焚、Runbook 脱敏预览、一键复制含 `#k=...` 链接，以及外链统一管理与一键吊销；
-  - [ ] 全量回归验收：`cargo test --workspace --locked` 全绿、`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告、CI 依赖树红线 100% CLEAN。
+  - [x] 「设置 → 同步与备份」新增「服务端保留」后端与管理视图（`settings_sync_server.rs`）：账号注册/登录与自动 Vault 密钥对齐、一次性 Recovery Key 导出横幅、个人/团队空间创建与 X25519 成员邀请、设备列表与远程吊销、保留策略配置与回收站一键恢复、`428` 批量误删熔断红色确认横幅与定时自动同步支持；
+  - [x] 「知识聚合」在绑定服务端后解锁「安全分享」工具栏按钮与右侧抽屉（`share_drawer.rs`）：支持静态快照 / 跟随更新 / 组织定向分享、提取码、有效期、阅后即焚、Runbook 自动脱敏、`ai_exclude` 隐私二次确认拦截、一键复制含 `#k=...` 链接、跟随分享一键推送更新与外链一键吊销（严格遵循设计系统 v3，零硬编码色彩）；
+  - [x] 全量回归验收（2026-12-08，`x86_64-apple-darwin` + `rustc 1.99.1`）：
+    - `cargo test --workspace --locked`：**539 passed / 0 failed / 10 ignored**（+45 新测试覆盖 Track G–J 密码学、双后端服务端、Node Viewer 交叉验解、双设备同步 E2E 与桌面端 Vault 零明文单测）；
+    - `cargo clippy --workspace --all-targets --locked -- -D warnings`：**0 警告**；
+    - CI 依赖树红线（`mod-db` 与 `atelier-desktop` 零重型 DB 驱动与 `atelier-sync-server`/`sqlx`、全工作区零 `openssl-sys`、非 RDP 含 `atelier-sync-proto`/`atelier-sync-server` 零 `aws-lc-rs`）**100% CLEAN**；
+    - `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p "test_*.py" -v`：**10/10 通过**；
+    - `cargo build --release -p atelier-sync-server --locked`：**通过**（单二进制 **9.2 MiB**）。
+    - **未覆盖项**：本机无 `psql`/`docker` 环境，PostgreSQL 16 运行时路径与 `Dockerfile` 容器构建尚未在真实 PostgreSQL 实例中实跑（当前已通过全量 Rust 编译/Clippy 检查与 SQLite WAL 全链路 E2E 验证，桌面端界面亦留待窗口实机目视复核）。
 
 ---
 

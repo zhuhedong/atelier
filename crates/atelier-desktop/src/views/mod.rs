@@ -7,6 +7,7 @@ pub mod settings;
 pub mod settings_ai;
 pub mod settings_mcp;
 pub mod settings_sync;
+pub mod settings_sync_server;
 pub mod split;
 pub mod ssh;
 pub mod store;

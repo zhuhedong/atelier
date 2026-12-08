@@ -5,6 +5,15 @@
 //! DB connections, RDP assets, and already-encrypted `vault.enc`) are compressed with zstd
 //! and encrypted with Argon2id + ChaCha20-Poly1305 before leaving the local machine.
 
+pub mod outbox;
+pub mod remote;
+
+pub use outbox::{AuditWatermark, LocalItemState, OutboxEntry, SyncStateStore};
+pub use remote::{
+    CreateKnowledgeShareOptions, CreatedShareLink, RemoteSyncClient, RemoteSyncReport,
+    RemoteSyncSession,
+};
+
 use argon2::{Algorithm, Argon2, Params, Version};
 use atelier_ai::NetworkClientConfig;
 use base64::Engine as _;
@@ -43,6 +52,22 @@ pub enum SyncError {
     Serde(#[from] serde_json::Error),
     #[error("git sync command failed: {0}")]
     GitFailed(String),
+    #[error("cryptographic error: {0}")]
+    Crypto(String),
+    #[error("device has been remotely revoked")]
+    DeviceRevoked,
+    #[error("bulk deletion safety circuit breaker triggered ({delete_count}/{active_count} items)")]
+    BulkDeleteConfirmRequired {
+        challenge: String,
+        delete_count: usize,
+        active_count: usize,
+    },
+    #[error("remote sync server error ({status} {code}): {message}")]
+    RemoteApi {
+        status: u16,
+        code: String,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +83,12 @@ pub enum SyncBackendConfig {
     },
     /// Syncs encrypted archive in a user-managed private Git repository directory.
     GitRepo { repo_dir: PathBuf, branch: String },
+    /// RFC-07 multi-user zero-knowledge sync, retention & safe share service.
+    AtelierServer {
+        server_url: String,
+        email: String,
+        active_scope_id: String,
+    },
 }
 
 /// High-level non-sensitive summary of a [`SyncSnapshot`] suitable for UI cards & logs.
@@ -568,7 +599,7 @@ pub fn restore_encrypted_backup(
     Ok(snap.apply_to_data_dir(data_dir)?)
 }
 
-fn build_http(net: &NetworkClientConfig) -> Result<Client, SyncError> {
+pub(crate) fn build_http(net: &NetworkClientConfig) -> Result<Client, SyncError> {
     let builder = atelier_ai::configure_reqwest_client(
         Client::builder().connect_timeout(Duration::from_secs(15)),
         net,

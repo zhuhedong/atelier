@@ -358,6 +358,35 @@ pub fn render_knowledge_pane(
         }))
     });
 
+    let share_open = ks.active_drawer == KnowledgeDrawer::Share;
+    let share_btn = (!compact
+        && app.config.sync.is_server_bound()
+        && ks.selected_doc_id.is_some())
+    .then(|| {
+        v3_btn(
+            "kn-tb-share",
+            "分享",
+            Some(Icon::Link),
+            if share_open {
+                BtnKind::Active
+            } else {
+                BtnKind::Ghost
+            },
+            false,
+            pal,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            if this.knowledge.active_drawer == KnowledgeDrawer::Share {
+                this.knowledge.active_drawer = KnowledgeDrawer::None;
+            } else {
+                this.knowledge.active_drawer = KnowledgeDrawer::Share;
+                super::share_drawer::start_refresh_shares_task(this, cx);
+            }
+            this.knowledge.close_popovers();
+            cx.notify();
+        }))
+    });
+
     let more_btn = icon_btn("kn-tb-more", Icon::MoreHorizontal, ks.more_menu_open, pal).on_click(
         cx.listener(|this, _, _, cx| {
             let next = !this.knowledge.more_menu_open;
@@ -376,6 +405,7 @@ pub fn render_knowledge_pane(
         .when_some(clip_btn, |el, b| el.child(b))
         .when_some(hl_btn, |el, b| el.child(b))
         .when_some(ask_btn, |el, b| el.child(b))
+        .when_some(share_btn, |el, b| el.child(b))
         .child(more_btn);
 
     let body_area: AnyElement = match &ks.selected_parsed {
@@ -553,6 +583,25 @@ pub fn render_knowledge_pane(
                         cx.notify();
                     })),
                 )
+                .when(app.config.sync.is_server_bound(), |el| {
+                    el.child(
+                        sidebar_row(
+                            "kn-m-compact-share",
+                            Some(Icon::Link),
+                            "安全分享",
+                            None,
+                            share_open,
+                            pal,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.knowledge.more_menu_open = false;
+                            this.knowledge.confirm_delete_doc_id = None;
+                            this.knowledge.active_drawer = KnowledgeDrawer::Share;
+                            super::share_drawer::start_refresh_shares_task(this, cx);
+                            cx.notify();
+                        })),
+                    )
+                })
                 .child(div().my(px(4.0)).h(px(1.0)).w_full().bg(pal.line))
             })
             .child(

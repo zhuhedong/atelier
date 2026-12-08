@@ -116,6 +116,33 @@ pub struct SecretMetadata {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Item-level portable secret record used by RFC-07 zero-knowledge per-entry sync
+/// (`ns = "vault_secret"`). Wipes secret material on drop and never prints plaintext in `Debug`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct SyncedSecretRecord {
+    pub id: String,
+    pub label: String,
+    #[zeroize(skip)]
+    pub scope: SecretScope,
+    pub value: String,
+    #[zeroize(skip)]
+    pub created_at: DateTime<Utc>,
+    #[zeroize(skip)]
+    pub updated_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for SyncedSecretRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncedSecretRecord")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("scope", &self.scope)
+            .field("value", &"***REDACTED***")
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct StoredSecret {
     id: String,
@@ -312,6 +339,135 @@ impl VaultManager {
             return Err(VaultError::Locked);
         }
         self.unlock_or_init_with_os_keyring()
+    }
+
+    /// Unlocks or initializes the local `vault.enc` using a 256-bit `UserRootKey` unwrapped from
+    /// the RFC-07 KEK/DEK zero-knowledge key bundle. Solves cross-device OS Keyring isolation.
+    pub fn unlock_or_init_with_raw_key(&mut self, key_bytes: &[u8; 32]) -> Result<(), VaultError> {
+        let master = MasterKey(*key_bytes);
+        if self.exists_on_disk() {
+            let raw = std::fs::read_to_string(&self.path)?;
+            let env: VaultEnvelope = serde_json::from_str(&raw)?;
+            let payload = decrypt_envelope(&env, &master)?;
+            self.master_key = Some(master);
+            self.payload = Some(payload);
+            self.last_activity = Instant::now();
+            Ok(())
+        } else {
+            let mut salt = [0u8; 16];
+            rand::thread_rng().fill_bytes(&mut salt);
+            self.kdf_salt = salt;
+            self.master_key = Some(master);
+            self.payload = Some(VaultPayload::default());
+            self.last_activity = Instant::now();
+            self.persist()
+        }
+    }
+
+    /// Re-encrypts an already-unlocked vault under a unified 256-bit `UserRootKey` (e.g. when
+    /// binding an existing local vault to an RFC-07 multi-device sync server), optionally
+    /// updating the OS Keyring so Touch ID / Windows Hello seamless unlock continues working.
+    pub fn rekey_with_raw_key(
+        &mut self,
+        new_key_bytes: &[u8; 32],
+        save_to_os_keyring: bool,
+    ) -> Result<(), VaultError> {
+        self.check_idle_lock();
+        if self.payload.is_none() {
+            return Err(VaultError::Locked);
+        }
+        if save_to_os_keyring {
+            let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
+                .map_err(|e| VaultError::Keyring(e.to_string()))?;
+            let encoded = B64.encode(new_key_bytes);
+            entry
+                .set_password(&encoded)
+                .map_err(|e| VaultError::Keyring(e.to_string()))?;
+        }
+        self.master_key = Some(MasterKey(*new_key_bytes));
+        self.last_activity = Instant::now();
+        self.persist()
+    }
+
+    /// Exports all syncable secrets as per-entry records for RFC-07 `ns = "vault_secret"` E2EE
+    /// synchronization, excluding device-local secret IDs (such as per-device sync refresh tokens).
+    pub fn export_syncable_secrets(
+        &mut self,
+        exclude_ids: &[&str],
+    ) -> Result<Vec<SyncedSecretRecord>, VaultError> {
+        self.check_idle_lock();
+        let payload = self.payload.as_ref().ok_or(VaultError::Locked)?;
+        self.last_activity = Instant::now();
+        let out = payload
+            .secrets
+            .values()
+            .filter(|s| !exclude_ids.iter().any(|ex| *ex == s.id))
+            .map(|s| SyncedSecretRecord {
+                id: s.id.clone(),
+                label: s.label.clone(),
+                scope: s.scope,
+                value: s.value.clone(),
+                created_at: s.created_at,
+                updated_at: s.updated_at,
+            })
+            .collect();
+        Ok(out)
+    }
+
+    /// Merges a decrypted remote `SyncedSecretRecord` into the local vault using `updated_at`
+    /// ordering. Returns `Ok(true)` if the local entry was inserted or updated.
+    pub fn merge_synced_secret(&mut self, record: SyncedSecretRecord) -> Result<bool, VaultError> {
+        self.check_idle_lock();
+        let changed = {
+            let payload = self.payload.as_mut().ok_or(VaultError::Locked)?;
+            let should_apply = match payload.secrets.get(&record.id) {
+                None => true,
+                Some(existing) => {
+                    record.updated_at > existing.updated_at
+                        || (record.updated_at == existing.updated_at
+                            && (existing.label != record.label
+                                || existing.scope != record.scope
+                                || existing.value != record.value))
+                }
+            };
+            if should_apply {
+                payload.secrets.insert(
+                    record.id.clone(),
+                    StoredSecret {
+                        id: record.id.clone(),
+                        label: record.label.clone(),
+                        scope: record.scope,
+                        value: record.value.clone(),
+                        created_at: record.created_at,
+                        updated_at: record.updated_at,
+                    },
+                );
+            }
+            should_apply
+        };
+        self.last_activity = Instant::now();
+        if changed {
+            self.persist()?;
+        }
+        Ok(changed)
+    }
+
+    /// Deletes a secret locally when applying a remote soft-delete tombstone.
+    /// Returns `Ok(true)` if an entry existed and was removed.
+    pub fn delete_synced_secret_if_present(&mut self, secret_id: &str) -> Result<bool, VaultError> {
+        self.check_idle_lock();
+        let removed = {
+            let payload = self.payload.as_mut().ok_or(VaultError::Locked)?;
+            payload.secrets.remove(secret_id)
+        };
+        if let Some(mut s) = removed {
+            s.zeroize();
+            self.last_activity = Instant::now();
+            self.persist()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     /// Inserts or updates a secret and atomically persists the re-encrypted vault to disk.
@@ -693,5 +849,59 @@ mod tests {
         ));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn raw_root_key_rekey_and_per_item_secret_sync_roundtrip() {
+        let path_mac = temp_vault_path("sync-mac");
+        let path_win = temp_vault_path("sync-win");
+        let root_key = [0x5Au8; 32];
+
+        // Mac starts on local passphrase, then rekeys onto unified UserRootKey
+        let mut mac = VaultManager::new(&path_mac, Duration::from_secs(900));
+        mac.initialize_with_passphrase("old-local-pass").unwrap();
+        mac.put_secret(
+            Some("sec_db_prod".into()),
+            "Prod PG",
+            SecretScope::Db,
+            SecretValue::new("pg-super-secret"),
+        )
+        .unwrap();
+        mac.put_secret(
+            Some("sec_device_refresh".into()),
+            "Local Device Refresh",
+            SecretScope::Sync,
+            SecretValue::new("device-only-token"),
+        )
+        .unwrap();
+        mac.rekey_with_raw_key(&root_key, false).unwrap();
+
+        // Reopen Mac vault using the raw root key
+        mac.lock();
+        mac.unlock_or_init_with_raw_key(&root_key).unwrap();
+
+        // Export syncable records excluding device-only refresh token
+        let exported = mac
+            .export_syncable_secrets(&["sec_device_refresh"])
+            .unwrap();
+        assert_eq!(exported.len(), 1);
+        assert_eq!(exported[0].id, "sec_db_prod");
+        assert!(!format!("{:?}", exported[0]).contains("pg-super-secret"));
+
+        // Windows initializes with same raw root key and merges per-item records
+        let mut win = VaultManager::new(&path_win, Duration::from_secs(900));
+        win.unlock_or_init_with_raw_key(&root_key).unwrap();
+        for rec in exported {
+            assert!(win.merge_synced_secret(rec).unwrap());
+        }
+        assert_eq!(
+            win.get_secret_for_host("sec_db_prod").unwrap().expose(),
+            "pg-super-secret"
+        );
+        assert!(win.delete_synced_secret_if_present("sec_db_prod").unwrap());
+        assert!(!win.delete_synced_secret_if_present("sec_db_prod").unwrap());
+
+        let _ = std::fs::remove_file(&path_mac);
+        let _ = std::fs::remove_file(&path_win);
     }
 }

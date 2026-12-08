@@ -15,6 +15,9 @@ use crate::ui::{
     v3_input,
 };
 use crate::views::settings::section_head;
+use crate::views::settings_sync_server::{
+    ServerSyncPanelState, render_server_backend_fields, render_server_management_cards,
+};
 use atelier_host_core::{AppPaths, HostConfig, TaskStatus};
 use atelier_sync::{
     SyncOutcome, SyncSnapshot, export_encrypted_backup, inspect_envelope_meta,
@@ -36,6 +39,7 @@ pub enum SyncBackendTab {
     LocalFolder,
     WebDav,
     GitRepo,
+    AtelierServer,
 }
 
 impl SyncBackendTab {
@@ -44,11 +48,14 @@ impl SyncBackendTab {
             Self::LocalFolder => "local_folder",
             Self::WebDav => "webdav",
             Self::GitRepo => "git_repo",
+            Self::AtelierServer => "atelier_server",
         }
     }
 
     pub fn from_config(s: &str) -> Self {
-        if s.eq_ignore_ascii_case("webdav") {
+        if s.eq_ignore_ascii_case("atelier_server") {
+            Self::AtelierServer
+        } else if s.eq_ignore_ascii_case("webdav") {
             Self::WebDav
         } else if s.eq_ignore_ascii_case("git_repo") {
             Self::GitRepo
@@ -102,6 +109,7 @@ pub struct SyncViewState {
     pub last_conflict_backup: Option<PathBuf>,
     pub last_conflict_meta: Option<(String, DateTime<Utc>, usize)>,
     pub last_summary: String,
+    pub server: ServerSyncPanelState,
 
     async_tx: mpsc::Sender<SyncAsyncEvent>,
     async_rx: mpsc::Receiver<SyncAsyncEvent>,
@@ -246,6 +254,8 @@ impl SyncViewState {
             None => "尚未同步".into(),
         };
 
+        let server = ServerSyncPanelState::new(config, window, cx);
+
         Self {
             backend,
             local_folder_input,
@@ -263,6 +273,7 @@ impl SyncViewState {
             last_conflict_backup: None,
             last_conflict_meta: None,
             last_summary,
+            server,
             async_tx,
             async_rx,
             _subscriptions: vec![sub_pass, sub_dav_pw, sub_dir, sub_git],
@@ -302,6 +313,24 @@ impl SyncViewState {
             let bp = config.sync.last_backup_path.clone();
             self.backup_path_input
                 .update(cx, |i, cx| i.set_value(bp, window, cx));
+        }
+        if !config.sync.server_url.is_empty() {
+            let su = config.sync.server_url.clone();
+            self.server
+                .server_url_input
+                .update(cx, |i, cx| i.set_value(su, window, cx));
+        }
+        if !config.sync.server_email.is_empty() {
+            let em = config.sync.server_email.clone();
+            self.server
+                .server_email_input
+                .update(cx, |i, cx| i.set_value(em, window, cx));
+        }
+        if !config.sync.share_base_url.is_empty() {
+            let sb = config.sync.share_base_url.clone();
+            self.server
+                .share_base_url_input
+                .update(cx, |i, cx| i.set_value(sb, window, cx));
         }
     }
 }
@@ -516,7 +545,7 @@ impl AtelierApp {
     /// Drains background Sync & Backup completion events, reloading `HostConfig` and live module
     /// stores from disk after any Pull / Restore so stale memory NEVER clobbers pulled files!
     pub fn drain_sync_events(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let mut changed = false;
+        let mut changed = self.drain_server_sync_events(window, cx);
         let mut events = Vec::new();
         while let Ok(ev) = self.sync.async_rx.try_recv() {
             events.push(ev);
@@ -678,6 +707,10 @@ impl AtelierApp {
 
     fn sync_push_internal(&mut self, silent: bool, cx: &mut Context<Self>) {
         if self.sync.busy {
+            return;
+        }
+        if self.sync.backend == SyncBackendTab::AtelierServer {
+            self.server_sync_now(silent, None, cx);
             return;
         }
         if !silent {
@@ -861,11 +894,16 @@ impl AtelierApp {
                 });
                 cx.notify();
             }
+            SyncBackendTab::AtelierServer => {}
         }
     }
 
     pub fn sync_pull_now(&mut self, cx: &mut Context<Self>) {
         if self.sync.busy {
+            return;
+        }
+        if self.sync.backend == SyncBackendTab::AtelierServer {
+            self.server_sync_now(false, None, cx);
             return;
         }
         if !self.sync.pending_pull_confirm {
@@ -1008,6 +1046,7 @@ impl AtelierApp {
                 });
                 cx.notify();
             }
+            SyncBackendTab::AtelierServer => {}
         }
     }
 
@@ -1181,12 +1220,19 @@ pub fn render_sync_tab(
     } else {
         "本机"
     };
-    let remote_name = app
-        .config
-        .sync
-        .last_remote_device
-        .clone()
-        .unwrap_or_else(|| "另一台电脑".into());
+    let remote_name = if app.sync.backend == SyncBackendTab::AtelierServer {
+        if app.config.sync.is_server_bound() && !app.config.sync.server_email.is_empty() {
+            app.config.sync.server_email.clone()
+        } else {
+            "云端服务端".into()
+        }
+    } else {
+        app.config
+            .sync
+            .last_remote_device
+            .clone()
+            .unwrap_or_else(|| "另一台电脑".into())
+    };
     let sync_stamp = app
         .config
         .sync
@@ -1301,6 +1347,7 @@ pub fn render_sync_tab(
                                     SyncBackendTab::WebDav => "经 WebDAV 同步",
                                     SyncBackendTab::GitRepo => "经私有 Git 目录同步",
                                     SyncBackendTab::LocalFolder => "经网盘目录同步",
+                                    SyncBackendTab::AtelierServer => "经零知识服务端保留",
                                 }),
                         ),
                 )
@@ -1347,6 +1394,23 @@ pub fn render_sync_tab(
                 this.sync.backend = SyncBackendTab::GitRepo;
                 this.config.sync.backend = SyncBackendTab::GitRepo.as_str().into();
                 this.save_config();
+                cx.notify();
+            })),
+        )
+        .child(
+            seg_item(
+                "sync-be-server",
+                "服务端保留",
+                app.sync.backend == SyncBackendTab::AtelierServer,
+                pal,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.sync.backend = SyncBackendTab::AtelierServer;
+                this.config.sync.backend = SyncBackendTab::AtelierServer.as_str().into();
+                this.save_config();
+                if this.config.sync.is_server_bound() {
+                    this.server_refresh_dashboard(cx);
+                }
                 cx.notify();
             })),
         );
@@ -1449,8 +1513,10 @@ pub fn render_sync_tab(
                     ),
             )
             .into_any_element(),
+        SyncBackendTab::AtelierServer => render_server_backend_fields(app, pal, cx),
     };
 
+    let is_server = app.sync.backend == SyncBackendTab::AtelierServer;
     let auto_mins = app.config.sync.auto_sync_interval_mins;
     let main_card = settings_card(pal)
         .child(device_header)
@@ -1464,52 +1530,54 @@ pub fn render_sync_tab(
                     .child(backend_fields),
             ),
         )
-        .child(
-            kv_row_top("同步口令", false, pal).child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(6.0))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap(px(8.0))
-                            .items_center()
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    v3_input(&app.sync.passphrase_input, pal.bg_1, false)
-                                        .mask_toggle(),
-                                ),
-                            )
-                            .child(
-                                v3_btn(
-                                    "sync-save-pass",
-                                    if pass_bound.is_some() {
-                                        "更新口令"
-                                    } else {
-                                        "存保险库"
-                                    },
-                                    None,
-                                    BtnKind::Secondary,
-                                    false,
-                                    pal,
+        .when(!is_server, |el| {
+            el.child(
+                kv_row_top("同步口令", false, pal).child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(6.0))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap(px(8.0))
+                                .items_center()
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        v3_input(&app.sync.passphrase_input, pal.bg_1, false)
+                                            .mask_toggle(),
+                                    ),
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.sync_save_passphrase_to_vault(window, cx);
-                                })),
-                            ),
-                    )
-                    .when(pass_bound.is_some(), |el| {
-                        el.child(
-                            div()
-                                .text_size(px(12.0))
-                                .line_height(px(16.0))
-                                .text_color(pal.text_3)
-                                .child("已保存在保险库中，留空即可自动读取"),
+                                .child(
+                                    v3_btn(
+                                        "sync-save-pass",
+                                        if pass_bound.is_some() {
+                                            "更新口令"
+                                        } else {
+                                            "存保险库"
+                                        },
+                                        None,
+                                        BtnKind::Secondary,
+                                        false,
+                                        pal,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.sync_save_passphrase_to_vault(window, cx);
+                                    })),
+                                ),
                         )
-                    }),
-            ),
-        )
+                        .when(pass_bound.is_some(), |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .line_height(px(16.0))
+                                    .text_color(pal.text_3)
+                                    .child("已保存在保险库中，留空即可自动读取"),
+                            )
+                        }),
+                ),
+            )
+        })
         .child(
             kv_row("冲突与同步", false, pal)
                 .child(
@@ -1556,30 +1624,32 @@ pub fn render_sync_tab(
                                 }
                             })),
                         )
-                        .child(
-                            v3_btn(
-                                "sync-pull",
-                                if app.sync.pending_pull_confirm {
-                                    "确认拉取"
-                                } else {
-                                    "拉取"
-                                },
-                                None,
-                                if app.sync.pending_pull_confirm {
-                                    BtnKind::Danger
-                                } else {
-                                    BtnKind::Secondary
-                                },
-                                false,
-                                pal,
+                        .when(!is_server, |el| {
+                            el.child(
+                                v3_btn(
+                                    "sync-pull",
+                                    if app.sync.pending_pull_confirm {
+                                        "确认拉取"
+                                    } else {
+                                        "拉取"
+                                    },
+                                    None,
+                                    if app.sync.pending_pull_confirm {
+                                        BtnKind::Danger
+                                    } else {
+                                        BtnKind::Secondary
+                                    },
+                                    false,
+                                    pal,
+                                )
+                                .when(app.sync.busy, |el| el.opacity(0.55))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if !this.sync.busy {
+                                        this.sync_pull_now(cx);
+                                    }
+                                })),
                             )
-                            .when(app.sync.busy, |el| el.opacity(0.55))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if !this.sync.busy {
-                                    this.sync_pull_now(cx);
-                                }
-                            })),
-                        )
+                        })
                         .when(app.sync.pending_pull_confirm, |el| {
                             el.child(
                                 v3_btn("sync-pull-cancel", "取消", None, BtnKind::Ghost, false, pal)
@@ -1845,16 +1915,23 @@ pub fn render_sync_tab(
             )
     });
 
+    let server_cards = if is_server {
+        render_server_management_cards(app, pal, cx)
+    } else {
+        None
+    };
+
     v_flex()
         .w_full()
         .child(section_head(
             "同步与备份",
-            "两台电脑之间的内容先在本机加密再传输，中转的网盘看不到明文",
+            "内容先在本机端到端加密再传输，中转网盘与服务端均看不到明文",
             pal,
         ))
         .child(main_card)
         .when_some(status_note, |el, s| el.child(s))
         .when_some(conflict_notice, |el, n| el.child(n))
+        .when_some(server_cards, |el, card| el.child(card))
         .into_any_element()
 }
 
@@ -1923,6 +2000,80 @@ mod tests {
         assert!(export_encrypted_backup(&data_mac, &bak, "mac-m4", &fetched).unwrap() > 64);
         let dr_dir = root.join("dr_out");
         assert_eq!(restore_encrypted_backup(&bak, &dr_dir, &fetched).unwrap(), 4);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[::core::prelude::v1::test]
+    fn server_sync_session_vault_roundtrip_and_zero_plaintext_config() {
+        use crate::views::settings_sync_server::{
+            load_server_session_from_vault, save_server_session_to_vault,
+        };
+        use atelier_sync::RemoteSyncSession;
+        use atelier_sync_proto::{Key32, UserIdentityMaterial};
+        use std::collections::BTreeMap;
+        use uuid::Uuid;
+
+        let root = std::env::temp_dir().join(format!(
+            "atelier-srv-ui-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut vm = VaultManager::new(root.join("vault.enc"), Duration::from_secs(300));
+        vm.initialize_with_passphrase("vault-master-key").unwrap();
+        let vault = Arc::new(Mutex::new(vm));
+
+        let mut cfg = HostConfig::default();
+        assert!(!cfg.sync.is_server_bound());
+
+        let identity = UserIdentityMaterial::generate();
+        let scope_id = Uuid::new_v4();
+        let mut session = RemoteSyncSession {
+            server_url: "https://sync.atelier.local".into(),
+            email: "ops@atelier.local".into(),
+            user_id: Uuid::new_v4(),
+            device_id: Uuid::new_v4(),
+            personal_scope_id: scope_id,
+            access_token: "eyJhbGciOiJIUzI1NiJ9.supersecret.sig".into(),
+            refresh_token: "rt_super_secret_token_value".into(),
+            identity,
+            device_sign_secret: [0x11; 32],
+            cached_scope_keys_b64: BTreeMap::new(),
+        };
+        session.put_scope_key(scope_id, 1, &Key32::from_bytes([0x5A; 32]));
+
+        let sec_id = save_server_session_to_vault(&vault, None, &session).unwrap();
+        cfg.sync.backend = SyncBackendTab::AtelierServer.as_str().into();
+        cfg.sync.server_url = session.server_url.clone();
+        cfg.sync.server_email = session.email.clone();
+        cfg.sync.server_user_id = Some(session.user_id.to_string());
+        cfg.sync.server_device_id = Some(session.device_id.to_string());
+        cfg.sync.active_scope_id = Some(scope_id.to_string());
+        cfg.sync.server_session_secret_id = Some(sec_id);
+        assert!(cfg.sync.is_server_bound());
+        assert_eq!(
+            SyncBackendTab::from_config(&cfg.sync.backend),
+            SyncBackendTab::AtelierServer
+        );
+
+        let cfg_path = root.join("config.json");
+        cfg.save(&cfg_path).unwrap();
+        let raw_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(
+            !raw_cfg.contains("supersecret")
+                && !raw_cfg.contains("rt_super_secret_token_value"),
+            "config.json must never contain plaintext tokens or keys"
+        );
+
+        let loaded = load_server_session_from_vault(&vault, &cfg).unwrap();
+        assert_eq!(loaded.user_id, session.user_id);
+        assert_eq!(loaded.refresh_token, session.refresh_token);
+        assert_eq!(loaded.personal_scope_id, scope_id);
+        assert_eq!(
+            loaded.get_scope_key(scope_id, 1).unwrap().as_bytes(),
+            &[0x5A; 32]
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -11,6 +11,7 @@
 pub mod drawers;
 pub mod markdown_view;
 pub mod reader_editor;
+pub mod share_drawer;
 pub mod sidebar;
 pub mod tasks;
 #[cfg(test)]
@@ -98,6 +99,7 @@ pub enum KnowledgeDrawer {
     RssFeeds,
     RagChat,
     Graph,
+    Share,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,6 +300,9 @@ pub struct KnowledgeViewState {
     pub rag_answer: Option<RagAnswer>,
     pub rag_busy: bool,
 
+    // Server-bound Zero-Knowledge Safe Share Link state
+    pub share: share_drawer::KnowledgeShareState,
+
     pub async_events: Arc<Mutex<Vec<KnowledgeAsyncEvent>>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -370,6 +375,7 @@ impl KnowledgeViewState {
         let rag_question_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("输入问题后按回车，如「总结核心步骤」")
         });
+        let share = share_drawer::KnowledgeShareState::new(window, cx);
 
         let sub_search =
             cx.subscribe_in(&search_input, window, |this, input, event: &InputEvent, window, cx| {
@@ -622,6 +628,7 @@ impl KnowledgeViewState {
             rag_selected_provider: 0,
             rag_answer: None,
             rag_busy: false,
+            share,
             async_events: Arc::new(Mutex::new(Vec::new())),
             _subscriptions: vec![
                 sub_search,

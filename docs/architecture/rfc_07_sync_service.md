@@ -246,7 +246,7 @@ sequenceDiagram
     Note over C: 1. 安全预检 (禁 Vault / 检 ai_exclude / Runbook 脱敏)
     Note over C: 2. 组装 ShareBundle (Markdown + 引用的 assets 块 + 可选划线)
     Note over C: 3. 随机生成 32B ShareKey (与 ScopeKey 零关联)
-    Note over C: 4. 若设提取码: ContentKey = Argon2id(ShareKey || code, pw_salt)
+    Note over C: 4. 若设提取码: ContentKey = KDF(ShareKey || code, pw_salt)
     Note over C: 5. ChaCha20-Poly1305 加密 manifest 与资产块
     C->>S: POST /v1/shares (密文 manifest + 策略 + 可选 access_code_verifier)
     S-->>C: 返回 share_id 与附件块预签名上传 URL
@@ -273,7 +273,7 @@ sequenceDiagram
 
 ### 5.4 访问口令（提取码）与防爆破规范
 当用户启用提取码（支持 4–32 位自定义口令或系统生成的 6 位字母数字码）时：
-- **内容加密密钥**：`ContentKey = Argon2id(ShareKey || 0x00 || access_code, access_code_salt)`（参数 `m=32MiB, t=2, p=1`，兼顾浏览器 WASM 解密流畅度与防离线破解）；
+- **内容加密密钥**：默认采用浏览器原生 `SubtleCrypto` 加速且零外部 WASM 依赖的 `PBKDF2-HMAC-SHA256`（`ContentKey = PBKDF2-HMAC-SHA256(ShareKey || 0x00 || access_code, access_code_salt, 310_000)`，并在 HTTP 局域网无 `crypto.subtle` 场景自动回退纯 JS 实现），同时 `access_code_params_json` 显式记录算法与迭代参数并兼容扩展 `argon2id`；
 - **服务端防爆破校验值**：`code_proof = HMAC-SHA256(access_code, "atelier-share-proof|" || share_id)`，服务端存 `Argon2id(code_proof, verifier_salt)`；
 - **限流熔断**：同一 `(share_id, client_ip)` 连续输错 5 次锁定 15 分钟；同一 `share_id` 全网累计输错 30 次自动暂停分享并通知创建者。
 

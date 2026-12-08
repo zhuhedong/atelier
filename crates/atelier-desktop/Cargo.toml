@@ -12,6 +12,7 @@ atelier-vault.workspace = true
 atelier-ai.workspace = true
 atelier-modman.workspace = true
 atelier-sync.workspace = true
+atelier-sync-proto.workspace = true
 atelier-host-core.workspace = true
 atelier-db-proto.workspace = true
 mod-knowledge.workspace = true

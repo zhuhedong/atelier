@@ -51,17 +51,17 @@ jobs:
         run: |
           set -euo pipefail
 
-          echo "::group::Red-line 1: mod-db and atelier-desktop must contain zero heavy DB drivers"
+          echo "::group::Red-line 1: mod-db and atelier-desktop must contain zero heavy DB drivers or sync server"
           mod_db_tree="$(cargo tree -p mod-db -e normal --locked --prefix none)"
-          if printf '%s\n' "$mod_db_tree" | grep -Eiq '(rusqlite|libsqlite3|postgres|mysql|redis|mongodb)'; then
-            echo "::error::Red-line violation: mod-db normal dependency tree contains a forbidden heavy database driver!"
-            printf '%s\n' "$mod_db_tree" | grep -Ei '(rusqlite|libsqlite3|postgres|mysql|redis|mongodb)'
+          if printf '%s\n' "$mod_db_tree" | grep -Eiq '(rusqlite|libsqlite3|postgres|mysql|redis|mongodb|atelier-sync-server|sqlx)'; then
+            echo "::error::Red-line violation: mod-db normal dependency tree contains a forbidden heavy database driver or server crate!"
+            printf '%s\n' "$mod_db_tree" | grep -Ei '(rusqlite|libsqlite3|postgres|mysql|redis|mongodb|atelier-sync-server|sqlx)'
             exit 1
           fi
           desktop_tree="$(cargo tree -p atelier-desktop -e normal --locked --prefix none)"
-          if printf '%s\n' "$desktop_tree" | grep -Eq '^(tokio-postgres|mysql_async|redis|mongodb) '; then
-            echo "::error::Red-line violation: atelier-desktop normal dependency tree contains a heavy DB driver!"
-            printf '%s\n' "$desktop_tree" | grep -E '^(tokio-postgres|mysql_async|redis|mongodb) '
+          if printf '%s\n' "$desktop_tree" | grep -Eq '^(tokio-postgres|mysql_async|redis|mongodb|atelier-sync-server|sqlx) '; then
+            echo "::error::Red-line violation: atelier-desktop normal dependency tree contains a heavy DB driver or sync server crate!"
+            printf '%s\n' "$desktop_tree" | grep -E '^(tokio-postgres|mysql_async|redis|mongodb|atelier-sync-server|sqlx) '
             exit 1
           fi
           echo "OK: mod-db and atelier-desktop respect the zero-heavy-driver microkernel boundary."
@@ -74,7 +74,7 @@ jobs:
             printf '%s\n' "$ws_tree" | grep -E '^openssl-sys '
             exit 1
           fi
-          for pkg in mod-db mod-ssh mod-knowledge drv-sqlite drv-postgres drv-mysql drv-redis drv-clickhouse drv-mongodb atelier-ai atelier-modman atelier-sync; do
+          for pkg in mod-db mod-ssh mod-knowledge drv-sqlite drv-postgres drv-mysql drv-redis drv-clickhouse drv-mongodb atelier-ai atelier-modman atelier-sync atelier-sync-proto atelier-sync-server; do
             pkg_tree="$(cargo tree -p "$pkg" -e normal --locked --prefix none)"
             if printf '%s\n' "$pkg_tree" | grep -Eq '^aws-lc-rs '; then
               echo "::error::Red-line violation: aws-lc-rs found in $pkg!"

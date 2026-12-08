@@ -252,11 +252,11 @@ impl Default for McpSettings {
 }
 
 /// Persisted E2E Sync & Encrypted Backup settings (strictly zero plaintext secrets;
-/// passphrases / WebDAV passwords are stored only by Vault Secret ID).
+/// passphrases / WebDAV passwords / RFC-07 server sessions are stored only by Vault Secret ID).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncProfile {
     pub device_id: String,
-    /// `"local_folder"`, `"webdav"`, `"git_repo"`, or `"s3"`.
+    /// `"local_folder"`, `"webdav"`, `"git_repo"`, `"s3"`, or `"atelier_server"`.
     pub backend: String,
     pub local_folder: String,
     pub webdav_url: String,
@@ -281,6 +281,37 @@ pub struct SyncProfile {
     pub s3_bucket: String,
     #[serde(default)]
     pub s3_object_key: String,
+    // RFC-07 multi-user zero-knowledge sync & retention server fields (zero plaintext secrets)
+    #[serde(default)]
+    pub server_url: String,
+    #[serde(default)]
+    pub server_email: String,
+    #[serde(default)]
+    pub server_user_id: Option<String>,
+    #[serde(default)]
+    pub server_device_id: Option<String>,
+    #[serde(default)]
+    pub active_scope_id: Option<String>,
+    #[serde(default)]
+    pub server_session_secret_id: Option<String>,
+    #[serde(default)]
+    pub share_base_url: String,
+    #[serde(default = "default_true_flag")]
+    pub auto_audit_sync: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+impl SyncProfile {
+    /// Returns `true` when an RFC-07 zero-knowledge server account is bound to this workbench,
+    /// unlocking multi-device retention, trash/revision recovery and safe share links.
+    pub fn is_server_bound(&self) -> bool {
+        !self.server_url.trim().is_empty()
+            && self.server_session_secret_id.is_some()
+            && self.active_scope_id.is_some()
+    }
 }
 
 impl Default for SyncProfile {
@@ -302,6 +333,14 @@ impl Default for SyncProfile {
             s3_endpoint: String::new(),
             s3_bucket: String::new(),
             s3_object_key: String::new(),
+            server_url: String::new(),
+            server_email: String::new(),
+            server_user_id: None,
+            server_device_id: None,
+            active_scope_id: None,
+            server_session_secret_id: None,
+            share_base_url: String::new(),
+            auto_audit_sync: true,
         }
     }
 }

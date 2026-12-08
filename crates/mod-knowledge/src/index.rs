@@ -10,7 +10,7 @@ pub use crate::markdown::{MarkdownChunk, TocHeading, chunk_markdown, extract_toc
 pub use crate::model::{DiskSyncReport, GraphEdge, GraphNode, KnowledgeGraph};
 use crate::model::{
     DocVersion, ExecutableSnippet, Frontmatter, Highlight, HighlightColor, IndexedDocSummary,
-    ItemState, KnowledgeKind, KnowledgeSearchHit, SpaceConfig,
+    ItemState, KnowledgeKind, KnowledgeSearchHit, SpaceConfig, SyncedDocReadState, SyncedItemState,
 };
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -1541,6 +1541,266 @@ impl KnowledgeIndex {
         zip.write_all(md.as_bytes())?;
         zip.finish()?;
         Ok(())
+    }
+
+    // =====================================================================
+    // RFC-07 Non-Derived User State Sync Export / Merge & Logical File Scan
+    // =====================================================================
+
+    /// Exports all 5-color highlights stored in this Space's local DB for RFC-07 `kb_highlight` sync.
+    pub fn export_all_highlights(&self) -> Result<Vec<Highlight>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, doc_id, quote, prefix, suffix, start_offset, color, note, revision, created_at, updated_at
+             FROM highlights ORDER BY updated_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, String>(10)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, doc_id, quote, prefix, suffix, offset, color_s, note, rev, cr, up) = row?;
+            let created_at = DateTime::parse_from_rfc3339(&cr)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            let updated_at = DateTime::parse_from_rfc3339(&up)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or(created_at);
+            out.push(Highlight {
+                id,
+                doc_id,
+                quote,
+                prefix,
+                suffix,
+                start_offset: offset.max(0) as usize,
+                color: HighlightColor::from_str_lossy(&color_s),
+                note,
+                revision: rev,
+                created_at,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Merges a synced `Highlight` using `updated_at` ordering. Returns `true` if applied.
+    pub fn upsert_synced_highlight(&self, hl: &Highlight) -> Result<bool> {
+        let existing_ts: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT updated_at FROM highlights WHERE id = ?1",
+                params![hl.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(ts_s) = existing_ts
+            && let Ok(existing_dt) = DateTime::parse_from_rfc3339(&ts_s)
+            && existing_dt.with_timezone(&Utc) > hl.updated_at
+        {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "INSERT INTO highlights (id, doc_id, quote, prefix, suffix, start_offset, color, note, revision, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+               doc_id = excluded.doc_id, quote = excluded.quote, prefix = excluded.prefix,
+               suffix = excluded.suffix, start_offset = excluded.start_offset,
+               color = excluded.color, note = excluded.note, revision = excluded.revision,
+               updated_at = excluded.updated_at",
+            params![
+                hl.id,
+                hl.doc_id,
+                hl.quote,
+                hl.prefix,
+                hl.suffix,
+                hl.start_offset as i64,
+                hl.color.as_str(),
+                hl.note,
+                hl.revision,
+                hl.created_at.to_rfc3339(),
+                hl.updated_at.to_rfc3339()
+            ],
+        )?;
+        Ok(true)
+    }
+
+    /// Deletes a highlight locally in response to a remote tombstone.
+    pub fn delete_synced_highlight(&self, highlight_id: &str) -> Result<bool> {
+        let n = self
+            .conn
+            .execute("DELETE FROM highlights WHERE id = ?1", params![highlight_id])?;
+        Ok(n > 0)
+    }
+
+    /// Exports all reading/collection `ItemState` rows for RFC-07 `kb_item_state` sync.
+    pub fn export_all_item_states(&self) -> Result<Vec<SyncedItemState>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT doc_id, favorite, later, archived, progress, visit_count, annotation, last_opened_at
+             FROM item_state",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i32>(1)?,
+                r.get::<_, i32>(2)?,
+                r.get::<_, i32>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, Option<String>>(7)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (doc_id, fav, later, arch, prog, visits, ann, opened) = row?;
+            let last_opened_at = opened
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|d| d.with_timezone(&Utc));
+            out.push(SyncedItemState {
+                doc_id,
+                state: ItemState {
+                    favorite: fav != 0,
+                    later: later != 0,
+                    archived: arch != 0,
+                    progress: prog.clamp(0, 100) as u8,
+                    visit_count: visits.max(0) as u64,
+                    annotation: ann,
+                    last_opened_at,
+                },
+            });
+        }
+        Ok(out)
+    }
+
+    /// Applies a remote `SyncedItemState` into `item_state`.
+    pub fn upsert_synced_item_state(&self, item: &SyncedItemState) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO item_state (doc_id, favorite, later, archived, progress, visit_count, annotation, last_opened_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(doc_id) DO UPDATE SET
+               favorite = excluded.favorite, later = excluded.later, archived = excluded.archived,
+               progress = excluded.progress, visit_count = MAX(item_state.visit_count, excluded.visit_count),
+               annotation = excluded.annotation, last_opened_at = COALESCE(excluded.last_opened_at, item_state.last_opened_at)",
+            params![
+                item.doc_id,
+                item.state.favorite as i32,
+                item.state.later as i32,
+                item.state.archived as i32,
+                item.state.progress as i64,
+                item.state.visit_count as i64,
+                item.state.annotation,
+                item.state.last_opened_at.map(|d| d.to_rfc3339())
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Exports all document read/unread markers for RFC-07 `kb_read_state` sync.
+    pub fn export_all_read_states(&self) -> Result<Vec<SyncedDocReadState>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT doc_id, is_read, updated_at FROM doc_read_state")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i32>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (doc_id, is_read, upd) = row?;
+            let updated_at = DateTime::parse_from_rfc3339(&upd)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            out.push(SyncedDocReadState {
+                doc_id,
+                is_read: is_read != 0,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Applies a remote `SyncedDocReadState` using `updated_at` LWW ordering.
+    pub fn upsert_synced_read_state(&self, st: &SyncedDocReadState) -> Result<bool> {
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT updated_at FROM doc_read_state WHERE doc_id = ?1",
+                params![st.doc_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(ts_s) = existing
+            && let Ok(dt) = DateTime::parse_from_rfc3339(&ts_s)
+            && dt.with_timezone(&Utc) > st.updated_at
+        {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "INSERT INTO doc_read_state (doc_id, is_read, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(doc_id) DO UPDATE SET is_read = excluded.is_read, updated_at = excluded.updated_at",
+            params![st.doc_id, st.is_read as i32, st.updated_at.to_rfc3339()],
+        )?;
+        Ok(true)
+    }
+
+    /// Lists all syncable `.md` documents `(doc_id, logical_rel_path, full_path)` and all
+    /// binary attachment files under `assets/` `(logical_rel_path, full_path)` in this Space.
+    #[allow(clippy::type_complexity)]
+    pub fn list_syncable_docs_and_assets(
+        &self,
+    ) -> Result<(Vec<(String, String, PathBuf)>, Vec<(String, PathBuf)>)> {
+        let mut docs = Vec::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, rel_path FROM documents ORDER BY rel_path ASC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (doc_id, rel) = row?;
+            let full = self.space.root_dir.join(&rel);
+            if full.is_file() {
+                docs.push((doc_id, rel.replace('\\', "/"), full));
+            }
+        }
+
+        let mut assets = Vec::new();
+        let assets_dir = self.space.root_dir.join("assets");
+        if assets_dir.is_dir() {
+            let mut stack = vec![assets_dir];
+            while let Some(dir) = stack.pop() {
+                if let Ok(rd) = std::fs::read_dir(&dir) {
+                    for entry in rd.flatten() {
+                        let p = entry.path();
+                        if p.is_dir() {
+                            stack.push(p);
+                        } else if p.is_file()
+                            && let Ok(rel) = p.strip_prefix(&self.space.root_dir)
+                        {
+                            let norm = rel.to_string_lossy().replace('\\', "/");
+                            if !norm.contains("..") {
+                                assets.push((norm, p));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assets.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok((docs, assets))
     }
 }
 

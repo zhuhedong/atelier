@@ -3117,12 +3117,18 @@ impl Render for AtelierApp {
             let webdav_ready = self.sync.backend != views::settings_sync::SyncBackendTab::WebDav
                 || (!self.config.sync.webdav_url.trim().is_empty()
                     && self.config.sync.webdav_password_secret_id.is_some());
+            let backend_creds_ready = if self.sync.backend
+                == views::settings_sync::SyncBackendTab::AtelierServer
+            {
+                self.config.sync.is_server_bound()
+            } else {
+                self.config.sync.passphrase_secret_id.is_some() && webdav_ready
+            };
             if !self.sync.busy
                 && backoff_ok
                 && !self.vault_locked
                 && self.config.sync.auto_sync_interval_mins > 0
-                && self.config.sync.passphrase_secret_id.is_some()
-                && webdav_ready
+                && backend_creds_ready
                 && atelier_sync::should_auto_sync(
                     self.config.sync.last_synced_at,
                     self.config.sync.auto_sync_interval_mins,
@@ -3145,6 +3151,7 @@ impl Render for AtelierApp {
         self.mcp_sync_knowledge_space();
 
         self.knowledge.drain_async_events(window, cx);
+        views::knowledge::share_drawer::drain_share_events(self);
         self.ssh.drain_async_events(window, cx);
         self.database.drain_async_events(window, cx);
         self.drain_sync_events(window, cx);
