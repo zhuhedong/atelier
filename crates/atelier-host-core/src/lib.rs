@@ -19,6 +19,7 @@ pub use http_probe::{
 pub use metrics::{current_process_rss_mb, process_rss_mb};
 pub use platform::{
     AiRoleRouting, AppPaths, HostConfig, McpSettings, NetworkProfile, ProjectInfo, SyncProfile,
-    TaskCenter, TaskRecord, TaskStatus, WindowLayoutState, WorkspacePreset,
+    TaskCenter, TaskRecord, TaskStatus, WindowLayoutState, WorkspacePreset, parse_project_tags,
+    project_matches, suggest_project_id, validate_project_id,
 };
 pub use search::{SearchHit, Stage1SearchIndex};

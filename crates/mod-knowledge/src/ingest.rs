@@ -646,6 +646,18 @@ impl IngestEngine {
         github_pat: Option<&str>,
         localize_images: bool,
     ) -> Result<String> {
+        self.clip_url_to_index_in_project(index, raw_url, "", github_pat, localize_images)
+            .await
+    }
+
+    pub async fn clip_url_to_index_in_project(
+        &self,
+        index: &mut KnowledgeIndex,
+        raw_url: &str,
+        project: &str,
+        github_pat: Option<&str>,
+        localize_images: bool,
+    ) -> Result<String> {
         let extracted = self.extract_url(raw_url, github_pat).await?;
         let body = if localize_images && !extracted.image_urls.is_empty() {
             self.localize_images_into_space(
@@ -658,7 +670,7 @@ impl IngestEngine {
             extracted.markdown_body
         };
 
-        let mut fm = Frontmatter::new_note(&extracted.title, "");
+        let mut fm = Frontmatter::new_note(&extracted.title, project);
         fm.kind = KnowledgeKind::Clip;
         fm.category = extracted.category;
         fm.author = extracted.author;

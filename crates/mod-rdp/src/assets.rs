@@ -62,6 +62,8 @@ pub struct RdpAsset {
     #[serde(default = "default_env")]
     pub env: String,
     #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
     pub tags: Vec<String>,
     pub hostname: String,
     #[serde(default = "default_rdp_port")]
@@ -168,6 +170,7 @@ impl RdpAssetStore {
                     name: "生产 Windows 跳板运维机 (经 SSH 隧道)".into(),
                     group: "production/windows".into(),
                     env: "prod".into(),
+                    project_id: Some("trade-core".into()),
                     tags: vec!["windows".into(), "prod".into(), "ssh-tunnel".into()],
                     hostname: "10.20.40.15".into(),
                     port: 3389,
@@ -188,6 +191,7 @@ impl RdpAssetStore {
                     name: "研发测试机 Windows 11 (局域网)".into(),
                     group: "dev/workstations".into(),
                     env: "dev".into(),
+                    project_id: Some("atelier".into()),
                     tags: vec!["win11".into(), "dev".into()],
                     hostname: "192.168.50.88".into(),
                     port: 3389,

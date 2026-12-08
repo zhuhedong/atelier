@@ -286,6 +286,7 @@ pub fn start_clip_specific_url_task(
     let space = app.knowledge.active_space().clone();
     let space_id = space.id.clone();
     let db_path = app.knowledge.cache_root.join(format!("{}.db", space.id));
+    let project = app.knowledge.filter_project.clone().unwrap_or_default();
     let localize = app.knowledge.clip_localize_images;
     let events = app.knowledge.async_events.clone();
     let tasks = app.tasks.clone();
@@ -301,7 +302,7 @@ pub fn start_clip_specific_url_task(
                 let mut idx = KnowledgeIndex::open(space, &db_path).map_err(|e| e.to_string())?;
                 let pat_ref = github_pat.as_ref().map(|s| s.expose());
                 let doc_id = engine
-                    .clip_url_to_index(&mut idx, &raw_url, pat_ref, localize)
+                    .clip_url_to_index_in_project(&mut idx, &raw_url, &project, pat_ref, localize)
                     .await
                     .map_err(|e| e.to_string())?;
                 let title = idx

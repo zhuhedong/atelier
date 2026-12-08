@@ -57,6 +57,7 @@ pub fn render_settings(
 ) -> AnyElement {
     let body = match app.active_settings_tab {
         SettingsTab::General => render_general_tab(app, pal, cx),
+        SettingsTab::Projects => crate::views::settings_projects::render_projects_tab(app, pal, cx),
         SettingsTab::Vault => render_vault_tab(app, pal, cx),
         SettingsTab::RemoteAi => crate::views::settings_ai::render_ai_tab(app, pal, cx),
         SettingsTab::Mcp => crate::views::settings_mcp::render_mcp_tab(app, pal, cx),
@@ -169,23 +170,33 @@ fn render_general_tab(
                         .child(app.active_project_label()),
                 )
                 .child(
-                    v3_btn("set-proj-cycle", "切换项目", None, BtnKind::Secondary, false, pal)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let next = match &this.active_project_id {
-                                None => this.config.projects.first().map(|p| p.id.clone()),
-                                Some(cur) => {
-                                    let idx = this
-                                        .config
-                                        .projects
-                                        .iter()
-                                        .position(|p| &p.id == cur)
-                                        .unwrap_or(0);
-                                    this.config.projects.get(idx + 1).map(|p| p.id.clone())
-                                }
-                            };
-                            this.set_active_project(next);
-                            cx.notify();
-                        })),
+                    h_flex()
+                        .flex_none()
+                        .gap(px(8.0))
+                        .child(
+                            v3_btn("set-proj-cycle", "切换项目", None, BtnKind::Secondary, false, pal)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let next = crate::ui::cycle_project_id(
+                                        this.active_project_id.as_deref(),
+                                        &this.config.projects,
+                                    );
+                                    this.set_active_project(next);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            v3_btn(
+                                "set-proj-manage",
+                                "管理项目",
+                                None,
+                                BtnKind::Ghost,
+                                false,
+                                pal,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_project_management(cx);
+                            })),
+                        ),
                 ),
         )
         .child(

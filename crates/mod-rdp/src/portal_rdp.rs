@@ -35,6 +35,7 @@ impl PortalRdpTarget {
             name: format!("4A RDP ({}:{})", self.hostname, self.port),
             group: "portal/4a-rdp".into(),
             env: env.into(),
+            project_id: None,
             tags: vec!["4a-portal".into(), "rdp".into()],
             hostname: self.hostname,
             port: self.port,

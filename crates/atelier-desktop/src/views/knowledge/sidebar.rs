@@ -12,8 +12,8 @@ use crate::app::AtelierApp;
 use crate::icons::{Icon, icon_12, icon_14, icon_16};
 use crate::theme::{AtelierPalette, dim, format_thousands};
 use crate::ui::{
-    BtnKind, RowLeading, bare_input_slot, sidebar_group, sidebar_row, sidebar_row2, toggle_switch,
-    v3_btn, v3_input_sm,
+    BtnKind, RowLeading, bare_input_slot, sidebar_group, sidebar_project_filter_row, sidebar_row,
+    sidebar_row2, toggle_switch, v3_btn, v3_input_sm,
 };
 use chrono::Utc;
 use gpui::prelude::FluentBuilder as _;
@@ -153,37 +153,12 @@ pub fn render_knowledge_sidebar(
     }
 
     if let Some(proj) = ks.filter_project.as_ref() {
-        let hover_bg = pal.raise_2;
         list = list.child(
-            h_flex()
-                .id("kn-proj-active-row")
-                .flex_none()
-                .w_full()
-                .h(px(28.0))
-                .px(px(8.0))
-                .gap(px(6.0))
-                .items_center()
-                .rounded(dim::RAD_ROW)
-                .bg(pal.raise)
-                .text_size(px(12.0))
-                .line_height(px(16.0))
-                .text_color(pal.text_2)
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
+            sidebar_project_filter_row("kn-proj-active-row", app.project_label_for(proj), pal)
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.knowledge.set_project_filter(None);
-                    this.active_project_id = None;
+                    this.set_active_project(None);
                     cx.notify();
-                }))
-                .child(icon_12(Icon::Folder, pal.text_3))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(format!("项目 · {proj}")),
-                )
-                .child(icon_12(Icon::X, pal.text_3)),
+                })),
         );
     }
 
@@ -587,8 +562,7 @@ pub fn render_knowledge_sidebar(
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.knowledge.filter_kind = KnowledgeFilterKind::All;
                                 this.knowledge.filter_tag = None;
-                                this.knowledge.set_project_filter(None);
-                                this.active_project_id = None;
+                                this.set_active_project(None);
                                 this.knowledge.clear_search(window, cx);
                                 cx.notify();
                             })),

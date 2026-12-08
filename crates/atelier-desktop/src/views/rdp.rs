@@ -2,9 +2,11 @@ use crate::app::{AtelierApp, CloseOverlay, MainSection, RdpCanvasShiftTab, RdpCa
 use crate::icons::{Icon, icon_14, icon_16};
 use crate::theme::{AtelierPalette, dim, mono_font_family, palette};
 use crate::ui::{
-    BtnKind, RowLeading, env_badge, icon_btn, seg_container, seg_item, sidebar_filter_box,
-    sidebar_group, sidebar_row2, status_bar, status_dot, toolbar, v3_btn, v3_input, v3_textarea,
+    BtnKind, RowLeading, cycle_project_id, env_badge, icon_btn, seg_container, seg_item,
+    select_btn, sidebar_filter_box, sidebar_group, sidebar_project_filter_row, sidebar_row2,
+    status_bar, status_dot, toolbar, v3_btn, v3_input, v3_textarea,
 };
+use atelier_host_core::project_matches;
 use atelier_ipc::ShmFrameBuffer;
 use atelier_protocol::PermissionScope;
 use atelier_vault::{SecretScope, SecretValue, VaultManager};
@@ -291,6 +293,7 @@ fn resolve_effective_asset(
             name: addr_label,
             group: "custom/windows".into(),
             env: "dev".into(),
+            project_id: None,
             tags: vec!["windows".into()],
             hostname,
             port,
@@ -442,6 +445,7 @@ pub struct RdpWorkspaceState {
     pub edit_host_input: Entity<InputState>,
     pub edit_user_input: Entity<InputState>,
     pub edit_env: String,
+    pub edit_project_id: Option<String>,
     pub edit_ssh_tunnel_id: Option<String>,
     pub host_drawer_error: Option<String>,
 
@@ -631,6 +635,7 @@ impl RdpWorkspaceState {
             edit_host_input,
             edit_user_input,
             edit_env: "dev".into(),
+            edit_project_id: None,
             edit_ssh_tunnel_id: None,
             host_drawer_error: None,
             share_drawer_open: false,
@@ -772,7 +777,12 @@ impl RdpWorkspaceState {
             .update(cx, |inp, cx| inp.focus(window, cx));
     }
 
-    pub fn open_new_host_drawer(&mut self, window: &mut Window, cx: &mut Context<AtelierApp>) {
+    pub fn open_new_host_drawer(
+        &mut self,
+        default_project_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<AtelierApp>,
+    ) {
         self.close_drawers();
         if let Ok(fresh) = SshAssetStore::load_or_starter(&self.ssh_assets_path) {
             self.ssh_store = fresh;
@@ -780,6 +790,7 @@ impl RdpWorkspaceState {
         self.host_drawer_open = true;
         self.editing_host_id = None;
         self.edit_env = "dev".into();
+        self.edit_project_id = default_project_id;
         self.edit_ssh_tunnel_id = None;
         self.edit_name_input
             .update(cx, |i, cx| i.set_value(String::new(), window, cx));
@@ -790,9 +801,14 @@ impl RdpWorkspaceState {
         self.edit_name_input.update(cx, |i, cx| i.focus(window, cx));
     }
 
-    pub fn open_edit_host_drawer(&mut self, window: &mut Window, cx: &mut Context<AtelierApp>) {
+    pub fn open_edit_host_drawer(
+        &mut self,
+        default_project_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<AtelierApp>,
+    ) {
         let Some(h) = self.selected_asset().cloned() else {
-            self.open_new_host_drawer(window, cx);
+            self.open_new_host_drawer(default_project_id, window, cx);
             return;
         };
         self.close_drawers();
@@ -811,6 +827,7 @@ impl RdpWorkspaceState {
         } else {
             "dev".into()
         };
+        self.edit_project_id = h.project_id.clone();
         self.edit_ssh_tunnel_id = h.ssh_tunnel_host_id.clone();
         self.edit_name_input
             .update(cx, |i, cx| i.set_value(h.name.clone(), window, cx));
@@ -858,6 +875,7 @@ impl RdpWorkspaceState {
             existing.domain = domain;
             existing.username = username;
             existing.env = self.edit_env.clone();
+            existing.project_id = self.edit_project_id.clone();
             existing.ssh_tunnel_host_id = self.edit_ssh_tunnel_id.clone();
             if addr_changed {
                 // Host endpoint changed -> clear stale TOFU pin so the new endpoint is verified fresh.
@@ -882,6 +900,7 @@ impl RdpWorkspaceState {
             name: name.clone(),
             group: group.into(),
             env: self.edit_env.clone(),
+            project_id: self.edit_project_id.clone(),
             tags: vec!["windows".into(), self.edit_env.clone()],
             hostname,
             port,
@@ -920,7 +939,12 @@ impl RdpWorkspaceState {
         )
     }
 
-    pub fn save_current_as_host(&mut self, window: &mut Window, cx: &mut Context<AtelierApp>) {
+    pub fn save_current_as_host(
+        &mut self,
+        default_project_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<AtelierApp>,
+    ) {
         let mut asset = match self.build_effective_asset(cx) {
             Ok(a) => a,
             Err(err) => {
@@ -957,6 +981,7 @@ impl RdpWorkspaceState {
         );
         asset.group = "custom/windows".into();
         asset.env = "dev".into();
+        asset.project_id = default_project_id;
         asset.auth_secret_id = None;
         asset.server_cert_fingerprint_sha256 = None;
         let id = asset.id.clone();
@@ -3542,13 +3567,20 @@ pub fn render_rdp_sidebar(
     let rdp = &app.rdp;
     let q = rdp.filter_input.read(cx).value().trim().to_lowercase();
     let filter_box = sidebar_filter_box(&rdp.filter_input, pal);
+    let active_proj = app.active_project_id.as_deref();
 
     let mut prod_hosts = Vec::new();
     let mut other_hosts = Vec::new();
     for h in &rdp.store.hosts {
+        if !project_matches(h.project_id.as_deref(), active_proj) {
+            continue;
+        }
         let matched = q.is_empty()
             || h.name.to_lowercase().contains(&q)
-            || h.hostname.to_lowercase().contains(&q);
+            || h.hostname.to_lowercase().contains(&q)
+            || h.project_id
+                .as_deref()
+                .is_some_and(|p| p.to_lowercase().contains(&q));
         if !matched {
             continue;
         }
@@ -3569,21 +3601,52 @@ pub fn render_rdp_sidebar(
     };
 
     let mut list = v_flex().w_full().px(px(8.0)).pb(px(12.0)).gap(px(2.0));
+    if active_proj.is_some() {
+        list = list.child(
+            sidebar_project_filter_row("rdp-proj-active-row", app.active_project_label(), pal)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_active_project(None);
+                    cx.notify();
+                })),
+        );
+    }
     let mut first_grp = true;
 
     if prod_hosts.is_empty() && other_hosts.is_empty() {
         list = list.child(
-            div()
+            v_flex()
                 .flex_none()
                 .px(px(8.0))
                 .py(px(12.0))
-                .text_size(px(12.0))
-                .line_height(px(16.0))
-                .text_color(pal.text_3)
-                .child(if q.is_empty() {
-                    "暂无远程主机"
-                } else {
-                    "没有匹配的主机"
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
+                        .text_color(pal.text_3)
+                        .child(if active_proj.is_some() && q.is_empty() {
+                            "当前项目下暂无远程主机"
+                        } else if q.is_empty() {
+                            "暂无远程主机"
+                        } else {
+                            "没有匹配的主机"
+                        }),
+                )
+                .when(active_proj.is_some(), |el| {
+                    el.child(
+                        v3_btn(
+                            "rdp-proj-show-all",
+                            "显示全部",
+                            None,
+                            BtnKind::Secondary,
+                            false,
+                            pal,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_active_project(None);
+                            cx.notify();
+                        })),
+                    )
                 }),
         );
     }
@@ -4004,7 +4067,8 @@ pub fn render_rdp(
                             el.child(
                                 icon_btn("rdp-edit-sel-host", Icon::Pencil, false, pal).on_click(
                                     cx.listener(|this, _, window, cx| {
-                                        this.rdp.open_edit_host_drawer(window, cx);
+                                        let proj = this.active_project_id.clone();
+                                        this.rdp.open_edit_host_drawer(proj, window, cx);
                                         cx.notify();
                                     }),
                                 ),
@@ -4340,7 +4404,8 @@ pub fn render_rdp(
                 .child(
                     v3_btn("rdp-save-host", "保存主机", None, BtnKind::Ghost, true, pal).on_click(
                         cx.listener(|this, _, window, cx| {
-                            this.rdp.save_current_as_host(window, cx);
+                            let proj = this.active_project_id.clone();
+                            this.rdp.save_current_as_host(proj, window, cx);
                             cx.notify();
                         }),
                     ),
@@ -4748,6 +4813,12 @@ pub fn render_rdp(
             );
         }
 
+        let edit_proj_label = rdp
+            .edit_project_id
+            .as_deref()
+            .map(|pid| app.project_label_for(pid))
+            .unwrap_or_else(|| "未归属".into());
+
         let edit_tunnel_label = match &rdp.edit_ssh_tunnel_id {
             Some(id) => rdp
                 .ssh_store
@@ -4855,6 +4926,29 @@ pub fn render_rdp(
                                             .child("环境级别"),
                                     )
                                     .child(env_seg),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(pal.text_3)
+                                            .child("所属项目"),
+                                    )
+                                    .child(
+                                        select_btn("rdp-edit-proj-cycle", edit_proj_label, pal)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.rdp.edit_project_id = cycle_project_id(
+                                                    this.rdp.edit_project_id.as_deref(),
+                                                    &this.config.projects,
+                                                );
+                                                cx.notify();
+                                            })),
+                                    ),
                             )
                             .child(
                                 v_flex()
@@ -5051,6 +5145,7 @@ mod tests {
             name: "生产跳板机".into(),
             group: "production/windows".into(),
             env: "prod".into(),
+            project_id: Some("trade-core".into()),
             tags: vec!["prod".into()],
             hostname: "10.20.40.15".into(),
             port: 3389,

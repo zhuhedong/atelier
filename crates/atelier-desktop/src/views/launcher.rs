@@ -2,9 +2,9 @@
 
 use crate::app::{AtelierApp, DevToolKind, MainSection, SettingsTab};
 use crate::icons::{Icon, icon_14, icon_16, icon_18};
-use crate::theme::{AtelierPalette, dim, format_thousands};
-use crate::ui::{self, BtnKind, env_badge, kbd, pencil_label, v3_btn};
-use atelier_host_core::HostMetricsSnapshot;
+use crate::theme::{AtelierPalette, dim};
+use crate::ui::{self, BtnKind, cycle_project_id, env_badge, kbd, pencil_label, v3_btn};
+use atelier_host_core::{HostMetricsSnapshot, project_matches};
 use chrono::{Datelike as _, Local, Weekday};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
@@ -80,19 +80,10 @@ pub fn render_launcher(
                 .cursor_pointer()
                 .hover(move |s| s.bg(proj_hover))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    // Cycle through None -> project[0] -> ... -> None
-                    let next = match &this.active_project_id {
-                        None => this.config.projects.first().map(|p| p.id.clone()),
-                        Some(cur) => {
-                            let idx = this
-                                .config
-                                .projects
-                                .iter()
-                                .position(|p| &p.id == cur)
-                                .unwrap_or(0);
-                            this.config.projects.get(idx + 1).map(|p| p.id.clone())
-                        }
-                    };
+                    let next = cycle_project_id(
+                        this.active_project_id.as_deref(),
+                        &this.config.projects,
+                    );
                     this.set_active_project(next);
                     cx.notify();
                 }))
@@ -347,14 +338,24 @@ pub fn render_launcher(
 
     let mut shown_recent = 0usize;
     let mut shown_doc_id: Option<String> = None;
+    let active_proj = app.active_project_id.as_deref();
 
-    // 1. Latest Runbook or Note
+    // 1. Latest Runbook or Note (filtered by active project when set)
     if let Some(doc) = app
         .knowledge
         .all_docs
         .iter()
+        .filter(|d| {
+            let dp = (!d.project.trim().is_empty()).then_some(d.project.as_str());
+            project_matches(dp, active_proj)
+        })
         .find(|d| d.kind == KnowledgeKind::Runbook)
-        .or_else(|| app.knowledge.all_docs.first())
+        .or_else(|| {
+            app.knowledge.all_docs.iter().find(|d| {
+                let dp = (!d.project.trim().is_empty()).then_some(d.project.as_str());
+                project_matches(dp, active_proj)
+            })
+        })
     {
         let did = doc.id.clone();
         shown_doc_id = Some(did.clone());
@@ -386,7 +387,13 @@ pub fn render_launcher(
     }
 
     // 2. Top SSH host
-    if let Some(host) = app.ssh.store.hosts.first() {
+    if let Some(host) = app
+        .ssh
+        .store
+        .hosts
+        .iter()
+        .find(|h| project_matches(h.project_id.as_deref(), active_proj))
+    {
         let hid = host.id.clone();
         let via = if host.gateway_id.is_some() {
             "4A"
@@ -419,7 +426,12 @@ pub fn render_launcher(
     }
 
     // 3. Top Database connection
-    if let Some(conn) = app.database.connections.first() {
+    if let Some(conn) = app
+        .database
+        .connections
+        .iter()
+        .find(|c| project_matches(c.config.project_id.as_deref(), active_proj))
+    {
         let cid = conn.config.id.clone();
         let ro = app.database.workbench.toggles(&cid).read_only_lock;
         let meta = if ro { "只读" } else { "读写" }.to_string();
@@ -440,7 +452,13 @@ pub fn render_launcher(
     }
 
     // 4. Top RDP host
-    if let Some(host) = app.rdp.store.hosts.first() {
+    if let Some(host) = app
+        .rdp
+        .store
+        .hosts
+        .iter()
+        .find(|h| project_matches(h.project_id.as_deref(), active_proj))
+    {
         let hid = host.id.clone();
         let meta = if host.ssh_tunnel_host_id.is_some() {
             "经 SSH 隧道"
@@ -465,12 +483,12 @@ pub fn render_launcher(
     }
 
     // 5. Private local-only doc (if distinct from item 1)
-    if let Some(priv_doc) = app
-        .knowledge
-        .all_docs
-        .iter()
-        .find(|d| d.ai_exclude && shown_doc_id.as_deref() != Some(d.id.as_str()))
-    {
+    if let Some(priv_doc) = app.knowledge.all_docs.iter().find(|d| {
+        let dp = (!d.project.trim().is_empty()).then_some(d.project.as_str());
+        d.ai_exclude
+            && shown_doc_id.as_deref() != Some(d.id.as_str())
+            && project_matches(dp, active_proj)
+    }) {
         let did = priv_doc.id.clone();
         recent_list = recent_list.child(
             make_recent(
@@ -494,7 +512,11 @@ pub fn render_launcher(
                 .py(px(16.0))
                 .text_size(px(13.0))
                 .text_color(pal.text_3)
-                .child("暂无最近记录，可从上方搜索或新建笔记与主机"),
+                .child(if active_proj.is_some() {
+                    "当前项目下暂无关联资产，可在各模块中新建并归属到此项目"
+                } else {
+                    "暂无最近记录，可从上方搜索或新建笔记与主机"
+                }),
         );
     }
 
@@ -515,12 +537,40 @@ pub fn render_launcher(
         )
         .when(app.config.presets.len() > 1, |el| el.child(preset_pills));
 
+    let recent_header = h_flex()
+        .w_full()
+        .h(px(20.0))
+        .mb(px(12.0))
+        .items_center()
+        .justify_between()
+        .text_size(px(12.0))
+        .text_color(pal.text_3)
+        .child(if active_proj.is_some() {
+            format!("项目资产 · {}", app.active_project_label())
+        } else {
+            "最近".into()
+        })
+        .when(active_proj.is_some(), |el| {
+            let fg_hover = pal.text_1;
+            el.child(
+                div()
+                    .id("lz-rec-clear-proj")
+                    .cursor_pointer()
+                    .hover(move |s| s.text_color(fg_hover))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_active_project(None);
+                        cx.notify();
+                    }))
+                    .child("显示全部"),
+            )
+        });
+
     let left_col = v_flex()
         .flex_1()
         .min_w_0()
         .child(continue_header)
         .child(scene_card)
-        .child(div().flex_none().mt(px(32.0)).child(sec_header("最近", None, pal)))
+        .child(div().flex_none().mt(px(32.0)).child(recent_header))
         .child(recent_list);
 
     // ------------------------------------------------------------------------
@@ -529,27 +579,46 @@ pub fn render_launcher(
     let mut projects_col = v_flex().w_full().gap(px(4.0));
     if app.config.projects.is_empty() {
         projects_col = projects_col.child(
-            div()
+            h_flex()
                 .py(px(12.0))
-                .text_size(px(12.0))
-                .text_color(pal.text_3)
-                .child("暂无项目配置"),
+                .gap(px(10.0))
+                .items_center()
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(pal.text_3)
+                        .child("暂无项目配置"),
+                )
+                .child(
+                    v3_btn(
+                        "lz-proj-new",
+                        "新建项目",
+                        Some(Icon::Plus),
+                        BtnKind::Secondary,
+                        false,
+                        pal,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_project_management_new(window, cx);
+                    })),
+                ),
         );
     }
 
     for (i, proj) in app.config.projects.iter().enumerate() {
         let pid = proj.id.clone();
-        let active = app.active_project_id.as_deref() == Some(proj.id.as_str());
-        let p_docs = app
-            .knowledge
-            .all_docs
-            .iter()
-            .filter(|d| d.project.eq_ignore_ascii_case(&proj.id))
-            .count();
-        let summary = if proj.description.trim().is_empty() {
-            format!("{} 篇笔记", format_thousands(p_docs))
+        let active = app
+            .active_project_id
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(&proj.id));
+        let counts = app.project_asset_counts(&proj.id);
+        let count_line = counts.summary_line();
+        let summary = if !count_line.is_empty() {
+            count_line
+        } else if !proj.description.trim().is_empty() {
+            proj.description.clone()
         } else {
-            format!("{} 篇笔记 · {}", format_thousands(p_docs), proj.description)
+            "暂无关联资产".into()
         };
 
         let is_prod = proj.env == atelier_protocol::EnvironmentLevel::Prod;
@@ -568,7 +637,7 @@ pub fn render_launcher(
                             div()
                                 .text_size(px(12.0))
                                 .line_height(px(16.0))
-                                .text_color(pal.text_3)
+                                .text_color(pal.accent_ink)
                                 .child("当前"),
                         )
                     })
@@ -588,10 +657,15 @@ pub fn render_launcher(
                 .gap(px(12.0))
                 .items_start()
                 .rounded(dim::RAD_ROW)
+                .when(active, |el| el.bg(pal.raise))
                 .cursor_pointer()
                 .hover(move |s| s.bg(row_hover))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let next = if this.active_project_id.as_deref() == Some(pid.as_str()) {
+                    let next = if this
+                        .active_project_id
+                        .as_deref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(&pid))
+                    {
                         None
                     } else {
                         Some(pid.clone())
@@ -609,7 +683,7 @@ pub fn render_launcher(
                                 .line_height(px(20.0))
                                 .text_color(pal.text_1)
                                 .truncate()
-                                .child(proj.id.clone()),
+                                .child(proj.display_name().to_owned()),
                         )
                         .child(
                             div()
@@ -657,10 +731,31 @@ pub fn render_launcher(
         );
     }
 
+    let manage_hover = pal.text_1;
+    let projects_header = h_flex()
+        .w_full()
+        .h(px(20.0))
+        .mb(px(12.0))
+        .items_center()
+        .justify_between()
+        .text_size(px(12.0))
+        .text_color(pal.text_3)
+        .child("项目")
+        .child(
+            div()
+                .id("lz-proj-manage")
+                .cursor_pointer()
+                .hover(move |s| s.text_color(manage_hover))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_project_management(cx);
+                }))
+                .child("管理"),
+        );
+
     let right_col = v_flex()
         .when(!stacked_cols, |el| el.flex_none().w(px(320.0)))
         .when(stacked_cols, |el| el.flex_none().w_full())
-        .child(sec_header("项目", None, pal))
+        .child(projects_header)
         .child(projects_col)
         .child(div().flex_none().mt(px(32.0)).child(sec_header("小工具", Some("常用工具"), pal)))
         .child(tools_col);

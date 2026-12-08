@@ -363,7 +363,7 @@ impl ConnectionStore {
                 name: "Atelier Demo (SQLite)".into(),
                 driver_id: "drv-sqlite".into(),
                 env: "dev".into(),
-                project_id: None,
+                project_id: Some("atelier".into()),
                 params,
                 ssh_tunnel_host_id: None,
                 read_only: false,

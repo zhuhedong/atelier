@@ -110,7 +110,7 @@ pub async fn run_ssh_sidecar(
             title: h.name.clone(),
             subtitle: format!("{}@{}:{}", h.username, h.hostname, h.port),
             tags: h.tags.clone(),
-            project_id: Some(h.group.clone()),
+            project_id: h.project_id.clone().or_else(|| Some(h.group.clone())),
             env: match h.env.as_str() {
                 "prod" | "production" => EnvironmentLevel::Prod,
                 "staging" | "uat" => EnvironmentLevel::Staging,
@@ -980,5 +980,35 @@ Host prod-api-01
         assert_eq!(replies, vec!["\x1b[3;5R".to_string()]);
         assert!(emu.drain_pty_writes().is_empty());
         assert!(!emu.snapshot().show_cursor);
+    }
+
+    #[test]
+    fn ssh_asset_project_id_backward_compat_and_roundtrip() {
+        // Legacy TOML without `project_id` must deserialize cleanly with `None`.
+        let legacy = r#"
+[[hosts]]
+id = "h_legacy"
+name = "legacy-box"
+hostname = "10.0.0.5"
+"#;
+        let parsed: SshAssetStore = toml::from_str(legacy).expect("legacy ssh toml");
+        assert_eq!(parsed.hosts.len(), 1);
+        assert_eq!(parsed.hosts[0].project_id, None);
+
+        // Starter assets carry project IDs and survive TOML save/reload.
+        let starter = SshAssetStore::starter_assets();
+        assert_eq!(starter.hosts[0].project_id.as_deref(), Some("trade-core"));
+        assert_eq!(starter.hosts[2].project_id.as_deref(), Some("atelier"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "atelier-ssh-proj-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = dir.join("ssh_assets.toml");
+        starter.save(&path).expect("save ssh assets");
+        let reloaded = SshAssetStore::load_or_starter(&path).expect("reload ssh assets");
+        assert_eq!(reloaded.hosts[0].project_id.as_deref(), Some("trade-core"));
+        assert_eq!(reloaded.hosts[2].project_id.as_deref(), Some("atelier"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

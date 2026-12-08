@@ -3,7 +3,7 @@ use crate::theme::{AtelierPalette, apply_atelier_theme, dim, format_thousands, m
 use crate::ui::{self, icon_btn, kbd, prod_tick, status_bar, status_dot};
 use crate::views;
 use atelier_host_core::{
-    AppPaths, HostConfig, HostEngine, HostMetricsSnapshot, TaskCenter, TaskStatus,
+    AppPaths, HostConfig, HostEngine, HostMetricsSnapshot, TaskCenter, TaskStatus, project_matches,
 };
 use atelier_modman::{
     InstalledModuleRecord, ModuleManager, RegistryManifest, builtin_preview_registry,
@@ -47,6 +47,7 @@ actions!(
 #[derive(Debug, Clone)]
 pub enum PaletteEntryTarget {
     Preset(String),
+    SwitchProject(Option<String>),
     KnowledgeDoc(String),
     SshCommand { title: String, rendered: String },
     SshHost(String),
@@ -101,6 +102,7 @@ impl SidebarModule {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
+    Projects,
     Vault,
     RemoteAi,
     Mcp,
@@ -113,6 +115,7 @@ pub enum SettingsTab {
 impl SettingsTab {
     pub const ALL: &'static [(Self, Icon, &'static str)] = &[
         (Self::General, Icon::Settings, "通用"),
+        (Self::Projects, Icon::Folder, "项目"),
         (Self::Vault, Icon::KeyRound, "保险库"),
         (Self::RemoteAi, Icon::MessageSquare, "AI 服务"),
         (Self::Mcp, Icon::Plug, "本地 MCP"),
@@ -228,6 +231,7 @@ pub struct AtelierApp {
 
     // Phase 2: Editable AI Settings, Local MCP Server, Real Module Store & Extended DevTools
     pub ai_settings: views::settings_ai::AiSettingsViewState,
+    pub project_settings: views::settings_projects::ProjectSettingsViewState,
     pub mcp: views::settings_mcp::McpViewState,
     pub store_state: views::store::ModuleStoreViewState,
     pub devtools_extra: views::devtools::DevToolsExtraState,
@@ -465,6 +469,7 @@ impl AtelierApp {
         let rdp = views::rdp::RdpWorkspaceState::new(&paths.data_dir, window, cx);
         let sync = views::settings_sync::SyncViewState::new(&paths, &config, window, cx);
         let ai_settings = views::settings_ai::AiSettingsViewState::new(window, cx);
+        let project_settings = views::settings_projects::ProjectSettingsViewState::new(window, cx);
         let mcp = views::settings_mcp::McpViewState::new(&config, window, cx);
         let mut store_state = views::store::ModuleStoreViewState::new(window, cx);
         store_state.refresh_located_drivers(&registry, database.workbench.hub());
@@ -502,6 +507,11 @@ impl AtelierApp {
             }
             list
         };
+        let restored_project_id = config
+            .window_layout
+            .active_project_id
+            .clone()
+            .filter(|pid| !pid.trim().is_empty() && config.find_project(pid).is_some());
         let vault_keyring_enabled = config.vault_keyring_enabled;
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
@@ -579,6 +589,7 @@ impl AtelierApp {
             rdp,
             sync,
             ai_settings,
+            project_settings,
             mcp,
             store_state,
             devtools_extra,
@@ -596,6 +607,10 @@ impl AtelierApp {
             last_idle_check: Instant::now(),
             last_auto_sync_attempt: None,
         };
+        if let Some(pid) = restored_project_id {
+            app.active_project_id = Some(pid.clone());
+            app.knowledge.set_project_filter(Some(pid));
+        }
         app.mcp_autostart_if_configured();
         app
     }
@@ -616,8 +631,51 @@ impl AtelierApp {
     }
 
     pub fn set_active_project(&mut self, project_id: Option<String>) {
-        self.active_project_id = project_id.clone();
-        self.knowledge.set_project_filter(project_id);
+        let normalized = project_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        self.active_project_id = normalized.clone();
+        self.knowledge.set_project_filter(normalized.clone());
+        if self.config.window_layout.active_project_id != normalized {
+            self.config.window_layout.active_project_id = normalized;
+            self.save_config();
+        }
+        if self.palette_open {
+            self.rebuild_palette_entries();
+        }
+    }
+
+    /// Navigates straight to `设置 → 项目`.
+    pub fn open_project_management(&mut self, cx: &mut Context<Self>) {
+        self.project_menu_open = false;
+        self.active_settings_tab = SettingsTab::Projects;
+        self.clear_settings_pending_confirms();
+        self.navigate_to(MainSection::Settings, cx);
+    }
+
+    /// Navigates to `设置 → 项目` with the create-project form opened and focused.
+    pub fn open_project_management_new(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.project_menu_open = false;
+        self.active_settings_tab = SettingsTab::Projects;
+        self.clear_settings_pending_confirms();
+        self.project_settings.open_create(window, cx);
+        self.navigate_to(MainSection::Settings, cx);
+    }
+
+    /// Friendly display label for any project ID (returns configured name, or the raw ID if custom).
+    pub fn project_label_for(&self, project_id: &str) -> String {
+        let trimmed = project_id.trim();
+        if trimmed.is_empty() {
+            return "未归属".into();
+        }
+        if let Some(p) = self.config.find_project(trimmed) {
+            return p.display_name().to_owned();
+        }
+        trimmed.to_owned()
     }
 
     pub fn set_status_banner(&mut self, msg: impl Into<String>) {
@@ -808,6 +866,7 @@ impl AtelierApp {
         self.confirm_delete_secret_id = None;
         self.confirm_hibernate_sidecar = false;
         self.ai_settings.confirm_delete_provider_id = None;
+        self.project_settings.confirm_delete_id = None;
         self.mcp.confirm_rotate_token = false;
         self.sync.clear_pending_confirms();
         self.store_state.clear_pending_confirms();
@@ -1024,6 +1083,17 @@ impl AtelierApp {
             self.database.connections = self.database.workbench.connections();
         }
         self.knowledge.reload_from_index_preserving_dirty(true, window, cx);
+        self.project_settings.confirm_delete_id = None;
+        if let Some(active) = self.active_project_id.clone()
+            && self.config.find_project(&active).is_none()
+            && !self
+                .knowledge
+                .all_projects
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(&active))
+        {
+            self.set_active_project(None);
+        }
         cx.notify();
     }
 
@@ -1099,10 +1169,13 @@ impl AtelierApp {
     }
 
     pub fn active_project_label(&self) -> String {
-        if let Some(pid) = &self.active_project_id
-            && let Some(p) = self.config.projects.iter().find(|p| &p.id == pid)
+        if let Some(pid) = self
+            .active_project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            return p.id.clone();
+            return self.project_label_for(pid);
         }
         "全部项目".into()
     }
@@ -1497,7 +1570,8 @@ impl AtelierApp {
                                 if this.ssh.add_host_open && this.ssh.editing_host_id.is_none() {
                                     this.ssh.close_host_drawer(window, cx);
                                 } else {
-                                    this.ssh.open_add_host_drawer(window, cx);
+                                    let proj = this.active_project_id.clone();
+                                    this.ssh.open_add_host_drawer(proj, window, cx);
                                 }
                                 cx.notify();
                             }
@@ -1518,7 +1592,8 @@ impl AtelierApp {
                                 if this.rdp.host_drawer_open && this.rdp.editing_host_id.is_none() {
                                     this.rdp.close_drawers();
                                 } else {
-                                    this.rdp.open_new_host_drawer(window, cx);
+                                    let proj = this.active_project_id.clone();
+                                    this.rdp.open_new_host_drawer(proj, window, cx);
                                 }
                                 cx.notify();
                             }
@@ -1627,9 +1702,14 @@ impl AtelierApp {
         );
         for (i, proj) in self.config.projects.iter().enumerate() {
             let pid = proj.id.clone();
-            let on = self.active_project_id.as_deref() == Some(proj.id.as_str());
+            let on = self
+                .active_project_id
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(&proj.id));
             let meta = if proj.env == EnvironmentLevel::Prod {
                 Some(SharedString::from("生产"))
+            } else if !proj.display_name().eq_ignore_ascii_case(&proj.id) {
+                Some(SharedString::from(proj.id.clone()))
             } else {
                 None
             };
@@ -1637,7 +1717,7 @@ impl AtelierApp {
                 ui::sidebar_row(
                     ("pm-item", i),
                     Some(Icon::Folder),
-                    proj.id.clone(),
+                    proj.display_name().to_owned(),
                     meta,
                     on,
                     pal,
@@ -1649,6 +1729,21 @@ impl AtelierApp {
                 })),
             );
         }
+        rows = rows
+            .child(div().w_full().h(px(1.0)).my(px(4.0)).bg(pal.line))
+            .child(
+                ui::sidebar_row(
+                    "pm-manage",
+                    Some(Icon::Settings),
+                    "管理项目",
+                    None,
+                    false,
+                    pal,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_project_management(cx);
+                })),
+            );
 
         div()
             .id("pm-backdrop")
@@ -2499,7 +2594,7 @@ impl AtelierApp {
 
         let mut entries: Vec<PaletteEntry> = Vec::new();
 
-        // 1. 场景 (all matching user workspace presets)
+        // 1. 场景与项目切换
         if matches!(mode_prefix, None | Some('>')) {
             for (i, p) in self.config.presets.iter().enumerate() {
                 if q_body.is_empty()
@@ -2523,18 +2618,78 @@ impl AtelierApp {
                     });
                 }
             }
+
+            if !q_body.is_empty() || mode_prefix == Some('>') {
+                if self.active_project_id.is_some()
+                    && (q_body.is_empty() || "全部项目 清除筛选 project".contains(&q_body))
+                {
+                    entries.push(PaletteEntry {
+                        group: "项目",
+                        id: SharedString::from("pal-proj-all"),
+                        icon: Icon::Layers,
+                        title: "全部项目".into(),
+                        meta: "取消项目筛选".into(),
+                        env: None,
+                        target: PaletteEntryTarget::SwitchProject(None),
+                    });
+                }
+                for (i, proj) in self.config.projects.iter().enumerate() {
+                    if q_body.is_empty()
+                        || proj.id.to_lowercase().contains(&q_body)
+                        || proj.name.to_lowercase().contains(&q_body)
+                        || proj.description.to_lowercase().contains(&q_body)
+                        || proj.tags.iter().any(|t| t.to_lowercase().contains(&q_body))
+                        || "项目 project".contains(&q_body)
+                    {
+                        let counts = self.project_asset_counts(&proj.id).summary_line();
+                        let meta = if counts.is_empty() {
+                            proj.id.clone()
+                        } else {
+                            counts
+                        };
+                        let env = match proj.env {
+                            EnvironmentLevel::Prod => Some("prod".into()),
+                            EnvironmentLevel::Staging => Some("staging".into()),
+                            EnvironmentLevel::Dev => None,
+                        };
+                        entries.push(PaletteEntry {
+                            group: "项目",
+                            id: SharedString::from(format!("pal-proj-{i}")),
+                            icon: Icon::Folder,
+                            title: proj.display_name().to_owned(),
+                            meta,
+                            env,
+                            target: PaletteEntryTarget::SwitchProject(Some(proj.id.clone())),
+                        });
+                    }
+                }
+            }
         }
 
         // 2. 知识库（Stage-1 标题 + Stage-2 全文 FTS5 深度命中，仅在打开或改词时执行一次）
         if matches!(mode_prefix, None | Some('/')) {
             let mut seen_ids = std::collections::HashSet::new();
             let mut kn_count = 0usize;
-            for d in &self.knowledge.all_docs {
-                if q_body.is_empty()
-                    || d.title.to_lowercase().contains(&q_body)
-                    || d.rel_path.to_lowercase().contains(&q_body)
-                {
-                    seen_ids.insert(d.id.clone());
+            let active_proj = self.active_project_id.as_deref();
+            let mut kn_candidates: Vec<_> = self
+                .knowledge
+                .all_docs
+                .iter()
+                .filter(|d| {
+                    q_body.is_empty()
+                        || d.title.to_lowercase().contains(&q_body)
+                        || d.rel_path.to_lowercase().contains(&q_body)
+                        || d.project.to_lowercase().contains(&q_body)
+                })
+                .collect();
+            if active_proj.is_some() {
+                kn_candidates.sort_by_key(|d| {
+                    let dp = (!d.project.trim().is_empty()).then_some(d.project.as_str());
+                    usize::from(!project_matches(dp, active_proj))
+                });
+            }
+            for d in kn_candidates {
+                if seen_ids.insert(d.id.clone()) {
                     let ic = if d.ai_exclude {
                         Icon::EyeOff
                     } else {
@@ -2630,7 +2785,8 @@ impl AtelierApp {
                 });
             }
 
-            for (i, h) in self
+            let active_proj = self.active_project_id.as_deref();
+            let mut ssh_hits: Vec<_> = self
                 .ssh
                 .store
                 .hosts
@@ -2640,10 +2796,17 @@ impl AtelierApp {
                         || h.name.to_lowercase().contains(&q_body)
                         || h.hostname.to_lowercase().contains(&q_body)
                         || h.group.to_lowercase().contains(&q_body)
+                        || h.project_id
+                            .as_deref()
+                            .is_some_and(|p| p.to_lowercase().contains(&q_body))
                 })
-                .take(4)
-                .enumerate()
-            {
+                .collect();
+            if active_proj.is_some() {
+                ssh_hits.sort_by_key(|h| {
+                    usize::from(!project_matches(h.project_id.as_deref(), active_proj))
+                });
+            }
+            for (i, h) in ssh_hits.into_iter().take(4).enumerate() {
                 entries.push(PaletteEntry {
                     group: "主机",
                     id: SharedString::from(format!("pal-ssh-{i}")),
@@ -2655,7 +2818,7 @@ impl AtelierApp {
                 });
             }
 
-            for (i, h) in self
+            let mut rdp_hits: Vec<_> = self
                 .rdp
                 .store
                 .hosts
@@ -2665,10 +2828,17 @@ impl AtelierApp {
                         || h.name.to_lowercase().contains(&q_body)
                         || h.hostname.to_lowercase().contains(&q_body)
                         || h.group.to_lowercase().contains(&q_body)
+                        || h.project_id
+                            .as_deref()
+                            .is_some_and(|p| p.to_lowercase().contains(&q_body))
                 })
-                .take(3)
-                .enumerate()
-            {
+                .collect();
+            if active_proj.is_some() {
+                rdp_hits.sort_by_key(|h| {
+                    usize::from(!project_matches(h.project_id.as_deref(), active_proj))
+                });
+            }
+            for (i, h) in rdp_hits.into_iter().take(3).enumerate() {
                 entries.push(PaletteEntry {
                     group: "远程桌面",
                     id: SharedString::from(format!("pal-rdp-{i}")),
@@ -2683,7 +2853,8 @@ impl AtelierApp {
 
         // 4. 数据库与库表/列
         if matches!(mode_prefix, None | Some('#')) {
-            for (i, c) in self
+            let active_proj = self.active_project_id.as_deref();
+            let mut db_hits: Vec<_> = self
                 .database
                 .connections
                 .iter()
@@ -2691,10 +2862,18 @@ impl AtelierApp {
                     q_body.is_empty()
                         || c.config.name.to_lowercase().contains(&q_body)
                         || c.config.driver_id.to_lowercase().contains(&q_body)
+                        || c.config
+                            .project_id
+                            .as_deref()
+                            .is_some_and(|p| p.to_lowercase().contains(&q_body))
                 })
-                .take(4)
-                .enumerate()
-            {
+                .collect();
+            if active_proj.is_some() {
+                db_hits.sort_by_key(|c| {
+                    usize::from(!project_matches(c.config.project_id.as_deref(), active_proj))
+                });
+            }
+            for (i, c) in db_hits.into_iter().take(4).enumerate() {
                 let engine = c.config.driver_id.trim_start_matches("drv-").to_uppercase();
                 entries.push(PaletteEntry {
                     group: "数据库",
@@ -2738,6 +2917,7 @@ impl AtelierApp {
         // 5. 动作 (>)
         if mode_prefix == Some('>') {
             let actions: &[(&'static str, Icon, &'static str)] = &[
+                ("projects", Icon::Folder, "管理项目"),
                 ("theme", Icon::Sun, "切换深色 / 浅色主题"),
                 ("split", Icon::Columns2, "切换分屏工作区"),
                 ("mcp", Icon::Plug, "打开本地 MCP 服务设置"),
@@ -2793,6 +2973,11 @@ impl AtelierApp {
         match target {
             PaletteEntryTarget::Preset(pid) => {
                 self.apply_workspace_preset(&pid, cx);
+            }
+            PaletteEntryTarget::SwitchProject(pid) => {
+                self.set_active_project(pid);
+                let lbl = self.active_project_label();
+                self.set_status_banner(format!("已切换项目筛选：{lbl}"));
             }
             PaletteEntryTarget::KnowledgeDoc(doc_id) => {
                 self.knowledge.select_document(&doc_id, window, cx);
@@ -2854,6 +3039,7 @@ impl AtelierApp {
                 }
             }
             PaletteEntryTarget::AppAction(key) => match key {
+                "projects" => self.open_project_management(cx),
                 "theme" => self.toggle_theme_mode(window, cx),
                 "split" => self.navigate_to(MainSection::Split, cx),
                 "mcp" => {
@@ -3479,7 +3665,13 @@ impl Render for AtelierApp {
                     }
                 }
                 if !closed && in_settings {
-                    if this.ai_settings.editor_open {
+                    if this.project_settings.editor_open {
+                        this.project_settings.close_editor();
+                        closed = true;
+                    } else if this.project_settings.confirm_delete_id.is_some() {
+                        this.project_settings.confirm_delete_id = None;
+                        closed = true;
+                    } else if this.ai_settings.editor_open {
                         this.ai_settings.close_editor(window, cx);
                         closed = true;
                     } else if this.store_state.pending_install_module_id.is_some()

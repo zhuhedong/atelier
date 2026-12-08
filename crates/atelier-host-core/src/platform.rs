@@ -76,6 +76,88 @@ pub struct ProjectInfo {
     pub tags: Vec<String>,
 }
 
+impl ProjectInfo {
+    /// Human-readable display name, falling back to `id` when `name` is blank.
+    pub fn display_name(&self) -> &str {
+        let trimmed = self.name.trim();
+        if trimmed.is_empty() {
+            self.id.as_str()
+        } else {
+            trimmed
+        }
+    }
+}
+
+/// Validates and trims a project identifier used across notes, hosts, DBs, and RDP assets.
+pub fn validate_project_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请填写项目标识".into());
+    }
+    if trimmed.chars().count() > 64 {
+        return Err("项目标识长度不能超过 64 个字符".into());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '/' | '\\' | ':' | '"' | '\'' | '?' | '*' | '<' | '>' | '|')
+    }) {
+        return Err("项目标识不能包含空格、引号或路径特殊字符".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Generates a clean project identifier from a display name when the user leaves the ID blank.
+pub fn suggest_project_id(name: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !ch.is_ascii() && (ch.is_alphanumeric() || ch == '_' || ch == '-') {
+            out.push(ch);
+            last_dash = false;
+        } else if matches!(ch, '-' | '_' | '.') {
+            if !out.is_empty() && !last_dash {
+                out.push(ch);
+                last_dash = ch == '-';
+            }
+        } else if !out.is_empty() && !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.chars().count() >= 48 {
+            break;
+        }
+    }
+    out.trim_matches(|c| c == '-' || c == '_' || c == '.').to_owned()
+}
+
+/// Parses comma/semicolon/whitespace-separated project tags into a deduplicated list.
+pub fn parse_project_tags(raw: &str) -> Vec<String> {
+    let mut tags = Vec::new();
+    for part in raw.split(|c: char| matches!(c, ',' | '，' | ';' | '；') || c.is_whitespace()) {
+        let cleaned = part.trim().trim_start_matches('#').trim();
+        if !cleaned.is_empty() && !tags.iter().any(|t: &String| t.eq_ignore_ascii_case(cleaned)) {
+            tags.push(cleaned.to_owned());
+        }
+    }
+    tags
+}
+
+/// Returns true if an asset's `project_id` matches the active global project filter (case-insensitive).
+/// When `active_project` is `None` or blank, all assets match.
+pub fn project_matches(asset_project: Option<&str>, active_project: Option<&str>) -> bool {
+    match active_project.map(str::trim).filter(|s| !s.is_empty()) {
+        None => true,
+        Some(active) => asset_project
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|p| p.eq_ignore_ascii_case(active)),
+    }
+}
+
 /// Unified network & proxy split-routing profile propagated to all Sidecars (RFC-06 Section 6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkProfile {
@@ -201,6 +283,8 @@ pub struct WindowLayoutState {
     pub split_left: String,
     pub split_right: String,
     pub split_ratio_pct: u8,
+    #[serde(default)]
+    pub active_project_id: Option<String>,
 }
 
 impl Default for WindowLayoutState {
@@ -214,6 +298,7 @@ impl Default for WindowLayoutState {
             split_left: "knowledge".into(),
             split_right: "ssh".into(),
             split_ratio_pct: 45,
+            active_project_id: None,
         }
     }
 }
@@ -487,6 +572,104 @@ impl HostConfig {
         std::fs::rename(&tmp, path)?;
         Ok(())
     }
+
+    /// Finds a configured project by ID (case-insensitive).
+    pub fn find_project(&self, id: &str) -> Option<&ProjectInfo> {
+        let needle = id.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.projects
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(needle))
+    }
+
+    /// Creates a new project (`editing_id == None`) or updates an existing project (`editing_id == Some(id)`).
+    pub fn upsert_project(
+        &mut self,
+        mut info: ProjectInfo,
+        editing_id: Option<&str>,
+    ) -> Result<ProjectInfo, String> {
+        let trimmed_name = info.name.trim().to_owned();
+        let raw_id = if let Some(eid) = editing_id {
+            eid.to_owned()
+        } else if info.id.trim().is_empty() {
+            suggest_project_id(&trimmed_name)
+        } else {
+            info.id.clone()
+        };
+        let valid_id = validate_project_id(&raw_id)?;
+
+        info.id = valid_id;
+        info.name = if trimmed_name.is_empty() {
+            info.id.clone()
+        } else {
+            trimmed_name
+        };
+        info.description = info.description.trim().to_owned();
+        let mut dedup_tags = Vec::new();
+        for t in info.tags {
+            let cleaned = t.trim().trim_start_matches('#').trim().to_owned();
+            if !cleaned.is_empty()
+                && !dedup_tags
+                    .iter()
+                    .any(|x: &String| x.eq_ignore_ascii_case(&cleaned))
+            {
+                dedup_tags.push(cleaned);
+            }
+        }
+        info.tags = dedup_tags;
+
+        if let Some(eid) = editing_id {
+            let Some(slot) = self
+                .projects
+                .iter_mut()
+                .find(|p| p.id.eq_ignore_ascii_case(eid))
+            else {
+                return Err(format!("未找到要编辑的项目：{eid}"));
+            };
+            info.id = slot.id.clone();
+            *slot = info.clone();
+            return Ok(info);
+        }
+
+        if self
+            .projects
+            .iter()
+            .any(|p| p.id.eq_ignore_ascii_case(&info.id))
+        {
+            return Err(format!("项目标识「{}」已存在", info.id));
+        }
+        self.projects.push(info.clone());
+        Ok(info)
+    }
+
+    /// Removes a configured project and clears dangling references in presets and window layout.
+    pub fn delete_project(&mut self, id: &str) -> Option<ProjectInfo> {
+        let pos = self
+            .projects
+            .iter()
+            .position(|p| p.id.eq_ignore_ascii_case(id))?;
+        let removed = self.projects.remove(pos);
+        for preset in &mut self.presets {
+            if preset
+                .active_project_id
+                .as_deref()
+                .is_some_and(|pid| pid.eq_ignore_ascii_case(&removed.id))
+            {
+                preset.active_project_id = None;
+            }
+        }
+        if self
+            .window_layout
+            .active_project_id
+            .as_deref()
+            .is_some_and(|pid| pid.eq_ignore_ascii_case(&removed.id))
+        {
+            self.window_layout.active_project_id = None;
+        }
+        Some(removed)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -751,5 +934,116 @@ mod tests {
         assert!(net.should_bypass_proxy("https://ugate.corp.internal:8443/login"));
         assert!(net.should_bypass_proxy("127.0.0.1:11434"));
         assert!(!net.should_bypass_proxy("https://api.openai.com/v1/chat"));
+    }
+
+    #[test]
+    fn project_id_validation_slug_and_tags() {
+        assert_eq!(validate_project_id("  trade-core  ").unwrap(), "trade-core");
+        assert_eq!(validate_project_id("核心交易_v2").unwrap(), "核心交易_v2");
+        assert!(validate_project_id("   ").is_err());
+        assert!(validate_project_id("bad id").is_err());
+        assert!(validate_project_id("a/b").is_err());
+        assert!(validate_project_id("a\"b").is_err());
+        assert!(validate_project_id(&"a".repeat(65)).is_err());
+
+        assert_eq!(suggest_project_id("Order Service v2"), "order-service-v2");
+        assert_eq!(suggest_project_id("核心交易系统"), "核心交易系统");
+        assert_eq!(suggest_project_id("  !!!  "), "");
+
+        assert_eq!(
+            parse_project_tags("#prod, trade，TRADE; 4a  ops"),
+            vec!["prod", "trade", "4a", "ops"]
+        );
+    }
+
+    #[test]
+    fn project_crud_cascade_cleanup_and_round_trip() {
+        let mut cfg = HostConfig::default();
+        cfg.window_layout.active_project_id = Some("trade-core".into());
+
+        // Create with auto-suggested ID from name
+        let created = cfg
+            .upsert_project(
+                ProjectInfo {
+                    id: String::new(),
+                    name: "Billing API".into(),
+                    description: "计费服务".into(),
+                    env: EnvironmentLevel::Staging,
+                    tags: vec!["#billing".into(), "Billing".into(), "api".into()],
+                },
+                None,
+            )
+            .expect("create project");
+        assert_eq!(created.id, "billing-api");
+        assert_eq!(created.name, "Billing API");
+        assert_eq!(created.tags, vec!["billing", "api"]);
+
+        // Reject case-insensitive duplicate ID on create
+        let dup = cfg.upsert_project(
+            ProjectInfo {
+                id: "BILLING-API".into(),
+                name: "Duplicate".into(),
+                description: String::new(),
+                env: EnvironmentLevel::Dev,
+                tags: vec![],
+            },
+            None,
+        );
+        assert!(dup.is_err());
+
+        // Edit preserves original ID and updates fields
+        let updated = cfg
+            .upsert_project(
+                ProjectInfo {
+                    id: "ignored-new-id".into(),
+                    name: "计费中心".into(),
+                    description: "统一计费与对账".into(),
+                    env: EnvironmentLevel::Prod,
+                    tags: vec!["prod".into()],
+                },
+                Some("BILLING-API"),
+            )
+            .expect("edit project");
+        assert_eq!(updated.id, "billing-api");
+        assert_eq!(updated.display_name(), "计费中心");
+        assert_eq!(updated.env, EnvironmentLevel::Prod);
+
+        // Deleting `trade-core` clears dangling references in presets and window layout
+        assert!(cfg.presets.iter().any(|p| p.active_project_id.as_deref() == Some("trade-core")));
+        let removed = cfg.delete_project("TRADE-CORE").expect("delete trade-core");
+        assert_eq!(removed.id, "trade-core");
+        assert!(cfg.find_project("trade-core").is_none());
+        assert!(cfg.presets.iter().all(|p| p.active_project_id.as_deref() != Some("trade-core")));
+        assert_eq!(cfg.window_layout.active_project_id, None);
+
+        // Save and reload preserves projects + active_project_id
+        cfg.window_layout.active_project_id = Some("billing-api".into());
+        let dir = std::env::temp_dir().join(format!(
+            "atelier-proj-cfg-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = dir.join("config.json");
+        cfg.save(&path).expect("save config");
+        let reloaded = HostConfig::load_or_default(&path);
+        assert_eq!(
+            reloaded.window_layout.active_project_id.as_deref(),
+            Some("billing-api")
+        );
+        assert_eq!(
+            reloaded.find_project("billing-api").unwrap().display_name(),
+            "计费中心"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_matching_is_case_insensitive_and_optional() {
+        assert!(project_matches(None, None));
+        assert!(project_matches(Some("trade-core"), None));
+        assert!(project_matches(Some("trade-core"), Some("")));
+        assert!(project_matches(Some("trade-core"), Some("TRADE-CORE")));
+        assert!(!project_matches(None, Some("trade-core")));
+        assert!(!project_matches(Some("   "), Some("trade-core")));
+        assert!(!project_matches(Some("atelier"), Some("trade-core")));
     }
 }

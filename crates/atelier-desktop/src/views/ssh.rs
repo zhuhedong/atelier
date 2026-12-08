@@ -19,12 +19,13 @@ use crate::app::{AtelierApp, SshCanvasShiftTab, SshCanvasTab};
 use crate::icons::{Icon, icon_14, icon_16};
 use crate::theme::{AtelierPalette, dim, mono_font_family};
 use crate::ui::{
-    BtnKind, RowLeading, bare_textarea, chip_btn, env_badge, icon_btn, kbd, kbd_on_pri,
-    pencil_label, prod_tick, seg_container, seg_item, sidebar_filter_box, sidebar_group,
-    sidebar_row, sidebar_row2, status_dot, toggle_switch, toolbar, v3_btn, v3_input_sm,
+    BtnKind, RowLeading, bare_textarea, chip_btn, cycle_project_id, env_badge, icon_btn, kbd,
+    kbd_on_pri, pencil_label, prod_tick, seg_container, seg_item, select_btn, sidebar_filter_box,
+    sidebar_group, sidebar_project_filter_row, sidebar_row, sidebar_row2, status_dot,
+    toggle_switch, toolbar, v3_btn, v3_input_sm,
 };
 use atelier_ai::RemoteAiClient;
-use atelier_host_core::AppPaths;
+use atelier_host_core::{AppPaths, project_matches};
 use atelier_protocol::PermissionScope;
 use atelier_vault::{SecretScope, SecretValue, VaultManager};
 use gpui::prelude::FluentBuilder as _;
@@ -451,6 +452,7 @@ pub struct SshViewState {
     pub new_host_name_input: Entity<InputState>,
     pub new_host_group_input: Entity<InputState>,
     pub new_host_env: String,
+    pub new_host_project_id: Option<String>,
     pub new_host_addr_input: Entity<InputState>,
     pub new_host_port_input: Entity<InputState>,
     pub new_host_user_input: Entity<InputState>,
@@ -874,6 +876,7 @@ impl SshViewState {
             new_host_name_input,
             new_host_group_input,
             new_host_env: "dev".into(),
+            new_host_project_id: None,
             new_host_addr_input,
             new_host_port_input,
             new_host_user_input,
@@ -1471,12 +1474,18 @@ impl SshViewState {
     }
 
     /// Opens the Host Drawer in Add mode, resetting all fields cleanly and focusing the name input.
-    pub fn open_add_host_drawer(&mut self, window: &mut Window, cx: &mut Context<AtelierApp>) {
+    pub fn open_add_host_drawer(
+        &mut self,
+        default_project_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<AtelierApp>,
+    ) {
         self.close_all_drawers(window, cx);
         self.editing_host_id = None;
         self.confirm_delete_host_id = None;
         self.host_form_error = None;
         self.new_host_env = "dev".into();
+        self.new_host_project_id = default_project_id;
         self.new_host_gateway_id = None;
         self.new_host_auth_method = AuthMethod::VaultPassword;
         self.new_host_ai_exclude = false;
@@ -1519,6 +1528,7 @@ impl SshViewState {
         self.confirm_delete_host_id = None;
         self.host_form_error = None;
         self.new_host_env = host.env.clone();
+        self.new_host_project_id = host.project_id.clone();
         self.new_host_gateway_id = host.gateway_id.clone();
         self.new_host_auth_method = auth_profile
             .as_ref()
@@ -1682,6 +1692,7 @@ impl SshViewState {
                     ),
                     group: "portal/ephemeral".into(),
                     env,
+                    project_id: None,
                     tags: vec!["portal-uri".into(), target.scheme.clone()],
                     hostname: target.hostname.clone(),
                     port: target.port,
@@ -4189,6 +4200,7 @@ impl AtelierApp {
                 existing.name = name.clone();
                 existing.group = group_val;
                 existing.env = self.ssh.new_host_env.clone();
+                existing.project_id = self.ssh.new_host_project_id.clone();
                 existing.hostname = addr.clone();
                 existing.port = port;
                 existing.username = username;
@@ -4207,6 +4219,7 @@ impl AtelierApp {
                 name: name.clone(),
                 group: group_val,
                 env: self.ssh.new_host_env.clone(),
+                project_id: self.ssh.new_host_project_id.clone(),
                 tags: if is_4a {
                     vec!["4a".into()]
                 } else {
@@ -5499,6 +5512,16 @@ pub fn render_ssh_sidebar(
 
     let mut list = v_flex().w_full().px(px(8.0)).pb(px(12.0)).gap(px(2.0));
 
+    if app.active_project_id.is_some() {
+        list = list.child(
+            sidebar_project_filter_row("ssh-proj-active-row", app.active_project_label(), pal)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_active_project(None);
+                    cx.notify();
+                })),
+        );
+    }
+
     let mut is_first_group = true;
 
     // 1. 堡垒机 / 网关 group (interactive: clicking opens Gateway configuration drawer!)
@@ -5543,16 +5566,60 @@ pub fn render_ssh_sidebar(
     );
 
     // 2. Grouped remote hosts
+    let active_proj = app.active_project_id.as_deref();
     let mut grouped: BTreeMap<String, Vec<&HostAsset>> = BTreeMap::new();
     for h in &ssh.store.hosts {
+        if !project_matches(h.project_id.as_deref(), active_proj) {
+            continue;
+        }
         let matched = filter.is_empty()
             || h.name.to_lowercase().contains(&filter)
             || h.hostname.to_lowercase().contains(&filter)
             || h.group.to_lowercase().contains(&filter)
+            || h.project_id
+                .as_deref()
+                .is_some_and(|p| p.to_lowercase().contains(&filter))
             || h.tags.iter().any(|t| t.to_lowercase().contains(&filter));
         if matched {
             grouped.entry(h.group.clone()).or_default().push(h);
         }
+    }
+
+    if grouped.is_empty() && (active_proj.is_some() || !filter.is_empty()) {
+        list = list.child(
+            v_flex()
+                .flex_none()
+                .px(px(8.0))
+                .py(px(10.0))
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
+                        .text_color(pal.text_3)
+                        .child(if active_proj.is_some() && filter.is_empty() {
+                            "当前项目下暂无主机"
+                        } else {
+                            "没有匹配的主机"
+                        }),
+                )
+                .when(active_proj.is_some(), |el| {
+                    el.child(
+                        v3_btn(
+                            "ssh-proj-show-all",
+                            "显示全部",
+                            None,
+                            BtnKind::Secondary,
+                            false,
+                            pal,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_active_project(None);
+                            cx.notify();
+                        })),
+                    )
+                }),
+        );
     }
 
     for (group_name, hosts) in grouped {
@@ -6529,7 +6596,8 @@ pub fn render_ssh(
             .child(
                 sidebar_row("ssh-m-add-host", Some(Icon::Plus), "添加主机", None, ssh.add_host_open && ssh.editing_host_id.is_none(), pal)
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.ssh.open_add_host_drawer(window, cx);
+                        let proj = this.active_project_id.clone();
+                        this.ssh.open_add_host_drawer(proj, window, cx);
                         cx.notify();
                     })),
             );
@@ -9295,6 +9363,12 @@ fn render_add_host_drawer(
         .map(|s| (s.id.clone(), s.label.clone()))
         .collect();
 
+    let current_proj_label = ssh
+        .new_host_project_id
+        .as_deref()
+        .map(|pid| app.project_label_for(pid))
+        .unwrap_or_else(|| "未归属".into());
+
     let current_gw_name = ssh
         .new_host_gateway_id
         .as_deref()
@@ -9404,6 +9478,24 @@ fn render_add_host_drawer(
                                 .gap(px(4.0))
                                 .child(field_lbl("环境"))
                                 .child(env_seg),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(field_lbl("所属项目"))
+                                .child(
+                                    select_btn("ssh-host-proj-cycle", current_proj_label, pal)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.ssh.new_host_project_id = cycle_project_id(
+                                                this.ssh.new_host_project_id.as_deref(),
+                                                &this.config.projects,
+                                            );
+                                            cx.notify();
+                                        })),
+                                ),
                         )
                         .child(
                             v_flex()

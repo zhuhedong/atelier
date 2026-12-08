@@ -22,8 +22,8 @@ use crate::app::AtelierApp;
 use crate::icons::{Icon, icon_12, icon_14, icon_16};
 use crate::theme::{AtelierPalette, dim, format_thousands, mono_font_family};
 use crate::ui::{
-    BtnKind, bare_input_slot, bare_textarea, icon_btn, kbd_on_pri, seg_container, seg_item,
-    select_btn, sidebar_row, status_dot, toolbar, v3_btn,
+    BtnKind, bare_input_slot, bare_textarea, cycle_project_id, icon_btn, kbd_on_pri, seg_container,
+    seg_item, select_btn, sidebar_row, status_dot, toolbar, v3_btn,
 };
 use chrono::{Local, Utc};
 use gpui::prelude::FluentBuilder as _;
@@ -1211,7 +1211,7 @@ fn render_reader_body(
                     this.set_active_project(Some(proj_cl.clone()));
                     cx.notify();
                 }))
-                .child(fm.project.clone()),
+                .child(app.project_label_for(&fm.project)),
         );
     }
 
@@ -2107,11 +2107,12 @@ fn render_reader_body(
 
 /// Compact labeled metadata bar shared by SplitPreview and Editor modes.
 fn render_editor_meta_bar(
-    ks: &KnowledgeViewState,
+    app: &AtelierApp,
     id_prefix: &'static str,
     pal: &AtelierPalette,
     cx: &mut Context<AtelierApp>,
 ) -> Div {
+    let ks = &app.knowledge;
     let is_dirty = ks.is_editor_dirty(cx);
     let save_kbd = if cfg!(target_os = "macos") {
         "⌘S"
@@ -2156,7 +2157,49 @@ fn render_editor_meta_bar(
         .border_b_1()
         .border_color(pal.line)
         .child(field_pill("标题", &ks.editor_title_input, None))
-        .child(field_pill("项目", &ks.editor_project_input, Some(px(124.0))))
+        .child({
+            let has_projects = !app.config.projects.is_empty();
+            let hover_bg = pal.raise;
+            let mut pill = field_pill(
+                "项目",
+                &ks.editor_project_input,
+                Some(if has_projects { px(148.0) } else { px(124.0) }),
+            );
+            if has_projects {
+                pill = pill.child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-proj-pick")))
+                        .flex()
+                        .flex_none()
+                        .size(px(20.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let cur = this
+                                .knowledge
+                                .editor_project_input
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .to_owned();
+                            let next = cycle_project_id(
+                                (!cur.is_empty()).then_some(cur.as_str()),
+                                &this.config.projects,
+                            )
+                            .unwrap_or_default();
+                            this.knowledge
+                                .editor_project_input
+                                .update(cx, |i, cx| i.set_value(next, window, cx));
+                            cx.notify();
+                        }))
+                        .child(icon_12(Icon::ChevronsUpDown, pal.text_3)),
+                );
+            }
+            pill
+        })
         .child(field_pill("标签", &ks.editor_tags_input, Some(px(156.0))))
         .child(
             select_btn(
@@ -2731,7 +2774,7 @@ fn render_split_preview_body(
     v_flex()
         .size_full()
         .overflow_hidden()
-        .child(render_editor_meta_bar(ks, "kn-split", pal, cx))
+        .child(render_editor_meta_bar(app, "kn-split", pal, cx))
         .child(
             h_flex()
                 .flex_1()
@@ -2797,7 +2840,7 @@ fn render_editor_body(
         .size_full()
         .min_h_0()
         .overflow_hidden()
-        .child(render_editor_meta_bar(ks, "kn-ed", pal, cx))
+        .child(render_editor_meta_bar(app, "kn-ed", pal, cx))
         .child(
             h_flex()
                 .flex_1()

@@ -84,6 +84,8 @@ pub struct HostAsset {
     #[serde(default = "default_env")]
     pub env: String,
     #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
     pub tags: Vec<String>,
     pub hostname: String,
     #[serde(default = "default_ssh_port")]
@@ -236,6 +238,7 @@ impl SshAssetStore {
                     name: "prod-web-01 (4A 虚拟主机)".into(),
                     group: "production/ugate-hz".into(),
                     env: "prod".into(),
+                    project_id: Some("trade-core".into()),
                     tags: vec!["prod-web".into(), "nginx".into(), "4a".into()],
                     hostname: "10.20.30.41".into(),
                     port: 22,
@@ -256,6 +259,7 @@ impl SshAssetStore {
                     name: "prod-web-02 (4A 虚拟主机)".into(),
                     group: "production/ugate-hz".into(),
                     env: "prod".into(),
+                    project_id: Some("trade-core".into()),
                     tags: vec!["prod-web".into(), "nginx".into(), "4a".into()],
                     hostname: "10.20.30.42".into(),
                     port: 22,
@@ -276,6 +280,7 @@ impl SshAssetStore {
                     name: "dev-k8s-worker-01".into(),
                     group: "dev/k8s".into(),
                     env: "dev".into(),
+                    project_id: Some("atelier".into()),
                     tags: vec!["k8s".into(), "docker".into()],
                     hostname: "192.168.50.10".into(),
                     port: 22,
@@ -335,6 +340,7 @@ pub fn parse_ssh_config(content: &str) -> Vec<HostAsset> {
                 name: alias.clone(),
                 group: "imported/ssh-config".into(),
                 env: env.into(),
+                project_id: None,
                 tags,
                 hostname: resolved_host,
                 port: *port,

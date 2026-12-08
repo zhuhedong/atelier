@@ -15,16 +15,17 @@ use crate::app::{AtelierApp, MainSection, SettingsTab};
 use crate::icons::{Icon, icon_12, icon_14, icon_16};
 use crate::theme::{AtelierPalette, dim, format_thousands, mono_font_family};
 use crate::ui::{
-    BtnKind, bare_input_slot, bare_textarea, chip_btn, env_badge, icon_btn, kbd_on_pri,
-    pencil_label, prod_tick, seg_container, seg_item, sidebar_filter_box, sidebar_row,
-    toggle_switch, toolbar, v3_btn, v3_input, v3_input_sm, v3_textarea,
+    BtnKind, bare_input_slot, bare_textarea, chip_btn, cycle_project_id, env_badge, icon_btn,
+    kbd_on_pri, pencil_label, prod_tick, seg_container, seg_item, select_btn, sidebar_filter_box,
+    sidebar_project_filter_row, sidebar_row, toggle_switch, toolbar, v3_btn, v3_input, v3_input_sm,
+    v3_textarea,
 };
 use atelier_ai::RemoteAiClient;
 use atelier_db_proto::{
     ColumnDef, ConnectionConfig, DbValue, QueryResultPage, SessionProcessInfo, StagedRowEdit,
     TableSchema,
 };
-use atelier_host_core::{AppPaths, TaskStatus};
+use atelier_host_core::{AppPaths, TaskStatus, project_matches};
 use atelier_modman::{ModManConfig, ModuleManager};
 use atelier_protocol::{EnvironmentLevel, PermissionScope};
 use atelier_vault::{SecretScope, SecretValue, VaultManager};
@@ -526,6 +527,7 @@ pub struct DatabaseViewState {
     pub form_editing_conn_id: Option<String>,
     pub form_driver_id: String,
     pub form_env: String,
+    pub form_project_id: Option<String>,
     pub form_read_only: bool,
     pub form_ai_exclude: bool,
     pub form_ai_samples: AiSampleMode,
@@ -916,6 +918,7 @@ impl DatabaseViewState {
             form_editing_conn_id: None,
             form_driver_id: "drv-postgres".into(),
             form_env: "dev".into(),
+            form_project_id: None,
             form_read_only: false,
             form_ai_exclude: false,
             form_ai_samples: AiSampleMode::MaskedSamples,
@@ -3962,6 +3965,7 @@ impl AtelierApp {
         self.database.form_editing_conn_id = None;
         self.database.form_driver_id = "drv-postgres".into();
         self.database.form_env = "dev".into();
+        self.database.form_project_id = self.active_project_id.clone();
         self.database.form_read_only = false;
         self.database.form_ai_exclude = false;
         self.database.form_ai_samples = AiSampleMode::MaskedSamples;
@@ -4021,6 +4025,7 @@ impl AtelierApp {
             EnvironmentLevel::Staging => "staging".into(),
             EnvironmentLevel::Dev => "dev".into(),
         };
+        self.database.form_project_id = cfg.project_id.clone();
         self.database.form_read_only = cfg.read_only;
         self.database.form_ai_exclude = cfg.ai_exclude;
         self.database.form_ai_samples = entry.ai_samples;
@@ -4282,7 +4287,7 @@ impl AtelierApp {
             name: name.clone(),
             driver_id: self.database.form_driver_id.clone(),
             env: self.database.form_env.clone(),
-            project_id: self.active_project_id.clone(),
+            project_id: self.database.form_project_id.clone(),
             params,
             ssh_tunnel_host_id: self.database.form_ssh_tunnel_id.clone(),
             read_only: self.database.form_read_only,
@@ -4388,10 +4393,7 @@ impl AtelierApp {
                 name: name.clone(),
                 driver_id: driver_id.clone(),
                 env: self.database.form_env.clone(),
-                project_id: existing
-                    .as_ref()
-                    .and_then(|e| e.config.project_id.clone())
-                    .or_else(|| self.active_project_id.clone()),
+                project_id: self.database.form_project_id.clone(),
                 params,
                 ssh_tunnel_host_id: self.database.form_ssh_tunnel_id.clone(),
                 read_only: self.database.form_read_only,
@@ -5307,20 +5309,48 @@ pub fn render_database_sidebar(
     let filter_box = sidebar_filter_box(&db.find_input, pal);
 
     let mut list = v_flex().w_full().px(px(8.0)).pb(px(12.0)).gap(px(2.0));
+    let active_proj = app.active_project_id.as_deref();
+    if active_proj.is_some() {
+        list = list.child(
+            sidebar_project_filter_row("db-proj-active-row", app.active_project_label(), pal)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_active_project(None);
+                    cx.notify();
+                })),
+        );
+    }
+
+    let visible_conns: Vec<&DbConnectionEntry> = db
+        .connections
+        .iter()
+        .filter(|c| project_matches(c.config.project_id.as_deref(), active_proj))
+        .collect();
 
     if !find_q.is_empty() {
         let q_lower = find_q.to_lowercase();
-        let conn_hits: Vec<&DbConnectionEntry> = db
-            .connections
+        let visible_ids: HashSet<&str> = visible_conns
             .iter()
+            .map(|c| c.config.id.as_str())
+            .collect();
+        let conn_hits: Vec<&DbConnectionEntry> = visible_conns
+            .iter()
+            .copied()
             .filter(|c| {
                 c.config.name.to_lowercase().contains(&q_lower)
                     || driver_short_label(&c.config.driver_id)
                         .to_lowercase()
                         .contains(&q_lower)
+                    || c.config
+                        .project_id
+                        .as_deref()
+                        .is_some_and(|p| p.to_lowercase().contains(&q_lower))
             })
             .collect();
-        let hits = &db.find_hits;
+        let hits: Vec<_> = db
+            .find_hits
+            .iter()
+            .filter(|h| visible_ids.contains(h.connection_id.as_str()))
+            .collect();
 
         if conn_hits.is_empty() && hits.is_empty() {
             list = list.child(
@@ -5350,7 +5380,7 @@ pub fn render_database_sidebar(
                     })),
                 );
             }
-            for (i, hit) in hits.iter().take(40).enumerate() {
+            for (i, hit) in hits.into_iter().take(40).enumerate() {
                 let cid = hit.connection_id.clone();
                 let full_table = hit.table.clone();
                 let short_tbl = hit
@@ -5381,10 +5411,45 @@ pub fn render_database_sidebar(
                 );
             }
         }
+    } else if visible_conns.is_empty() {
+        list = list.child(
+            v_flex()
+                .flex_none()
+                .px(px(8.0))
+                .py(px(12.0))
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
+                        .text_color(pal.text_3)
+                        .child(if active_proj.is_some() {
+                            "当前项目下暂无数据库连接"
+                        } else {
+                            "暂无数据库连接"
+                        }),
+                )
+                .when(active_proj.is_some(), |el| {
+                    el.child(
+                        v3_btn(
+                            "db-proj-show-all",
+                            "显示全部",
+                            None,
+                            BtnKind::Secondary,
+                            false,
+                            pal,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_active_project(None);
+                            cx.notify();
+                        })),
+                    )
+                }),
+        );
     } else {
         const MAX_TABLES_PER_SCHEMA: usize = 200;
         let mut tbl_global_idx = 0usize;
-        for (i, entry) in db.connections.iter().enumerate() {
+        for (i, entry) in visible_conns.into_iter().enumerate() {
             let id = entry.config.id.clone();
             let is_selected = id == db.selected_conn_id;
             let expanded = is_selected && !db.collapsed_conns.contains(&id);
@@ -6099,6 +6164,31 @@ fn render_connection_drawer(
                 .gap(px(8.0))
                 .child(lbl("环境"))
                 .child(env_seg),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(lbl("所属项目"))
+                .child(
+                    select_btn(
+                        "form-db-proj-cycle",
+                        db.form_project_id
+                            .as_deref()
+                            .map(|pid| app.project_label_for(pid))
+                            .unwrap_or_else(|| "未归属".into()),
+                        pal,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.database.form_project_id = cycle_project_id(
+                            this.database.form_project_id.as_deref(),
+                            &this.config.projects,
+                        );
+                        cx.notify();
+                    })),
+                ),
         )
         .child(
             h_flex()

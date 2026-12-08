@@ -115,7 +115,7 @@ pub async fn run_rdp_sidecar(
             title: h.name.clone(),
             subtitle: format!("{}@{}:{}", h.display_user(), h.hostname, h.port),
             tags: h.tags.clone(),
-            project_id: Some(h.group.clone()),
+            project_id: h.project_id.clone().or_else(|| Some(h.group.clone())),
             env: match h.env.as_str() {
                 "prod" | "production" => EnvironmentLevel::Prod,
                 "staging" | "uat" => EnvironmentLevel::Staging,
@@ -790,5 +790,33 @@ mod tests {
         assert!(removed >= 1);
 
         let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn rdp_asset_project_id_backward_compat_and_roundtrip() {
+        let legacy = r#"
+[[hosts]]
+id = "rdp_legacy"
+name = "legacy-win"
+hostname = "10.0.0.9"
+"#;
+        let parsed: RdpAssetStore = toml::from_str(legacy).expect("legacy rdp toml");
+        assert_eq!(parsed.hosts.len(), 1);
+        assert_eq!(parsed.hosts[0].project_id, None);
+
+        let starter = RdpAssetStore::starter_assets();
+        assert_eq!(starter.hosts[0].project_id.as_deref(), Some("trade-core"));
+        assert_eq!(starter.hosts[1].project_id.as_deref(), Some("atelier"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "atelier-rdp-proj-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = dir.join("rdp_assets.toml");
+        starter.save(&path).expect("save rdp assets");
+        let reloaded = RdpAssetStore::load_or_starter(&path).expect("reload rdp assets");
+        assert_eq!(reloaded.hosts[0].project_id.as_deref(), Some("trade-core"));
+        assert_eq!(reloaded.hosts[1].project_id.as_deref(), Some("atelier"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

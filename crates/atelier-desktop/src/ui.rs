@@ -4,7 +4,7 @@
 //! keycaps, brass toggle switches, segmented controls, and pencil-draft badges.
 //! Directly implements the component vocabulary from `docs/design/src/app.css`.
 
-use crate::icons::{Icon, icon_14, icon_16, icon_16_hover};
+use crate::icons::{Icon, icon_12, icon_14, icon_16, icon_16_hover};
 use crate::theme::{AtelierPalette, dim, mono_font_family};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
@@ -758,4 +758,54 @@ pub fn sidebar_filter_box(inp: &Entity<InputState>, pal: &AtelierPalette) -> Div
         .bg(pal.raise)
         .child(icon_16(Icon::Search, pal.text_3))
         .child(bare_input_slot(inp))
+}
+
+/// Quiet active-project filter bar shared by Knowledge, SSH, Database, and RDP sidebars.
+pub fn sidebar_project_filter_row(
+    id: impl Into<ElementId>,
+    project_label: impl Into<SharedString>,
+    pal: &AtelierPalette,
+) -> Stateful<Div> {
+    let hover_bg = pal.raise_2;
+    h_flex()
+        .id(id)
+        .flex_none()
+        .w_full()
+        .h(px(28.0))
+        .px(px(8.0))
+        .gap(px(6.0))
+        .items_center()
+        .rounded(dim::RAD_ROW)
+        .bg(pal.raise)
+        .text_size(px(12.0))
+        .line_height(px(16.0))
+        .text_color(pal.text_2)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .child(icon_12(Icon::Folder, pal.text_3))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(format!("项目 · {}", project_label.into())),
+        )
+        .child(icon_12(Icon::X, pal.text_3))
+}
+
+/// Cycles a project selection through `None -> projects[0] -> ... -> projects[n-1] -> None`.
+pub fn cycle_project_id(
+    current: Option<&str>,
+    projects: &[atelier_host_core::ProjectInfo],
+) -> Option<String> {
+    if projects.is_empty() {
+        return None;
+    }
+    match current.map(str::trim).filter(|s| !s.is_empty()) {
+        None => projects.first().map(|p| p.id.clone()),
+        Some(cur) => match projects.iter().position(|p| p.id.eq_ignore_ascii_case(cur)) {
+            Some(idx) => projects.get(idx + 1).map(|p| p.id.clone()),
+            None => projects.first().map(|p| p.id.clone()),
+        },
+    }
 }
